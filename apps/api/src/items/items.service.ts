@@ -412,6 +412,7 @@ const sourceLabels: Record<string, string> = {
   yahoo_fleamarket: "Yahoo!フリマ",
   yahoo_shopping: "Yahoo!ショッピング",
   rakuma: "ラクマ",
+  jimoty: "ジモティー",
   surugaya: "駿河屋",
   firecrawl_market: "Firecrawl",
   apify_ecommerce: "Apify",
@@ -615,6 +616,17 @@ export function resolveAdapterKey(
       ? "firecrawl_market"
       : undefined;
   if (
+    (host === "jmty.jp" || host === "www.jmty.jp") &&
+    /^\/(?:s\/)?[a-z0-9-]+\/sale-[a-z0-9-]+\/article-[a-z0-9]+\/?$/i.test(
+      url.pathname,
+    )
+  )
+    return "jimoty";
+  if (host === "jmty.jp" || host === "www.jmty.jp")
+    return firecrawlConfigured && firecrawlHosts.has(host)
+      ? "firecrawl_market"
+      : undefined;
+  if (
     host === "www.suruga-ya.jp" &&
     /^\/product\/(?:detail|other)\/\d+\/?$/i.test(url.pathname)
   )
@@ -623,12 +635,6 @@ export function resolveAdapterKey(
     return firecrawlConfigured && firecrawlHosts.has(host)
       ? "firecrawl_market"
       : undefined;
-  if (
-    host.endsWith("mandarake.co.jp") ||
-    host === "jp.mercari.com" ||
-    host.endsWith(".mercari.com")
-  )
-    return undefined;
   const allowAnyFirecrawl = process.env.FIRECRAWL_ALLOW_ANY_DOMAIN === "true";
   if (firecrawlHosts.has(host))
     return firecrawlConfigured ? "firecrawl_market" : undefined;

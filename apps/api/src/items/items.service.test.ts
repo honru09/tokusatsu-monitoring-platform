@@ -45,6 +45,8 @@ describe("resolveAdapterKey", () => {
       "yahoo_fleamarket",
     ],
     ["https://item.fril.jp/fb35ad389e21cc34ce20553c2112d713", "rakuma"],
+    ["https://jmty.jp/miyagi/sale-toy/article-1tyois", "jimoty"],
+    ["https://jmty.jp/s/kagawa/sale-oth/article-1tyoj4", "jimoty"],
     ["https://www.suruga-ya.jp/product/detail/607224616", "surugaya"],
   ])("routes supported public marketplace product URLs: %s", (value, key) => {
     expect(resolveAdapterKey(new URL(value), firecrawlHosts, false)).toBe(key);
@@ -53,6 +55,7 @@ describe("resolveAdapterKey", () => {
   it.each([
     "https://paypayfleamarket.yahoo.co.jp/search/DX",
     "https://fril.jp/s?query=DX",
+    "https://jmty.jp/all/sale?keyword=DX",
     "https://www.suruga-ya.jp/search?search_word=DX",
   ])(
     "does not accept a marketplace search page as one product: %s",

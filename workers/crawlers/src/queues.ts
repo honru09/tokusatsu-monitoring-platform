@@ -1213,6 +1213,13 @@ function fullRescanSourceConfigs(): FullRescanSourceConfig[] {
       pages: 1,
     },
     {
+      adapterKey: "jimoty",
+      jobName: "jimoty-full-rescan",
+      keywords: (env) => marketKeywordWindow(env, 3, 0),
+      limit: 16,
+      pages: 1,
+    },
+    {
       adapterKey: "surugaya",
       jobName: "surugaya-full-rescan",
       keywords: () => [
@@ -1384,6 +1391,7 @@ export async function scheduleJobs() {
       "yahoo_fleamarket",
       "yahoo_shopping",
       "rakuma",
+      "jimoty",
       "surugaya",
       "firecrawl_market",
       "apify_ecommerce",
@@ -1625,7 +1633,7 @@ export async function scheduleJobs() {
     // user keyword jobs, active work, or unrelated enrichment/maintenance.
     const realSources = new Set([
       "mandarake", "mercari", "yahoo_auctions", "yahoo_fleamarket",
-      "yahoo_shopping", "rakuma", "surugaya", "firecrawl_market", "apify_ecommerce",
+      "yahoo_shopping", "rakuma", "jimoty", "surugaya", "firecrawl_market", "apify_ecommerce",
     ]);
     for (const job of await searchQueue.getJobs(["waiting", "delayed", "prioritized"], 0, -1)) {
       const data = job.data as { adapterKey?: string; monitoringKeywordId?: string };
@@ -2123,6 +2131,96 @@ export async function scheduleJobs() {
       });
       await removeRepeatJobs(["repeat-rakuma-"], ["rakuma"]);
       await removePendingAdapterJobs(searchQueue, ["rakuma"]);
+    }
+
+    if (process.env.JIMOTY_SEARCH_ENABLED !== "false") {
+      await prisma.source.updateMany({
+        where: { key: "jimoty" },
+        data: { enabled: true, circuitOpenAt: null },
+      });
+      const every = Number(process.env.JIMOTY_SEARCH_INTERVAL_MS ?? 7_200_000);
+      const keywords = marketKeywordWindow(process.env, 3, 0);
+      for (const [index, keyword] of keywords.entries()) {
+        await searchQueue.add(
+          "jimoty-search",
+          {
+            adapterKey: "jimoty",
+            keywordRotation: { slot: index, capacity: keywords.length },
+            query: {
+              keyword,
+              highPriority: index === 0,
+              limit: 24,
+              pages: 1,
+              scanMode: "incremental",
+            },
+          },
+          {
+            jobId: `repeat-jimoty-${index}`,
+            repeat: {
+              every,
+              offset: Math.floor((index * every) / keywords.length),
+            },
+            removeOnComplete: 100,
+            removeOnFail: 100,
+          },
+        );
+      }
+      const jimotyBackfillEvery = Number(
+        process.env.JIMOTY_BACKFILL_INTERVAL_MS ?? 28_800_000,
+      );
+      for (const [index, keyword] of keywords.entries()) {
+        await searchQueue.add(
+          "jimoty-backfill",
+          {
+            adapterKey: "jimoty",
+            keywordRotation: { slot: index, capacity: keywords.length },
+            query: {
+              keyword,
+              highPriority: false,
+              limit: 16,
+              pages: 1,
+              scanMode: "backfill",
+              rotatePages: true,
+            },
+          },
+          {
+            jobId: `repeat-jimoty-backfill-${index}`,
+            repeat: {
+              every: jimotyBackfillEvery,
+              offset: Math.floor(
+                (index * jimotyBackfillEvery) / keywords.length,
+              ),
+            },
+            removeOnComplete: 200,
+            removeOnFail: 200,
+          },
+        );
+      }
+      await searchQueue.add(
+        "jimoty-bootstrap",
+        {
+          adapterKey: "jimoty",
+          query: {
+            keyword: "仮面ライダー",
+            highPriority: true,
+            limit: 20,
+            pages: 1,
+            scanMode: "incremental",
+          },
+        },
+        {
+          jobId: `bootstrap-jimoty-${new Date().toISOString().slice(0, 10)}`,
+          removeOnComplete: 50,
+          removeOnFail: 50,
+        },
+      );
+    } else {
+      await prisma.source.updateMany({
+        where: { key: "jimoty" },
+        data: { enabled: false, circuitOpenAt: null, failureCount: 0 },
+      });
+      await removeRepeatJobs(["repeat-jimoty-"], ["jimoty"]);
+      await removePendingAdapterJobs(searchQueue, ["jimoty"]);
     }
 
     if (process.env.SURUGAYA_SEARCH_ENABLED !== "false") {

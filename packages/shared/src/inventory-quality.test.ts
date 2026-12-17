@@ -106,4 +106,26 @@ describe("assessInventoryQuality", () => {
       bulkValueException: true,
     });
   });
+
+  it("allows 0-yen free listings only when allowZeroPrice is explicitly enabled, while keeping the toy gate", () => {
+    expect(
+      assessInventoryQuality(
+        { ...base, priceCurrent: 0, shippingFee: null },
+        { allowZeroPrice: true },
+      ),
+    ).toMatchObject({ eligible: true, strongIdentity: true });
+    expect(
+      assessInventoryQuality(
+        {
+          ...base,
+          priceCurrent: 0,
+          shippingFee: null,
+          titleRaw: "仮面ライダー 関連グッズ",
+          categoryToyType: "unknown",
+          manufacturer: "unknown",
+        },
+        { allowZeroPrice: true },
+      ),
+    ).toMatchObject({ eligible: false, reason: "weak_product_identity" });
+  });
 });

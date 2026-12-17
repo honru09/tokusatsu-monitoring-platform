@@ -24,6 +24,7 @@ export const searchableMonitoringSources = [
   "yahoo_fleamarket",
   "yahoo_shopping",
   "rakuma",
+  "jimoty",
   "surugaya",
   "mandarake",
   "firecrawl_market",

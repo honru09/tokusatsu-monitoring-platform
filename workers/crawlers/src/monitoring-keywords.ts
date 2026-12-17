@@ -24,6 +24,7 @@ const sources = [
     "YAHOO_FLEAMARKET_SEARCH_ENABLED",
   ],
   ["rakuma", "Rakuma", "https://fril.jp", "RAKUMA_SEARCH_ENABLED"],
+  ["jimoty", "ジモティー", "https://jmty.jp", "JIMOTY_SEARCH_ENABLED"],
   ["surugaya", "骏河屋", "https://www.suruga-ya.jp", "SURUGAYA_SEARCH_ENABLED"],
   ["yahoo_shopping", "Yahoo! Shopping", "https://shopping.yahoo.co.jp", ""],
   ["firecrawl_market", "Firecrawl", "https://api.firecrawl.dev", ""],
