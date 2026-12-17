@@ -55,6 +55,7 @@ const sourceLabels: Record<string, string> = {
   yahoo_fleamarket: "Yahoo!フリマ",
   yahoo_shopping: "Yahoo!ショッピング",
   rakuma: "ラクマ",
+  jimoty: "ジモティー",
   surugaya: "駿河屋",
   firecrawl_market: "Firecrawl",
   apify_ecommerce: "Apify",

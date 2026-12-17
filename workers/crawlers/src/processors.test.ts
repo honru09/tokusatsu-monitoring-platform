@@ -42,6 +42,7 @@ describe("crawler source metadata", () => {
     ["yahoo_fleamarket", "https://paypayfleamarket.yahoo.co.jp"],
     ["yahoo_shopping", "https://shopping.yahoo.co.jp"],
     ["rakuma", "https://fril.jp"],
+    ["jimoty", "https://jmty.jp"],
     ["surugaya", "https://www.suruga-ya.jp"],
     ["firecrawl_market", "https://api.firecrawl.dev"],
     ["apify_ecommerce", "https://api.apify.com"],
@@ -728,6 +729,35 @@ describe("historical seller enrichment", () => {
           },
         },
         "yahoo_fleamarket",
+      ),
+    ).toBe(false);
+  });
+
+  it("re-crawls Jimoty rows with the placeholder seller name and keeps real profiles", () => {
+    expect(
+      needsCompleteEnrichment(
+        {
+          sourceData: { shippingStatus: "local_pickup" },
+          descriptionRaw: "商品説明",
+          sellerId: "seller-jimoty-placeholder",
+          seller: { name: "ジモティー投稿者", sourceData: null },
+        },
+        "jimoty",
+      ),
+    ).toBe(true);
+    expect(
+      needsCompleteEnrichment(
+        {
+          sourceData: { shippingStatus: "local_pickup" },
+          descriptionRaw: "商品説明",
+          sellerId: "seller-jimoty-real",
+          seller: {
+            name: "みやぎ太郎",
+            profileUrl: "https://jmty.jp/profiles/6975c24460b008f46e399936",
+            sourceData: { sellerId: "6975c24460b008f46e399936" },
+          },
+        },
+        "jimoty",
       ),
     ).toBe(false);
   });

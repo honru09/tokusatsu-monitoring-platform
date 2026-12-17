@@ -1000,7 +1000,13 @@ describe("full re-scan scheduler", () => {
         channel: "online",
         comparisonOnly: false,
         key: {
-          in: ["yahoo_auctions", "yahoo_fleamarket", "rakuma", "surugaya"],
+          in: [
+            "yahoo_auctions",
+            "yahoo_fleamarket",
+            "rakuma",
+            "jimoty",
+            "surugaya",
+          ],
         },
       },
       select: { key: true },

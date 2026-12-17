@@ -56,6 +56,12 @@ function finitePositive(value: unknown) {
     : null;
 }
 
+function finiteNonNegative(value: unknown) {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? value
+    : null;
+}
+
 function rejected(
   reason: InventoryQualityReason,
   evidenceCount = 0,
@@ -79,7 +85,7 @@ function rejected(
  */
 export function assessInventoryQuality(
   item: InventoryQualityCandidate,
-  options: { scope?: "toys" | "general" } = {},
+  options: { scope?: "toys" | "general"; allowZeroPrice?: boolean } = {},
 ): InventoryQualityAssessment {
   const description = item.descriptionRaw?.trim() ?? "";
   if (
@@ -89,10 +95,10 @@ export function assessInventoryQuality(
     return rejected("excluded_collectible");
   if (item.channel !== "online" || !["active", "unknown"].includes(item.status))
     return rejected("offline_or_terminal");
-  if (
-    finitePositive(item.priceCurrent) == null ||
-    !/^https:\/\//i.test(item.sourceUrl)
-  )
+  const validPrice = options.allowZeroPrice
+    ? finiteNonNegative(item.priceCurrent)
+    : finitePositive(item.priceCurrent);
+  if (validPrice == null || !/^https:\/\//i.test(item.sourceUrl))
     return rejected("invalid_listing");
 
   const series =

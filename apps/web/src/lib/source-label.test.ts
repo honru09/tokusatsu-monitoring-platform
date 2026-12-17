@@ -21,11 +21,19 @@ describe("marketplace source identity", () => {
         "https://item.rakuten.co.jp/shop/item",
       ),
     ).toBe("乐天市场");
+    expect(
+      marketplaceSourceName(
+        key,
+        "Public",
+        "https://jmty.jp/miyagi/sale-toy/article-1tyois",
+      ),
+    ).toBe("ジモティー");
   });
   it("keeps known platform naming stable", () => {
     expect(marketplaceSourceName("yahoo_fleamarket", "日本市场")).toBe(
       "Yahoo!フリマ",
     );
+    expect(marketplaceSourceName("jimoty", "Jimoty")).toBe("ジモティー");
   });
 
   it("builds the platform filter from active monitored sources", () => {
@@ -38,6 +46,7 @@ describe("marketplace source identity", () => {
           itemCount: 5,
         },
         { key: "rakuma", displayName: "ラクマ", itemCount: 4 },
+        { key: "jimoty", displayName: "ジモティー", itemCount: 3 },
         { key: "surugaya", displayName: "駿河屋", itemCount: 2 },
         { key: "mandarake", displayName: "Mandarake", itemCount: 0 },
       ]),
@@ -45,6 +54,7 @@ describe("marketplace source identity", () => {
       { value: "mercari", label: "Mercari" },
       { value: "yahoo_fleamarket", label: "Yahoo!フリマ" },
       { value: "rakuma", label: "ラクマ" },
+      { value: "jimoty", label: "ジモティー" },
       { value: "surugaya", label: "駿河屋" },
     ]);
   });

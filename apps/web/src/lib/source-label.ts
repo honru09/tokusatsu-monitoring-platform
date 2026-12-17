@@ -5,6 +5,7 @@ const platformNames: Record<string, string> = {
   yahoo_fleamarket: "Yahoo!フリマ",
   yahoo_shopping: "Yahoo!ショッピング",
   rakuma: "ラクマ",
+  jimoty: "ジモティー",
   surugaya: "駿河屋",
   mock: "本地测试来源",
 };
@@ -31,6 +32,7 @@ export function marketplaceSourceName(
         if (host === "paypayfleamarket.yahoo.co.jp") return "Yahoo!フリマ";
         if (host === "netmall.hardoff.co.jp") return "HARD OFF Netmall";
         if (host === "store.shopping.yahoo.co.jp") return "Yahoo!ショッピング";
+        if (host === "jmty.jp") return "ジモティー";
         if (host) return host;
       } catch {
         /* Use the server-provided name when no listing URL is available. */

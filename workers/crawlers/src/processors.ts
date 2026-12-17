@@ -54,6 +54,11 @@ import {
   extractProductImageUrls,
   sanitizeProductImageUrls,
 } from "./adapters/images.js";
+import {
+  JIMOTY_PLACEHOLDER_SELLER_NAME,
+  JimotyAdapter,
+  parseJimotyArticlePath,
+} from "./adapters/jimoty.adapter.js";
 import { MandarakeAdapter } from "./adapters/mandarake.adapter.js";
 import { MercariAdapter } from "./adapters/mercari.adapter.js";
 import { NoPublicPriceError } from "./adapters/public-listing-status.js";
@@ -128,6 +133,7 @@ const adapters: Record<string, SourceAdapter> = {
   yahoo_fleamarket: new YahooFleamarketAdapter(),
   yahoo_shopping: new YahooShoppingAdapter(),
   rakuma: new RakumaAdapter(),
+  jimoty: new JimotyAdapter(),
   surugaya: new SurugayaAdapter(),
   firecrawl_market: new FirecrawlMarketplaceAdapter(),
   apify_ecommerce: new ApifyEcommerceAdapter(),
@@ -703,6 +709,7 @@ export function sourceBaseUrl(adapterKey: string): string {
     return "https://paypayfleamarket.yahoo.co.jp";
   if (adapterKey === "yahoo_shopping") return "https://shopping.yahoo.co.jp";
   if (adapterKey === "rakuma") return "https://fril.jp";
+  if (adapterKey === "jimoty") return "https://jmty.jp";
   if (adapterKey === "surugaya") return "https://www.suruga-ya.jp";
   if (adapterKey === "firecrawl_market") return "https://api.firecrawl.dev";
   if (adapterKey === "apify_ecommerce") return "https://api.apify.com";
@@ -868,6 +875,7 @@ export async function processSearch(job: Job<SearchJobData>) {
         "yahoo_fleamarket",
         "yahoo_shopping",
         "rakuma",
+        "jimoty",
         "surugaya",
         "firecrawl_market",
         "apify_ecommerce",
@@ -1060,7 +1068,7 @@ export async function processSearch(job: Job<SearchJobData>) {
           known.imageCount <= 1 ||
           known.sourceData == null ||
           known.descriptionRaw == null ||
-          known.shippingFee == null ||
+          (adapter.key !== "jimoty" && known.shippingFee == null) ||
           known.sellerId == null ||
           needsCompleteEnrichment(
             {
@@ -1090,6 +1098,7 @@ export async function processSearch(job: Job<SearchJobData>) {
               known.monitoringCategory?.scope;
             const quality = assessInventoryQuality(normalized, {
               scope: scope === "general" ? "general" : "toys",
+              allowZeroPrice: adapter.key === "jimoty",
             });
             if (!quality.eligible) {
               const archivedAt = new Date();
@@ -1153,6 +1162,7 @@ export async function processSearch(job: Job<SearchJobData>) {
             monitoringKeyword?.category.scope === "general"
               ? "general"
               : "toys",
+          allowZeroPrice: adapter.key === "jimoty",
         });
         if (!quality.eligible || isExcludedNormalizedItem(normalized)) {
           metrics.qualityRejected += 1;
@@ -1970,6 +1980,7 @@ export async function processUrlAnalysis(
         "yahoo_fleamarket",
         "yahoo_shopping",
         "rakuma",
+        "jimoty",
         "surugaya",
         "firecrawl_market",
         "apify_ecommerce",
@@ -1980,9 +1991,13 @@ export async function processUrlAnalysis(
         : 0,
     },
   });
+  const parsedSourceUrl = new URL(job.data.sourceUrl);
   const sourceItemId =
-    new URL(job.data.sourceUrl).searchParams.get("itemCode") ??
-    new URL(job.data.sourceUrl).pathname.split("/").filter(Boolean).at(-1) ??
+    (adapter.key === "jimoty"
+      ? parseJimotyArticlePath(parsedSourceUrl.pathname)?.sourceItemId
+      : undefined) ??
+    parsedSourceUrl.searchParams.get("itemCode") ??
+    parsedSourceUrl.pathname.split("/").filter(Boolean).at(-1) ??
     job.data.sourceUrl;
   const crawlJob = await prisma.crawlJob.create({
     data: {
@@ -2206,7 +2221,9 @@ export function needsCompleteEnrichment(
       !!current.seller?.name.match(/^Mercari 卖家(?: \d+)?$/)) ||
     (adapterKey === "yahoo_fleamarket" &&
       isYahooFleamarketPlaceholderSellerName(current.seller?.name)) ||
-    (adapterKey === "rakuma" && current.seller?.name === "ラクマ出品者");
+    (adapterKey === "rakuma" && current.seller?.name === "ラクマ出品者") ||
+    (adapterKey === "jimoty" &&
+      current.seller?.name === JIMOTY_PLACEHOLDER_SELLER_NAME);
   return (
     current.sourceData == null ||
     current.descriptionRaw == null ||
@@ -3694,6 +3711,7 @@ export async function archiveLowQualitySearchInventory(now = new Date()) {
         collectibleSeries: true,
         monitoringCategoryId: true,
         monitoringCategory: { select: { scope: true } },
+        source: { select: { key: true } },
         collaborationMessages: { select: { id: true }, take: 1 },
       },
       orderBy: { id: "asc" },
@@ -3705,6 +3723,7 @@ export async function archiveLowQualitySearchInventory(now = new Date()) {
       const quality = assessInventoryQuality(item, {
         scope:
           item.monitoringCategory?.scope === "general" ? "general" : "toys",
+        allowZeroPrice: item.source?.key === "jimoty",
       });
       if (quality.eligible) continue;
       const changed = await prisma.$transaction(async (tx) => {
