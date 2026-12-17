@@ -50,6 +50,10 @@ describe("MonitoringService overview", () => {
       .mockResolvedValueOnce([
         { sourceId: "source-yahoo", _count: { _all: 12_177 } },
         { sourceId: "source-mercari", _count: { _all: 2_312 } },
+      ])
+      .mockResolvedValueOnce([
+        { categoryIp: "kamen_rider", _count: { _all: 320 } },
+        { categoryIp: "ultraman", _count: { _all: 185 } },
       ]);
     const prisma = {
       crawlJob: { findMany: vi.fn().mockResolvedValue([]) },
@@ -98,6 +102,15 @@ describe("MonitoringService overview", () => {
 
     expect(result.market.activeTotal).toBe(17_221);
     expect(result.market.valueKingTotal).toBe(0);
+    expect(result.market.jianlouTotal).toBe(0);
+    expect(result.market.jianlouFreeTotal).toBe(0);
+    expect(result.market.gashapon).toEqual({
+      total: 505,
+      byIp: [
+        { key: "kamen_rider", count: 320 },
+        { key: "ultraman", count: 185 },
+      ],
+    });
     expect(result.market.activeTotal).toBe(
       result.market.listingTypes.reduce((sum, entry) => sum + entry.count, 0),
     );
@@ -177,6 +190,10 @@ describe("MonitoringService overview", () => {
       }),
       activeWhere,
       activeWhere,
+      expect.objectContaining({
+        ...activeWhere,
+        categoryToyType: "gashapon",
+      }),
     ]);
   });
 
@@ -232,6 +249,23 @@ describe("MonitoringService overview", () => {
       .mockResolvedValue([
         candidate("current", 3_500),
         candidate("stale-cost", 4_000),
+        {
+          id: "jimoty-free-1",
+          listingType: "direct",
+          status: "active",
+          channel: "online",
+          archivedAt: null,
+          ignored: false,
+          purchaseRecord: null,
+          priceCurrent: 0,
+          shippingFee: null,
+          quantityEst: null,
+          conditionGrade: "unknown",
+          source: { key: "jimoty", displayName: "ジモティー" },
+          sourceData: { shippingStatus: "local_pickup" },
+          locationText: "大阪府 大阪市",
+          crossMarketOpportunities: [],
+        },
       ]);
     const prisma = {
       crawlJob: { findMany: vi.fn().mockResolvedValue([]) },
@@ -254,14 +288,25 @@ describe("MonitoringService overview", () => {
 
     const result = await new MonitoringService(prisma as never).overview();
 
-    expect(result.market.valueKingTotal).toBe(1);
+    expect(result.market.valueKingTotal).toBe(2);
+    expect(result.market.jianlouTotal).toBe(2);
+    expect(result.market.jianlouFreeTotal).toBe(1);
     expect(findValueKings).toHaveBeenCalledWith(
       expect.objectContaining({
         where: expect.objectContaining({
           listingType: "direct",
           status: "active",
-          shippingFee: { not: null },
-          quantityEst: { not: null },
+          AND: expect.arrayContaining([
+            expect.objectContaining({
+              OR: expect.arrayContaining([
+                { priceCurrent: { lte: 500 } },
+                expect.objectContaining({
+                  shippingFee: { not: null },
+                  quantityEst: { not: null },
+                }),
+              ]),
+            }),
+          ]),
         }),
         select: expect.objectContaining({
           crossMarketOpportunities: expect.objectContaining({ take: 3 }),

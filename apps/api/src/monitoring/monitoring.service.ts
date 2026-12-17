@@ -1,7 +1,10 @@
 import { Injectable } from "@nestjs/common";
-import { ConditionGrade, ListingType, Prisma } from "@tokusatsu/db";
+import { ConditionGrade, ListingType, Prisma, ToyType } from "@tokusatsu/db";
 import { PrismaService } from "../prisma.service.js";
-import { valueKingPeerRelation } from '../items/value-king.js';
+import {
+  JIANLOU_ULTRA_LOW_PRICE_MAX_JPY,
+  valueKingPeerRelation,
+} from '../items/value-king.js';
 import {
   activeMarketItemWhere,
   excludedProcurementDescriptionFragments,
@@ -117,6 +120,7 @@ export class MonitoringService {
       xianyu300To999,
       xianyuAtLeast1000,
       valueKingCandidates,
+      gashaponGroups,
     ] = await this.prisma.$transaction([
       this.prisma.crawlJob.findMany({
         where: { jobType: "search", createdAt: { gte: since } },
@@ -229,23 +233,53 @@ export class MonitoringService {
       this.prisma.item.count({ where: xianyuItemWhere("gte_1000") }),
       this.prisma.item.findMany({
         where: {
-                ...activeMarketWhere,
-                listingType: ListingType.direct,
-                status: "active",
-                shippingFee: { not: null },
-                quantityEst: { not: null },
-                conditionGrade: {
-                  in: [
-                    ConditionGrade.new_sealed,
-                    ConditionGrade.like_new,
-                    ConditionGrade.used,
-                  ],
+          ...activeMarketWhere,
+          listingType: ListingType.direct,
+          status: "active",
+          AND: [
+            ...(Array.isArray(activeMarketWhere.AND)
+              ? activeMarketWhere.AND
+              : activeMarketWhere.AND
+                ? [activeMarketWhere.AND]
+                : []),
+            {
+              OR: [
+                { priceCurrent: { lte: JIANLOU_ULTRA_LOW_PRICE_MAX_JPY } },
+                {
+                  shippingFee: { not: null },
+                  quantityEst: { not: null },
+                  conditionGrade: {
+                    in: [
+                      ConditionGrade.new_sealed,
+                      ConditionGrade.like_new,
+                      ConditionGrade.used,
+                    ],
+                  },
                 },
-              },
+              ],
+            },
+          ],
+        },
         select: {
-          id:true,sellerId:true,titleRaw:true,descriptionRaw:true,conditionRaw:true,categoryIp:true,categoryToyType:true,collectibleSeries:true,lastSeenAt:true,channel:true,
-          shfLine:true,shfEdition:true,shfRegion:true,shfReleaseChannel:true,
-          images:{select:{id:true},take:1},product:{select:{listings:valueKingPeerRelation}},
+          id: true,
+          sellerId: true,
+          titleRaw: true,
+          descriptionRaw: true,
+          conditionRaw: true,
+          locationText: true,
+          categoryIp: true,
+          categoryToyType: true,
+          collectibleSeries: true,
+          lastSeenAt: true,
+          channel: true,
+          shfLine: true,
+          shfEdition: true,
+          shfRegion: true,
+          shfReleaseChannel: true,
+          source: { select: { key: true, displayName: true } },
+          sourceData: true,
+          images: { select: { id: true }, take: 1 },
+          product: { select: { listings: valueKingPeerRelation } },
           listingType: true,
           status: true,
           archivedAt: true,
@@ -258,6 +292,15 @@ export class MonitoringService {
           crossMarketOpportunities:
             valueKingRelation ?? readyValueKingOpportunityRelation,
         },
+      }),
+      this.prisma.item.groupBy({
+        by: ["categoryIp"],
+        where: {
+          ...activeMarketWhere,
+          categoryToyType: ToyType.gashapon,
+        },
+        orderBy: { categoryIp: "asc" },
+        _count: { _all: true },
       }),
     ]);
     const sources = allSources.filter((source) => source.enabled);
@@ -301,6 +344,24 @@ export class MonitoringService {
       startedAt: job.startedAt,
       finishedAt: job.finishedAt,
     }));
+    const jianlouEvaluated = valueKingCandidates
+      .map((item) => valueKingOpportunityResponse(item, now))
+      .filter((entry): entry is NonNullable<typeof entry> => entry != null);
+    const jianlouTotal = jianlouEvaluated.length;
+    const jianlouFreeTotal = jianlouEvaluated.filter(
+      (entry) => entry.kind === "free",
+    ).length;
+    const gashaponByIp = gashaponGroups
+      .map((entry) => ({
+        key: String(entry.categoryIp),
+        count: groupedCount(entry),
+      }))
+      .filter((entry) => entry.count > 0)
+      .sort((left, right) => right.count - left.count);
+    const gashaponTotal = gashaponByIp.reduce(
+      (sum, entry) => sum + entry.count,
+      0,
+    );
     return {
       status:
         totals.succeeded > 0 &&
@@ -371,9 +432,13 @@ export class MonitoringService {
           .filter((entry) => entry.count > 0)
           .sort((left, right) => right.count - left.count),
         discoveryTrend: sevenDayTrend(discoveryRows, now),
-        valueKingTotal: valueKingCandidates.filter(
-          (item) => valueKingOpportunityResponse(item, now) != null,
-        ).length,
+        valueKingTotal: jianlouTotal,
+        jianlouTotal,
+        jianlouFreeTotal,
+        gashapon: {
+          total: gashaponTotal,
+          byIp: gashaponByIp,
+        },
         xianyuComparison: {
           total: xianyuComparisonTotal,
           priceBands: [

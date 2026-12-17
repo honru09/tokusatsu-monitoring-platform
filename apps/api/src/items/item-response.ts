@@ -3,7 +3,13 @@ import {
   MarketComparisonStatus,
   Prisma,
 } from "@tokusatsu/db";
-import { independentValueKing, type ValueKingListing } from './value-king.js';
+import {
+  freeJianlouOpportunity,
+  independentValueKing,
+  jianlouShortLabel,
+  ultraLowPriceJianlouOpportunity,
+  type ValueKingListing,
+} from './value-king.js';
 
 const DAY_MS = 86_400_000;
 const HOUR_MS = 3_600_000;
@@ -539,11 +545,13 @@ function xianyuValueKingOpportunityResponse(
       netMarginRatio >= 0.3 &&
       grossSpreadRatio >= 0.4;
     if (!highValueLowPrice && !ultraLowBundle) continue;
+    const kind = highValueLowPrice
+      ? ("high_value_low_price" as const)
+      : ("ultra_low_bundle" as const);
     return {
-      kind: highValueLowPrice
-        ? ("high_value_low_price" as const)
-        : ("ultra_low_bundle" as const),
+      kind,
       label: highValueLowPrice ? "高价值低价" : "超低单价捆包",
+      shortLabel: jianlouShortLabel(kind),
       acquisitionCostJpy: Math.round(acquisitionCostJpy),
       unitCostJpy: Math.round(unitCostJpy),
       quantity,
@@ -562,9 +570,26 @@ function xianyuValueKingOpportunityResponse(
   return null;
 }
 
-export function valueKingOpportunityResponse(item: Parameters<typeof xianyuValueKingOpportunityResponse>[0] & ValueKingListing, now=new Date()) {
-  const china=xianyuValueKingOpportunityResponse(item,now);
-  return china?{...china,referenceBasis:'xianyu' as const,referencePriceJpy:null,referenceSampleCount:3,savingsJpy:null}:independentValueKing(item,now);
+export function valueKingOpportunityResponse(
+  item: Parameters<typeof xianyuValueKingOpportunityResponse>[0] & ValueKingListing,
+  now = new Date(),
+) {
+  const free = freeJianlouOpportunity(item, now);
+  if (free) return free;
+  const china = xianyuValueKingOpportunityResponse(item, now);
+  if (china) {
+    return {
+      ...china,
+      referenceBasis: "xianyu" as const,
+      referencePriceJpy: null,
+      referenceSampleCount: 3,
+      savingsJpy: null,
+    };
+  }
+  return (
+    independentValueKing(item, now) ??
+    ultraLowPriceJianlouOpportunity(item, now)
+  );
 }
 
 /**

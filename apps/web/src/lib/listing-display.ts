@@ -56,6 +56,61 @@ export function itemDisplayTitle(
 export const fmtYen = (value?: number | null) =>
   value == null ? "未知" : `¥${value.toLocaleString("ja-JP")}`;
 
+export const fmtListingPrice = (value?: number | null) =>
+  value === 0 ? "免费" : fmtYen(value);
+
+export function isLocalPickupListing(item: {
+  source?: { key?: string } | null;
+  sourceData?: Record<string, unknown> | null;
+}) {
+  return (
+    item.source?.key === "jimoty" ||
+    item.sourceData?.shippingStatus === "local_pickup"
+  );
+}
+
+export function localPickupLocation(item: {
+  locationText?: string | null;
+  seller?: { locationText?: string | null } | null;
+}) {
+  return (item.locationText ?? item.seller?.locationText ?? "").trim();
+}
+
+export type JianlouReasonTag = "免费" | "超低价" | "同款低价" | "捆包";
+
+export function jianlouReasonLabel(
+  valueKing?: {
+    kind?: string;
+    label?: string;
+    shortLabel?: string;
+  } | null,
+): JianlouReasonTag | null {
+  if (!valueKing) return null;
+  if (
+    valueKing.shortLabel === "免费" ||
+    valueKing.shortLabel === "超低价" ||
+    valueKing.shortLabel === "同款低价" ||
+    valueKing.shortLabel === "捆包"
+  ) {
+    return valueKing.shortLabel;
+  }
+  switch (valueKing.kind) {
+    case "free":
+      return "免费";
+    case "ultra_low_price":
+      return "超低价";
+    case "high_value_low_price":
+      return "同款低价";
+    case "ultra_low_bundle":
+      return "捆包";
+  }
+  if (valueKing.label?.includes("免费")) return "免费";
+  if (valueKing.label?.includes("超低价")) return "超低价";
+  if (valueKing.label?.includes("捆包")) return "捆包";
+  if (valueKing.label) return "同款低价";
+  return null;
+}
+
 export const fmtCny = (yen: number | null | undefined, rate?: number) =>
   yen == null || !rate
     ? ""
@@ -71,8 +126,10 @@ export const fmtCnyAmount = (value?: number | null) =>
 
 export function shippingLabel(item: {
   shippingFee?: number | null;
+  source?: { key?: string } | null;
   sourceData?: Record<string, unknown> | null;
 }) {
+  if (isLocalPickupListing(item)) return "本地自取";
   if (item.shippingFee === 0) return "包邮";
   if (item.shippingFee != null) return fmtYen(item.shippingFee);
   const status = item.sourceData?.shippingStatus;

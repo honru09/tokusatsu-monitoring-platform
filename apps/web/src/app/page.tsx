@@ -76,6 +76,12 @@ import {
 type MarketOverviewData = {
   activeTotal: number;
   valueKingTotal?: number;
+  jianlouTotal?: number;
+  jianlouFreeTotal?: number;
+  gashapon?: {
+    total: number;
+    byIp: { key: string; count: number }[];
+  };
   categories: { key: string; count: number }[];
   collections?: { key: string; categoryIp: string; count: number }[];
   listingTypes: { key: string; count: number }[];
@@ -295,15 +301,25 @@ type Item = {
   product?: Product | null;
   chinaComparison?: ChinaComparison | null;
   valueKing?: {
-    kind: "high_value_low_price" | "ultra_low_bundle";
+    kind:
+      | "free"
+      | "ultra_low_price"
+      | "high_value_low_price"
+      | "ultra_low_bundle";
     label: string;
+    shortLabel?: "免费" | "超低价" | "同款低价" | "捆包";
     acquisitionCostJpy: number;
     unitCostJpy: number;
     quantity: number;
     xianyuReferencePriceCny: number | null;
     netProfitJpy: number | null;
     netMarginRatio: number | null;
-    referenceBasis?: "xianyu" | "japan_inventory" | "unit_cost";
+    referenceBasis?:
+      | "xianyu"
+      | "japan_inventory"
+      | "unit_cost"
+      | "free_listing"
+      | "ultra_low_price";
     referencePriceJpy?: number | null;
     referenceSampleCount?: number;
     savingsJpy?: number | null;
@@ -2188,36 +2204,109 @@ function DetailDrawer({
                 aria-labelledby="value-king-evidence-title"
               >
                 <div className="value-king-evidence-head">
-                  <span aria-hidden="true">♛</span>
+                  <span aria-hidden="true">
+                    <svg
+                      viewBox="0 0 24 24"
+                      width="19"
+                      height="19"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.75"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    >
+                      <path d="M12.5 3.5H6a2.5 2.5 0 0 0-2.5 2.5v6.5l8.1 8.1a2 2 0 0 0 2.8 0l5.7-5.7a2 2 0 0 0 0-2.8l-7.6-8.6Z" />
+                      <circle cx="8.5" cy="8.5" r="1.25" />
+                    </svg>
+                  </span>
                   <div>
-                    <h3 id="value-king-evidence-title">性价比之王</h3>
+                    <h3 id="value-king-evidence-title">百分百捡漏</h3>
                     <p>{item.valueKing.label}</p>
                   </div>
                 </div>
                 <dl>
-                  <div>
-                    <dt>到手总价</dt>
-                    <dd>{fmtYen(item.valueKing.acquisitionCostJpy)}</dd>
-                  </div>
-                  <div>
-                    <dt>单件成本</dt>
-                    <dd>{fmtYen(item.valueKing.unitCostJpy)}</dd>
-                  </div>
-                  {item.valueKing.xianyuReferencePriceCny != null && <div>
-                    <dt>闲鱼同款</dt>
-                    <dd>
-                      {fmtCnyAmount(
-                        Math.round(item.valueKing.xianyuReferencePriceCny),
+                  {item.valueKing.kind === "free" ? (
+                    <>
+                      <div>
+                        <dt>标价</dt>
+                        <dd>免费（¥0）</dd>
+                      </div>
+                      <div>
+                        <dt>入选原因</dt>
+                        <dd>免费送出</dd>
+                      </div>
+                      {item.locationText && (
+                        <div>
+                          <dt>自取地区</dt>
+                          <dd>{item.locationText}</dd>
+                        </div>
                       )}
-                    </dd>
-                  </div>}
-                  {item.valueKing.referencePriceJpy != null && <div><dt>库内同款参考</dt><dd>{fmtYen(item.valueKing.referencePriceJpy)}</dd></div>}
-                  {item.valueKing.savingsJpy != null && <div><dt>低于参考价</dt><dd>{fmtYen(item.valueKing.savingsJpy)}</dd></div>}
-                  {item.valueKing.referenceBasis === "unit_cost" && <div><dt>入选依据</dt><dd>明确数量与超低单件成本</dd></div>}
-                  {item.valueKing.netProfitJpy != null && <div>
-                    <dt>已知费用后价差</dt>
-                    <dd>{fmtYen(item.valueKing.netProfitJpy)}</dd>
-                  </div>}
+                    </>
+                  ) : item.valueKing.kind === "ultra_low_price" ? (
+                    <>
+                      <div>
+                        <dt>标价</dt>
+                        <dd>{fmtYen(item.priceCurrent)}</dd>
+                      </div>
+                      <div>
+                        <dt>入选原因</dt>
+                        <dd>¥500 以下超低价</dd>
+                      </div>
+                      {item.locationText && (
+                        <div>
+                          <dt>自取地区</dt>
+                          <dd>{item.locationText}</dd>
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      <div>
+                        <dt>到手总价</dt>
+                        <dd>{fmtYen(item.valueKing.acquisitionCostJpy)}</dd>
+                      </div>
+                      <div>
+                        <dt>单件成本</dt>
+                        <dd>{fmtYen(item.valueKing.unitCostJpy)}</dd>
+                      </div>
+                      {item.valueKing.xianyuReferencePriceCny != null && (
+                        <div>
+                          <dt>闲鱼同款</dt>
+                          <dd>
+                            {fmtCnyAmount(
+                              Math.round(
+                                item.valueKing.xianyuReferencePriceCny,
+                              ),
+                            )}
+                          </dd>
+                        </div>
+                      )}
+                      {item.valueKing.referencePriceJpy != null && (
+                        <div>
+                          <dt>库内同款参考</dt>
+                          <dd>{fmtYen(item.valueKing.referencePriceJpy)}</dd>
+                        </div>
+                      )}
+                      {item.valueKing.savingsJpy != null && (
+                        <div>
+                          <dt>低于参考价</dt>
+                          <dd>{fmtYen(item.valueKing.savingsJpy)}</dd>
+                        </div>
+                      )}
+                      {item.valueKing.referenceBasis === "unit_cost" && (
+                        <div>
+                          <dt>入选依据</dt>
+                          <dd>明确数量与超低单件成本</dd>
+                        </div>
+                      )}
+                      {item.valueKing.netProfitJpy != null && (
+                        <div>
+                          <dt>已知费用后价差</dt>
+                          <dd>{fmtYen(item.valueKing.netProfitJpy)}</dd>
+                        </div>
+                      )}
+                    </>
+                  )}
                 </dl>
                 {item.valueKing.facts.length > 0 && (
                   <ul className="value-king-facts">
@@ -2226,7 +2315,7 @@ function DetailDrawer({
                     ))}
                   </ul>
                 )}
-                <p>仍需在原商品页确认库存与最终交易条件。</p>
+                <p>下单或自取前，请以原平台页面信息为准。</p>
               </section>
             )}
             {!showOriginal && item.translationStatus !== "completed" && item.translationStatus !== "processing" && !translationError && (
@@ -5367,22 +5456,10 @@ export default function Dashboard() {
       delete next.shfEdition;
       delete next.shfRegion;
       delete next.valueKing;
-      return next;
-    });
-  }
-  function selectHomeCollection(key: string, categoryIp: string) {
-    beginInventoryQueryTransition();
-    setPage(1);
-    setFilters((current) => {
-      const next: Filters = { ...current, collection: key, ip: categoryIp };
-      delete next.monitoringCategoryId;
-      if (key !== "shf") {
-        delete next.shfLine;
-        delete next.shfReleaseChannel;
-        delete next.shfEdition;
-        delete next.shfRegion;
-      }
-      delete next.valueKing;
+      delete next.jianlou;
+      delete next.toyType;
+      delete next.platform;
+      delete next.auctionMinutes;
       return next;
     });
   }
@@ -5392,22 +5469,32 @@ export default function Dashboard() {
     setFilters({});
   }
   function changeListingMode(mode: ListingType) {
-    if (mode === listingMode && filters.valueKing !== "true") return;
+    if (
+      mode === listingMode &&
+      filters.jianlou !== "true" &&
+      filters.valueKing !== "true"
+    )
+      return;
     beginInventoryQueryTransition();
     setPage(1);
     setListingMode(mode);
     setFilters((current) => {
-      if (current.valueKing !== "true") return current;
+      if (current.jianlou !== "true" && current.valueKing !== "true")
+        return current;
       const next = { ...current };
+      delete next.jianlou;
       delete next.valueKing;
       return next;
     });
   }
   function openCatalog() {
-    if (filters.valueKing === "true") beginInventoryQueryTransition();
+    if (filters.jianlou === "true" || filters.valueKing === "true")
+      beginInventoryQueryTransition();
     setFilters((current) => {
-      if (current.valueKing !== "true") return current;
+      if (current.jianlou !== "true" && current.valueKing !== "true")
+        return current;
       const next = { ...current };
+      delete next.jianlou;
       delete next.valueKing;
       return next;
     });
@@ -5419,8 +5506,11 @@ export default function Dashboard() {
     setCatalogView("browse");
     navigateWorkspace("catalog");
   }
-  function openCatalogCollection(key: string, categoryIp: string) {
-    selectHomeCollection(key, categoryIp);
+  function openCatalogPlatform(platform: string) {
+    beginInventoryQueryTransition();
+    setPage(1);
+    setListingMode("direct");
+    setFilters({ platform });
     setCatalogView("browse");
     navigateWorkspace("catalog");
   }
@@ -5439,11 +5529,6 @@ export default function Dashboard() {
     void loadMonitoringCategories();
     void load();
   }
-  function openCatalogListingMode(mode: ListingType) {
-    changeListingMode(mode);
-    setCatalogView("browse");
-    navigateWorkspace("catalog");
-  }
   function openUrgentAuctionCatalog() {
     beginInventoryQueryTransition();
     setPage(1);
@@ -5456,11 +5541,18 @@ export default function Dashboard() {
     setCatalogView("browse");
     navigateWorkspace("catalog");
   }
-  function openValueKingCatalog() {
+  function openJianlouCatalog() {
     beginInventoryQueryTransition();
     setPage(1);
     setListingMode("direct");
-    setFilters({ valueKing: "true" });
+    setFilters({ jianlou: "true" });
+    setCatalogView("browse");
+    navigateWorkspace("catalog");
+  }
+  function openGashaponCatalog(ip?: string) {
+    beginInventoryQueryTransition();
+    setPage(1);
+    setFilters(ip ? { toyType: "gashapon", ip } : { toyType: "gashapon" });
     setCatalogView("browse");
     navigateWorkspace("catalog");
   }
@@ -6588,6 +6680,26 @@ export default function Dashboard() {
             dislikedItemIds={dislikedItemIds}
             purchaseAnalyses={purchaseLinkJobs}
             failedJobs24h={overview?.totals24h.failed ?? 0}
+            market={{
+              activeTotal: overview?.market?.activeTotal ?? 0,
+              jianlouTotal:
+                overview?.market?.jianlouTotal ??
+                overview?.market?.valueKingTotal ??
+                0,
+              jianlouFreeTotal: overview?.market?.jianlouFreeTotal ?? 0,
+              gashaponTotal: overview?.market?.gashapon?.total ?? 0,
+              categories: overview?.market?.categories ?? [],
+              sources: overview?.market?.sources ?? [],
+            }}
+            onOpenJianlou={openJianlouCatalog}
+            onOpenGashapon={openGashaponCatalog}
+            onOpenCatalogAll={() => {
+              resetFilters();
+              openCatalog();
+            }}
+            onOpenCategory={openCatalogCategory}
+            onOpenPlatform={openCatalogPlatform}
+            onOpenUrgentAuctions={openUrgentAuctionCatalog}
             onRegisterItem={openPurchaseRegistrationForTodo}
             onNavigate={(next) => {
               // The register queue lives on the records tab; every
@@ -7304,122 +7416,246 @@ export default function Dashboard() {
               style={{ display: "block", height: 0 }}
             />
             <section ref={catalogToolbarRef} className="catalog-toolbar workspace-surface js-shell-reveal mt-3 rounded-[28px] border border-black/[0.06] bg-white p-3.5 shadow-[0_10px_30px_rgba(0,0,0,0.06)]">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <WorkspaceHeaderArt art="catalog" />
-                <div className="flex min-w-0 flex-1 items-center gap-1">
-                  <h2
-                    id="inventory"
-                    className="font-heading text-lg font-bold"
-                  >
-                    {filters.monitoringCategoryId
-                      ? `${monitoringCategories.find((category) => category.id === filters.monitoringCategoryId)?.name ?? "监控分类"} · ${listingTypeLabel(listingMode)} · ${total} 件`
-                      : filters.valueKing === "true"
-                      ? `性价比之王 · ${total} 件`
-                      : filters.hasXianyuComparison === "true"
-                        ? `闲鱼同款 · ${xianyuPriceBandLabel(filters.xianyuPriceBand)} · ${listingTypeLabel(listingMode)} · ${total} 条`
-                        : `${listingTypeLabel(listingMode)} · ${total.toLocaleString("zh-CN")} 件`}
-                  </h2>
-                  <ContextInfo
-                    label={
-                      filters.valueKing === "true"
-                        ? "查看入选事实"
-                        : filters.hasXianyuComparison === "true"
-                          ? "查看闲鱼同款规则"
-                          : "查看商品分区说明"
-                    }
-                    title={
-                      filters.valueKing === "true"
-                        ? "性价比之王"
-                        : filters.hasXianyuComparison === "true"
-                          ? "闲鱼同款对价"
-                          : "拍卖与直购"
-                    }
-                  >
-                    {filters.valueKing === "true"
-                      ? "这里只保留直购、仍在售、数量和邮费明确、品相可售，并具有至少 3 个可信闲鱼同款和有效费用证据的商品。系统不会自动购买。"
-                      : filters.hasXianyuComparison === "true"
-                        ? "这里只显示至少有 3 个可信同款、带真实闲鱼原链接且仍在有效期内的商品。"
-                        : "拍卖和直购分别统计并独立分页，切换时不会混入另一类商品。"}
-                  </ContextInfo>
-                </div>
-                <div
-                  className="catalog-actions flex flex-wrap gap-2"
-                >
-                  {filters.valueKing !== "true" && (
-                    <>
+              {(() => {
+                const isJianlouMode =
+                  filters.jianlou === "true" || filters.valueKing === "true";
+                const isGashaponMode =
+                  !isJianlouMode && filters.toyType === "gashapon";
+                const isUrgentMode =
+                  !isJianlouMode && filters.auctionMinutes === "30";
+                const isAllBrowseMode =
+                  !isJianlouMode &&
+                  !isGashaponMode &&
+                  !isUrgentMode &&
+                  !filters.monitoringCategoryId &&
+                  !filters.hasXianyuComparison &&
+                  !filters.platform;
+                const jianlouTotal =
+                  overview?.market?.jianlouTotal ??
+                  overview?.market?.valueKingTotal ??
+                  0;
+                const gashaponTotal = overview?.market?.gashapon?.total ?? 0;
+                const gashaponByIp = overview?.market?.gashapon?.byIp ?? [];
+                const gashaponIpKeys = Array.from(
+                  new Set([
+                    "kamen_rider",
+                    "ultraman",
+                    "super_sentai",
+                    ...gashaponByIp
+                      .filter((entry) => entry.count > 0 && entry.key !== "unknown")
+                      .map((entry) => entry.key),
+                  ]),
+                );
+                return (
+                  <>
+                    <div
+                      className="catalog-zone-rail"
+                      role="group"
+                      aria-label="选货分区"
+                    >
                       <button
                         type="button"
-                        onClick={openValueKingCatalog}
-                        aria-label="性价比之王"
-                        className="flex min-h-11 items-center gap-2 rounded-full border border-black/[0.08] bg-white px-3.5 text-xs font-semibold text-ink transition-colors hover:bg-black/5"
+                        aria-label="全部在售"
+                        aria-pressed={isAllBrowseMode}
+                        onClick={resetFilters}
+                        className="catalog-zone-tab"
                       >
-                        性价比之王
-                        <strong className="font-mono tabular-nums">
-                          {overview?.market?.valueKingTotal ?? 0}
-                        </strong>
+                        <span>全部在售</span>
+                        {overview?.market?.activeTotal != null && (
+                          <b>{overview.market.activeTotal.toLocaleString("zh-CN")}</b>
+                        )}
                       </button>
                       <button
                         type="button"
+                        aria-label="百分百捡漏"
+                        aria-pressed={isJianlouMode}
+                        onClick={openJianlouCatalog}
+                        className="catalog-zone-tab is-jianlou"
+                      >
+                        <span>百分百捡漏</span>
+                        <b>{jianlouTotal.toLocaleString("zh-CN")}</b>
+                      </button>
+                      <button
+                        type="button"
+                        aria-label="扭蛋专区"
+                        aria-pressed={isGashaponMode}
+                        onClick={() => openGashaponCatalog()}
+                        className="catalog-zone-tab is-gashapon"
+                      >
+                        <span>扭蛋专区</span>
+                        <b>{gashaponTotal.toLocaleString("zh-CN")}</b>
+                      </button>
+                      <button
+                        type="button"
+                        aria-label="快结束拍卖"
+                        aria-pressed={isUrgentMode}
                         onClick={openUrgentAuctionCatalog}
-                        aria-label="紧急拍卖"
-                        className="flex min-h-11 items-center gap-2 rounded-full border border-black/[0.08] bg-white px-3.5 text-xs font-semibold text-ink transition-colors hover:bg-black/5"
+                        className="catalog-zone-tab"
                       >
-                        紧急拍卖
-                        <span className="text-ink/45">30 分钟内</span>
-                      </button>
-                    </>
-                  )}
-                  {filters.valueKing !== "true" && (
-                    <div className="catalog-mode-switch" role="group" aria-label="在售商品类型">
-                      <span className="catalog-mode-indicator" aria-hidden="true" style={{transform: `translateX(${listingMode === "direct" ? "100%" : "0%"})`}} />
-                      <button
-                        type="button"
-                        aria-pressed={listingMode === "auction"}
-                        onClick={() => changeListingMode("auction")}
-                        className={`min-h-11 rounded-full border px-3.5 text-xs font-bold transition-colors ${listingMode === "auction" ? "border-ink bg-ink text-white shadow-sm" : "border-black/[0.08] bg-white text-ink hover:bg-black/5"}`}
-                      >
-                        拍卖 · {listingCounts.auction}
-                      </button>
-                      <button
-                        type="button"
-                        aria-pressed={listingMode === "direct"}
-                        onClick={() => changeListingMode("direct")}
-                        className={`min-h-11 rounded-full border px-3.5 text-xs font-bold transition-colors ${listingMode === "direct" ? "border-ink bg-ink text-white shadow-sm" : "border-black/[0.08] bg-white text-ink hover:bg-black/5"}`}
-                      >
-                        直购 · {listingCounts.direct}
+                        <span>快结束拍卖</span>
                       </button>
                     </div>
-                  )}
-                  {activeFilterCount > 0 && (
-                    <button
-                      onClick={resetFilters}
-                      className="catalog-clear-button min-h-11 rounded-full px-3.5 text-xs font-semibold"
-                    >
-                      清除 {activeFilterCount} 项
-                    </button>
-                  )}
-                  <button
-                    onClick={() => setFiltersOpen(true)}
-                    ref={filterTriggerRef}
-                    aria-haspopup="dialog"
-                    className="catalog-filter-button flex min-h-11 items-center gap-2 rounded-full border border-black/[0.08] bg-white px-3.5 text-xs font-semibold text-ink transition-colors hover:bg-black/5"
-                  >
-                    <FilterIcon /> 筛选
-                    {activeFilterCount ? ` · ${activeFilterCount}` : ""}
-                  </button>
-                  <button
-                    onClick={() => void load()}
-                    disabled={loading}
-                    aria-label={loading ? "正在刷新商品" : "刷新商品"}
-                    title={loading ? "正在刷新" : "刷新商品"}
-                    className="catalog-refresh-button grid h-11 w-11 shrink-0 place-items-center rounded-full disabled:opacity-50"
-                  >
-                    <RefreshIcon
-                      className={`h-4 w-4 ${loading ? "animate-spin" : ""}`}
-                    />
-                  </button>
-                </div>
-              </div>
+
+                    {isGashaponMode && (
+                      <div
+                        className="catalog-subzone-rail"
+                        role="group"
+                        aria-label="扭蛋按系列筛选"
+                      >
+                        <button
+                          type="button"
+                          aria-pressed={!filters.ip}
+                          onClick={() => openGashaponCatalog()}
+                          className="catalog-subzone-pill"
+                        >
+                          <span>全部扭蛋</span>
+                          <b>{gashaponTotal.toLocaleString("zh-CN")}</b>
+                        </button>
+                        {gashaponIpKeys.map((ipKey) => {
+                          const count =
+                            gashaponByIp.find((entry) => entry.key === ipKey)
+                              ?.count ?? 0;
+                          return (
+                            <button
+                              key={ipKey}
+                              type="button"
+                              aria-pressed={filters.ip === ipKey}
+                              onClick={() => openGashaponCatalog(ipKey)}
+                              className="catalog-subzone-pill"
+                            >
+                              <span>{labels[ipKey] ?? ipKey}</span>
+                              <b>{count.toLocaleString("zh-CN")}</b>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    <div className="catalog-toolbar-main flex flex-wrap items-center justify-between gap-3">
+                      <WorkspaceHeaderArt art="catalog" />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex min-w-0 items-center gap-1">
+                          <h2
+                            id="inventory"
+                            className="font-heading text-lg font-bold"
+                          >
+                            {filters.monitoringCategoryId
+                              ? `${monitoringCategories.find((category) => category.id === filters.monitoringCategoryId)?.name ?? "监控分类"} · ${listingTypeLabel(listingMode)} · ${total} 件`
+                              : isJianlouMode
+                                ? `百分百捡漏 · ${total} 件`
+                                : isGashaponMode
+                                  ? filters.ip
+                                    ? `扭蛋专区 · ${labels[filters.ip] ?? filters.ip} · ${total} 件`
+                                    : `扭蛋专区 · ${total} 件`
+                                  : filters.hasXianyuComparison === "true"
+                                    ? `闲鱼同款 · ${xianyuPriceBandLabel(filters.xianyuPriceBand)} · ${listingTypeLabel(listingMode)} · ${total} 条`
+                                    : `${listingTypeLabel(listingMode)} · ${total.toLocaleString("zh-CN")} 件`}
+                          </h2>
+                          <ContextInfo
+                            label={
+                              isJianlouMode
+                                ? "查看捡漏规则"
+                                : isGashaponMode
+                                  ? "查看扭蛋专区说明"
+                                  : filters.hasXianyuComparison === "true"
+                                    ? "查看闲鱼同款规则"
+                                    : "查看商品分区说明"
+                            }
+                            title={
+                              isJianlouMode
+                                ? "百分百捡漏"
+                                : isGashaponMode
+                                  ? "扭蛋专区"
+                                  : filters.hasXianyuComparison === "true"
+                                    ? "闲鱼同款对价"
+                                    : "拍卖与直购"
+                            }
+                          >
+                            {isJianlouMode
+                              ? "收录 0 元免费件（如ジモティー自取）、¥500 以下超低价，以及同款显著低价或超低单价捆包。免费件自动排最前，卡片标明入选原因。"
+                              : isGashaponMode
+                                ? "仅展示全站在售扭蛋，可按假面骑士、奥特曼、战队等系列切换。系统不会自动下单。"
+                                : filters.hasXianyuComparison === "true"
+                                  ? "只显示至少有 3 个可信同款、带闲鱼原链接且仍在有效期内的商品。"
+                                  : "拍卖和直购分开统计并独立分页，切换时不会混在一起。"}
+                          </ContextInfo>
+                        </div>
+                        {isJianlouMode && (
+                          <p className="catalog-zone-hint">
+                            免费件排最前，同时收录 ¥500 以下超低价与同款低价/捆包。
+                          </p>
+                        )}
+                        {isGashaponMode && (
+                          <p className="catalog-zone-hint">
+                            已单独筛出全站在售扭蛋，可按系列点选。
+                          </p>
+                        )}
+                      </div>
+                      <div className="catalog-actions flex flex-wrap gap-2">
+                        {!isJianlouMode && (
+                          <div
+                            className="catalog-mode-switch"
+                            role="group"
+                            aria-label="在售商品类型"
+                          >
+                            <span
+                              className="catalog-mode-indicator"
+                              aria-hidden="true"
+                              style={{
+                                transform: `translateX(${listingMode === "direct" ? "100%" : "0%"})`,
+                              }}
+                            />
+                            <button
+                              type="button"
+                              aria-pressed={listingMode === "auction"}
+                              onClick={() => changeListingMode("auction")}
+                              className={`min-h-11 rounded-full border px-3.5 text-xs font-bold transition-colors ${listingMode === "auction" ? "border-ink bg-ink text-white shadow-sm" : "border-black/[0.08] bg-white text-ink hover:bg-black/5"}`}
+                            >
+                              拍卖 · {listingCounts.auction}
+                            </button>
+                            <button
+                              type="button"
+                              aria-pressed={listingMode === "direct"}
+                              onClick={() => changeListingMode("direct")}
+                              className={`min-h-11 rounded-full border px-3.5 text-xs font-bold transition-colors ${listingMode === "direct" ? "border-ink bg-ink text-white shadow-sm" : "border-black/[0.08] bg-white text-ink hover:bg-black/5"}`}
+                            >
+                              直购 · {listingCounts.direct}
+                            </button>
+                          </div>
+                        )}
+                        {activeFilterCount > 0 && (
+                          <button
+                            onClick={resetFilters}
+                            className="catalog-clear-button min-h-11 rounded-full px-3.5 text-xs font-semibold"
+                          >
+                            清除 {activeFilterCount} 项
+                          </button>
+                        )}
+                        <button
+                          onClick={() => setFiltersOpen(true)}
+                          ref={filterTriggerRef}
+                          aria-haspopup="dialog"
+                          className="catalog-filter-button flex min-h-11 items-center gap-2 rounded-full border border-black/[0.08] bg-white px-3.5 text-xs font-semibold text-ink transition-colors hover:bg-black/5"
+                        >
+                          <FilterIcon /> 筛选
+                          {activeFilterCount ? ` · ${activeFilterCount}` : ""}
+                        </button>
+                        <button
+                          onClick={() => void load()}
+                          disabled={loading}
+                          aria-label={loading ? "正在刷新商品" : "刷新商品"}
+                          title={loading ? "正在刷新" : "刷新商品"}
+                          className="catalog-refresh-button grid h-11 w-11 shrink-0 place-items-center rounded-full disabled:opacity-50"
+                        >
+                          <RefreshIcon
+                            className={`h-4 w-4 ${loading ? "animate-spin" : ""}`}
+                          />
+                        </button>
+                      </div>
+                    </div>
+                  </>
+                );
+              })()}
               {filters.hasXianyuComparison === "true" && (
                 <div
                   className="xianyu-catalog-bands"
@@ -7547,11 +7783,13 @@ export default function Dashboard() {
                     <EmptyState
                       art="search"
                       title={
-                        filters.valueKing === "true"
-                          ? "当前没有证据完整且无需砍价的直购商品"
-                          : filters.hasXianyuComparison === "true"
-                            ? `暂无${listingTypeLabel(listingMode)} · ${xianyuPriceBandLabel(filters.xianyuPriceBand)}的可信闲鱼同款`
-                            : "当前筛选条件下没有商品"
+                        filters.jianlou === "true" || filters.valueKing === "true"
+                          ? "当前还没有免费或超低价捡漏商品"
+                          : filters.toyType === "gashapon"
+                            ? "当前条件下还没有扭蛋商品"
+                            : filters.hasXianyuComparison === "true"
+                              ? `暂无${listingTypeLabel(listingMode)} · ${xianyuPriceBandLabel(filters.xianyuPriceBand)}的可信闲鱼同款`
+                              : "当前筛选条件下没有商品"
                       }
                       description="换组关键词，或清除筛选看看全部商品。"
                     >

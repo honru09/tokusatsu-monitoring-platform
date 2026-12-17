@@ -39,6 +39,8 @@ export type ProductCardItem = {
   ignored?: boolean;
   ignoredReason?: string | null;
   note?: string | null;
+  locationText?: string | null;
+  seller?: { locationText?: string | null } | null;
   sourceData?: Record<string, unknown> | null;
   source: { key: string; displayName: string };
   images: { url: string; position: number }[];
@@ -51,7 +53,9 @@ export type ProductCardItem = {
   } | null;
   chinaComparison?: ChinaComparisonEvidence | null;
   valueKing?: {
+    kind?: "free" | "ultra_low_price" | "high_value_low_price" | "ultra_low_bundle";
     label: string;
+    shortLabel?: "免费" | "超低价" | "同款低价" | "捆包";
     facts: string[];
   } | null;
 };

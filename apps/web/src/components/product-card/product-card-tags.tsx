@@ -1,6 +1,9 @@
 import React from "react";
 import { isUnverifiableListing } from "../../lib/item-availability";
-import { listingLabels as labels } from "../../lib/listing-display";
+import {
+  jianlouReasonLabel,
+  listingLabels as labels,
+} from "../../lib/listing-display";
 import type { ProductCardItem } from "./product-card-item";
 
 /**
@@ -20,6 +23,13 @@ export function ProductCardTags({
   inBundleShare?: boolean;
   onToggleBundleShare?: () => void;
 }) {
+  const jianlouReason = jianlouReasonLabel(item.valueKing);
+  const jianlouTone =
+    jianlouReason === "免费"
+      ? "is-free bg-[#dcfce7] text-[#14532d]"
+      : jianlouReason === "超低价"
+        ? "is-low bg-[#ffedd5] text-[#9a3412]"
+        : "is-value bg-[#e6f0fc] text-[#004a99]";
   const productTags = Array.from(
     new Set(
       [
@@ -34,9 +44,17 @@ export function ProductCardTags({
         item.product?.manufacturerEntity?.nameZh ?? labels[item.manufacturer],
       ].filter((tag): tag is string => Boolean(tag && tag !== "待识别")),
     ),
-  ).slice(0, 2);
+  ).slice(0, jianlouReason ? 1 : 2);
   return (
-    <div className="product-card-tags mb-2 flex h-[var(--product-card-tags-height,24px)] flex-nowrap gap-1 overflow-hidden">
+    <div className="product-card-tags mb-2 flex h-[var(--product-card-tags-height,24px)] flex-nowrap items-center gap-1 overflow-hidden">
+      {jianlouReason && (
+        <span
+          data-jianlou-reason={jianlouReason}
+          className={`product-card-jianlou-chip shrink-0 rounded px-1.5 py-0.5 text-[10px] font-bold leading-none ${jianlouTone}`}
+        >
+          {jianlouReason}
+        </span>
+      )}
       {productTags.map((tag, index) => (
         <span
           key={`${tag}-${index}`}

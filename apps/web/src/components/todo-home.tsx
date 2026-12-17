@@ -66,6 +66,50 @@ function BrandHomeArt() {
   );
 }
 
+export type HomeMarketSummary = {
+  activeTotal: number;
+  jianlouTotal: number;
+  jianlouFreeTotal: number;
+  gashaponTotal: number;
+  categories: { key: string; count: number }[];
+  sources: { key: string; displayName: string; count: number }[];
+};
+
+function JianlouIcon() {
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.75"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <path d="M12.5 3.5H6a2.5 2.5 0 0 0-2.5 2.5v6.5l8.1 8.1a2 2 0 0 0 2.8 0l5.7-5.7a2 2 0 0 0 0-2.8l-7.6-8.6Z" />
+      <circle cx="8.5" cy="8.5" r="1.25" />
+    </svg>
+  );
+}
+
+function GashaponIcon() {
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.75"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <circle cx="12" cy="12" r="8.5" />
+      <path d="M3.5 12h17" />
+      <circle cx="12" cy="12" r="2.25" />
+    </svg>
+  );
+}
+
 type TodoHomeProps = {
   apiBaseUrl: string;
   accountId: string;
@@ -73,7 +117,14 @@ type TodoHomeProps = {
   dislikedItemIds: ReadonlySet<string>;
   purchaseAnalyses: readonly PurchaseAnalysisLike[];
   failedJobs24h: number;
+  market?: HomeMarketSummary | null;
   onNavigate: (workspace: Workspace) => void;
+  onOpenJianlou?: () => void;
+  onOpenGashapon?: (ip?: string) => void;
+  onOpenCatalogAll?: () => void;
+  onOpenCategory?: (ip: string) => void;
+  onOpenPlatform?: (platform: string) => void;
+  onOpenUrgentAuctions?: () => void;
   /** Opens the unified purchase registration form for a register-queue row. */
   onRegisterItem?: (item: TodoItemRef) => void;
   /** 组包 is the shipping tab of the merged 采购 workspace. */
@@ -90,7 +141,14 @@ export function TodoHome({
   dislikedItemIds,
   purchaseAnalyses,
   failedJobs24h,
+  market,
   onNavigate,
+  onOpenJianlou,
+  onOpenGashapon,
+  onOpenCatalogAll,
+  onOpenCategory,
+  onOpenPlatform,
+  onOpenUrgentAuctions,
   onRegisterItem,
   onOpenShipping,
   exchangeRate,
@@ -243,27 +301,43 @@ export function TodoHome({
 
   const hasError = Boolean(collaborationError || ordersError);
   const allClear = !loading && !hasError && total === 0;
+  const showZoneHub = Boolean(
+    market ||
+      onOpenJianlou ||
+      onOpenGashapon ||
+      onOpenCatalogAll ||
+      onOpenCategory ||
+      onOpenPlatform,
+  );
+  const activeTotal = market?.activeTotal ?? 0;
+  const jianlouTotal = market?.jianlouTotal ?? 0;
+  const jianlouFreeTotal = market?.jianlouFreeTotal ?? 0;
+  const gashaponTotal = market?.gashaponTotal ?? 0;
+  const categoryCount = (key: string) =>
+    market?.categories.find((entry) => entry.key === key)?.count ?? 0;
+  const jimotyCount =
+    market?.sources.find((entry) => entry.key === "jimoty")?.count ?? 0;
 
   const statusStatement = useMemo(() => {
     if (hasError) {
-      return "协作或库存同步异常，请点击重试。";
+      return "协作或库存同步异常，请点刷新重试。";
     }
     if (loading && total === 0) {
-      return "正在整理待处理事项…";
+      return "正在同步最新在售与待处理…";
     }
     if (total === 0) {
-      return `${TERMS.allClear}，当前没有积压待办。`;
+      return `${TERMS.allClear}，可以直接按分区挑货。`;
     }
     const latestRound = rounds[0];
     const partnerName = latestRound?.createdBy?.name || "搭档";
     const roundCount = latestRound?.items?.length ?? 0;
     if (roundCount > 0) {
-      return `${partnerName}最新分享了 ${roundCount} 件新候选，当前共 ${total} 件待处理。`;
+      return `${partnerName}发来 ${roundCount} 件新候选，当前共 ${total} 件待处理。`;
     }
     if (queues.review.length > 0) {
-      return `当前共 ${total} 件待处理，其中 ${queues.review.length} 件来自最新分享。`;
+      return `当前共 ${total} 件待处理，其中 ${queues.review.length} 件等你拍板。`;
     }
-    return `当前共 ${total} 件待处理，各项决策队列运转正常。`;
+    return `当前共 ${total} 件待处理，下面可以直接点进去办。`;
   }, [hasError, loading, total, rounds, queues.review.length]);
 
   return (
@@ -274,7 +348,6 @@ export function TodoHome({
             <div className={styles.heroTagGroup}>
               <WorkspaceHeaderArt art="todo" />
               <div className={styles.heroBadge}>
-                <span className={styles.heroBadgeDot} />
                 <span>{TERMS.todo}</span>
                 <span className={styles.heroPendingChip}>
                   {loading
@@ -283,7 +356,7 @@ export function TodoHome({
                       ? "同步异常"
                       : total > 0
                         ? `${total} 件待处理`
-                        : "今天没有积压"}
+                        : "今日无积压"}
                 </span>
               </div>
             </div>
@@ -306,6 +379,150 @@ export function TodoHome({
       </header>
 
       <FinancePanel apiBaseUrl={apiBaseUrl} refreshKey={purchasedItemIds} />
+
+      {showZoneHub && (
+        <section className={styles.zoneHub} aria-labelledby="home-zones-title">
+          <div className={styles.zoneHeader}>
+            <div className={styles.zoneTitleRow}>
+              <h3 id="home-zones-title">找货分区</h3>
+              <span className={styles.zoneTotal}>
+                在售 {activeTotal.toLocaleString("zh-CN")} 件
+              </span>
+            </div>
+            <p className={styles.zoneSubtitle}>
+              免费、超低价和扭蛋单独分好了，点分区直接看。
+            </p>
+          </div>
+
+          <div className={styles.zoneFeatured}>
+            <button
+              type="button"
+              data-zone-entry="jianlou"
+              aria-label="进入百分百捡漏"
+              className={`${styles.zoneCard} ${styles.zoneCardJianlou}`}
+              onClick={() =>
+                onOpenJianlou ? onOpenJianlou() : onNavigate("catalog")
+              }
+            >
+              <span className={styles.zoneCardTop}>
+                <span className={`${styles.zoneIcon} ${styles.zoneIconFree}`}>
+                  <JianlouIcon />
+                </span>
+                <strong className={styles.zoneCount}>
+                  {jianlouTotal.toLocaleString("zh-CN")}
+                  <small>件</small>
+                </strong>
+              </span>
+              <span className={styles.zoneTitle}>百分百捡漏</span>
+              <span className={styles.zoneDesc}>
+                {jianlouFreeTotal > 0
+                  ? `含 ${jianlouFreeTotal} 件免费 · ¥500 以下与低价`
+                  : "免费送、¥500 以下与超值低价"}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              data-zone-entry="gashapon"
+              aria-label="进入扭蛋专区"
+              className={`${styles.zoneCard} ${styles.zoneCardGashapon}`}
+              onClick={() =>
+                onOpenGashapon ? onOpenGashapon() : onNavigate("catalog")
+              }
+            >
+              <span className={styles.zoneCardTop}>
+                <span className={`${styles.zoneIcon} ${styles.zoneIconBlue}`}>
+                  <GashaponIcon />
+                </span>
+                <strong className={styles.zoneCount}>
+                  {gashaponTotal.toLocaleString("zh-CN")}
+                  <small>件</small>
+                </strong>
+              </span>
+              <span className={styles.zoneTitle}>扭蛋专区</span>
+              <span className={styles.zoneDesc}>
+                奥特曼、假面骑士等全站扭蛋
+              </span>
+            </button>
+          </div>
+
+          <div
+            className={styles.zoneRail}
+            role="group"
+            aria-label="常用分类直达"
+          >
+            <button
+              type="button"
+              className={styles.zonePill}
+              onClick={() =>
+                onOpenCatalogAll ? onOpenCatalogAll() : onNavigate("catalog")
+              }
+            >
+              <span>全部在售</span>
+              <b>{activeTotal.toLocaleString("zh-CN")}</b>
+            </button>
+            <button
+              type="button"
+              className={styles.zonePill}
+              onClick={() =>
+                onOpenCategory
+                  ? onOpenCategory("kamen_rider")
+                  : onNavigate("catalog")
+              }
+            >
+              <span>假面骑士</span>
+              <b>{categoryCount("kamen_rider").toLocaleString("zh-CN")}</b>
+            </button>
+            <button
+              type="button"
+              className={styles.zonePill}
+              onClick={() =>
+                onOpenCategory
+                  ? onOpenCategory("ultraman")
+                  : onNavigate("catalog")
+              }
+            >
+              <span>奥特曼</span>
+              <b>{categoryCount("ultraman").toLocaleString("zh-CN")}</b>
+            </button>
+            {categoryCount("super_sentai") > 0 && (
+              <button
+                type="button"
+                className={styles.zonePill}
+                onClick={() =>
+                  onOpenCategory
+                    ? onOpenCategory("super_sentai")
+                    : onNavigate("catalog")
+                }
+              >
+                <span>超级战队</span>
+                <b>{categoryCount("super_sentai").toLocaleString("zh-CN")}</b>
+              </button>
+            )}
+            <button
+              type="button"
+              className={styles.zonePill}
+              onClick={() =>
+                onOpenPlatform
+                  ? onOpenPlatform("jimoty")
+                  : onNavigate("catalog")
+              }
+            >
+              <span>ジモティー自取</span>
+              <b>{jimotyCount.toLocaleString("zh-CN")}</b>
+            </button>
+            {onOpenUrgentAuctions && (
+              <button
+                type="button"
+                className={styles.zonePill}
+                onClick={onOpenUrgentAuctions}
+              >
+                <span>快结束拍卖</span>
+              </button>
+            )}
+          </div>
+        </section>
+      )}
 
       {loading && total === 0 && (
         <div className="skeleton-rows" aria-hidden="true">

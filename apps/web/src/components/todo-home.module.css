@@ -50,30 +50,22 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 4px 10px;
+  padding: 6px 12px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.1);
-  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.14);
+  border: 1px solid rgba(255, 255, 255, 0.2);
   font-size: 12px;
   font-weight: 600;
   color: #ffffff;
   backdrop-filter: blur(8px);
 }
 
-.heroBadgeDot {
-  width: 6px;
-  height: 6px;
-  border-radius: 999px;
-  background: #34c759;
-  box-shadow: 0 0 6px rgba(52, 199, 89, 0.8);
-}
-
 .heroPendingChip {
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
-  color: rgba(255, 255, 255, 0.7);
-  padding-left: 4px;
-  border-left: 1px solid rgba(255, 255, 255, 0.2);
+  color: rgba(255, 255, 255, 0.92);
+  padding-left: 6px;
+  border-left: 1px solid rgba(255, 255, 255, 0.28);
 }
 
 .heroStatement {
@@ -98,17 +90,22 @@
 }
 
 .refresh {
-  min-height: 32px;
-  padding-inline: 12px;
+  min-height: 44px;
+  min-width: 64px;
+  padding-inline: 14px;
   border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.18);
-  font-size: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  font-size: 13px;
   font-weight: 600;
   color: #ffffff;
-  background: rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.14);
   backdrop-filter: blur(8px);
   cursor: pointer;
-  transition: background 150ms ease;
+  transition: background-color 150ms ease-out, transform 120ms ease-out;
+}
+
+.refresh:active:not(:disabled) {
+  transform: scale(0.97);
 }
 
 .refresh:hover:not(:disabled) {
@@ -137,6 +134,210 @@
      seam; the layer itself has no background of its own. */
   -webkit-mask-image: linear-gradient(to right, transparent 0%, black 45%);
   mask-image: linear-gradient(to right, transparent 0%, black 45%);
+}
+
+.zoneHub {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+
+.zoneHeader {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.zoneTitleRow {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+}
+
+.zoneHeader h3 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 700;
+  color: var(--ui-ink, #1d1d1f);
+  line-height: 1.3;
+}
+
+.zoneSubtitle {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--ui-secondary, #58616c);
+}
+
+.zoneTotal {
+  flex-shrink: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ui-secondary, #58616c);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.zoneFeatured {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  min-width: 0;
+}
+
+.zoneCard {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  min-height: 118px;
+  padding: 16px;
+  border-radius: 22px;
+  border: 1px solid rgba(0, 0, 0, 0.06);
+  background: var(--ui-reading, #ffffff);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.05);
+  text-align: left;
+  cursor: pointer;
+  transition: box-shadow 180ms ease-out, border-color 180ms ease-out, transform 120ms ease-out;
+}
+
+.zoneCard:active {
+  transform: scale(0.97);
+}
+
+.zoneCardTop {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+
+.zoneIcon {
+  display: grid;
+  width: 36px;
+  height: 36px;
+  flex-shrink: 0;
+  place-items: center;
+  border-radius: 12px;
+}
+
+.zoneIcon svg {
+  width: 19px;
+  height: 19px;
+}
+
+.zoneIconFree {
+  background: #dcfce7;
+  color: #14532d;
+}
+
+.zoneIconBlue {
+  background: #e8f2fc;
+  color: #0052a3;
+}
+
+.zoneCount {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 2px;
+  font-size: 24px;
+  font-weight: 700;
+  line-height: 1;
+  color: var(--ui-ink, #1d1d1f);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.zoneCount small {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ui-secondary, #58616c);
+}
+
+.zoneTitle {
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1.3;
+  color: var(--ui-ink, #1d1d1f);
+  white-space: nowrap;
+}
+
+.zoneDesc {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ui-secondary, #58616c);
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+
+.zoneRail {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 8px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding-bottom: 2px;
+  max-width: 100%;
+}
+
+.zoneRail::-webkit-scrollbar {
+  display: none;
+}
+
+.zonePill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  min-height: 44px;
+  padding: 0 14px;
+  border-radius: 9999px;
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  background: var(--ui-reading, #ffffff);
+  color: var(--ui-ink, #1d1d1f);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 150ms ease-out, border-color 150ms ease-out, transform 120ms ease-out;
+}
+
+.zonePill:active {
+  transform: scale(0.97);
+}
+
+.zonePill b {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ui-secondary, #58616c);
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 639px) {
+  .zoneFeatured {
+    gap: 10px;
+  }
+
+  .zoneCard {
+    padding: 14px;
+    border-radius: 20px;
+    min-height: 112px;
+  }
+
+  .zoneTitle {
+    font-size: 15px;
+  }
+
+  .zoneCount {
+    font-size: 21px;
+  }
 }
 
 .allClear {
@@ -169,14 +370,18 @@
 .count {
   font-size: 12px;
   font-weight: 600;
-  color: rgb(28 28 30 / 0.45);
+  color: var(--ui-secondary, #58616c);
   font-variant-numeric: tabular-nums;
 }
 
 .more {
-  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding-inline: 4px;
+  font-size: 13px;
   font-weight: 700;
-  color: rgb(0 84 179);
+  color: #0054b3;
 }
 
 .rows {
@@ -238,8 +443,8 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 11px;
-  color: rgb(28 28 30 / 0.5);
+  font-size: 12px;
+  color: var(--ui-secondary, #58616c);
 }
 
 .rowPrice {
@@ -280,11 +485,38 @@
   margin-right: 4px;
   padding: 1px 6px;
   border-radius: 999px;
-  background: rgb(28 28 30 / 0.06);
-  color: rgb(28 28 30 / 0.62);
-  font-size: 10px;
+  background: #eef1f5;
+  color: #3f4650;
+  font-size: 11px;
   font-weight: 700;
   vertical-align: 1px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .zoneCard:hover {
+    border-color: rgba(0, 113, 227, 0.28);
+    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.08);
+  }
+
+  .zonePill:hover {
+    background: #eef4fc;
+    border-color: rgba(0, 113, 227, 0.26);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .refresh,
+  .zoneCard,
+  .zonePill,
+  .row {
+    transition: none;
+  }
+
+  .refresh:active,
+  .zoneCard:active,
+  .zonePill:active {
+    transform: none;
+  }
 }
 
 .thumbEmpty {

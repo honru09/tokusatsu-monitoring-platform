@@ -104,6 +104,10 @@ export class ListItemsQuery {
   @IsBoolean()
   valueKing?: boolean;
   @IsOptional()
+  @Transform(optionalBoolean)
+  @IsBoolean()
+  jianlou?: boolean;
+  @IsOptional()
   @IsIn(xianyuPriceBands)
   xianyuPriceBand?: XianyuPriceBand;
   @IsOptional()
