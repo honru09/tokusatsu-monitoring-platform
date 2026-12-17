@@ -2209,7 +2209,10 @@ export async function scheduleJobs() {
           },
         },
         {
-          jobId: `bootstrap-jimoty-${new Date().toISOString().slice(0, 10)}`,
+          // Hourly id: a same-day bootstrap queued before the priority
+          // change would otherwise dedupe this add and stay unprioritized
+          // behind the backlog.
+          jobId: `bootstrap-jimoty-${new Date().toISOString().slice(0, 13)}`,
           // Jump the accumulated source-search backlog so a newly added
           // source proves ingestion on its first deploy instead of waiting
           // behind every queued keyword scan.
