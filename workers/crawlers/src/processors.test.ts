@@ -46,9 +46,9 @@ describe("search job timeout", () => {
     await expect(runWithJobTimeout(Promise.resolve(42), 1_000, "job")).resolves.toBe(42);
   });
 
-  it("defaults to fifteen minutes and ignores implausible overrides", () => {
-    expect(searchJobTimeoutMs({})).toBe(15 * 60_000);
-    expect(searchJobTimeoutMs({ SEARCH_JOB_TIMEOUT_MS: "5000" })).toBe(15 * 60_000);
+  it("defaults to six minutes and ignores implausible overrides", () => {
+    expect(searchJobTimeoutMs({})).toBe(6 * 60_000);
+    expect(searchJobTimeoutMs({ SEARCH_JOB_TIMEOUT_MS: "5000" })).toBe(6 * 60_000);
     expect(searchJobTimeoutMs({ SEARCH_JOB_TIMEOUT_MS: "600000" })).toBe(600_000);
   });
 });

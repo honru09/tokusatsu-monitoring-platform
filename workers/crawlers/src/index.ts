@@ -281,10 +281,13 @@ console.log(
 // the background so a slow step cannot stall every queue after a deploy.
 void (async () => {
   const steps: Array<[string, () => Promise<unknown>]> = [
+    // Scheduling first: bootstrap/repeat jobs (including prioritized ones
+    // for newly added sources) must be enqueued promptly after a deploy,
+    // not after minutes of dictionary seeding and backfill.
+    ["schedule_jobs", scheduleJobs],
     ["seed_catalog_dictionary", seedCatalogDictionary],
     ["startup_cleanup", processCleanup],
     ["backfill_unmatched_listings", backfillUnmatchedListings],
-    ["schedule_jobs", scheduleJobs],
     ["dispatch_monitoring_keywords", dispatchMonitoringKeywords],
   ];
   for (const [name, step] of steps) {

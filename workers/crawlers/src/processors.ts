@@ -869,7 +869,10 @@ export async function runWithJobTimeout<T>(
 
 export function searchJobTimeoutMs(env: NodeJS.ProcessEnv = process.env) {
   const value = Number(env.SEARCH_JOB_TIMEOUT_MS);
-  return Number.isFinite(value) && value >= 60_000 ? value : 15 * 60_000;
+  // Six minutes: the timed-out operation keeps running detached and its
+  // writes still land, so a short slot bound only costs duplicate work,
+  // while a long one lets two slow sources starve every other source.
+  return Number.isFinite(value) && value >= 60_000 ? value : 6 * 60_000;
 }
 
 export async function processSearch(job: Job<SearchJobData>) {
