@@ -17,6 +17,8 @@ import {
   processCleanup,
   processDislikedCleanup,
   processSearch,
+  runWithJobTimeout,
+  searchJobTimeoutMs,
   processClassification,
   procurementFactsForClassification,
   procurementLogisticsFromHints,
@@ -32,6 +34,24 @@ import {
   statusJobId,
   verifiedClassificationConfidence,
 } from "./processors.js";
+
+describe("search job timeout", () => {
+  it("releases the worker slot when a job hangs past the timeout", async () => {
+    await expect(
+      runWithJobTimeout(new Promise(() => {}), 20, "source-search job x"),
+    ).rejects.toThrow("exceeded 20ms job timeout");
+  });
+
+  it("passes through results that finish in time", async () => {
+    await expect(runWithJobTimeout(Promise.resolve(42), 1_000, "job")).resolves.toBe(42);
+  });
+
+  it("defaults to fifteen minutes and ignores implausible overrides", () => {
+    expect(searchJobTimeoutMs({})).toBe(15 * 60_000);
+    expect(searchJobTimeoutMs({ SEARCH_JOB_TIMEOUT_MS: "5000" })).toBe(15 * 60_000);
+    expect(searchJobTimeoutMs({ SEARCH_JOB_TIMEOUT_MS: "600000" })).toBe(600_000);
+  });
+});
 
 describe("crawler source metadata", () => {
   it.each([

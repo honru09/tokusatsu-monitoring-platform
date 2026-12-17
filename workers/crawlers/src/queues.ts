@@ -2210,6 +2210,10 @@ export async function scheduleJobs() {
         },
         {
           jobId: `bootstrap-jimoty-${new Date().toISOString().slice(0, 10)}`,
+          // Jump the accumulated source-search backlog so a newly added
+          // source proves ingestion on its first deploy instead of waiting
+          // behind every queued keyword scan.
+          priority: 1,
           removeOnComplete: 50,
           removeOnFail: 50,
         },

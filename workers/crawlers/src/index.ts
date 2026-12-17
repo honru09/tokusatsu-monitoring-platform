@@ -37,11 +37,9 @@ import {
 configureAutomaticAiCoordination(
   connection as unknown as AutomaticAiRedisClient,
 );
-await seedCatalogDictionary();
-await processCleanup();
-await backfillUnmatchedListings();
-await scheduleJobs();
-await dispatchMonitoringKeywords();
+// Startup maintenance and scheduling run after the workers exist (see the
+// background sequence below). Awaiting them here meant one slow or hung
+// startup step kept every queue unprocessed after a deploy.
 
 function positiveIntegerEnvironment(name: string, fallback: number) {
   const value = Number(process.env[name]);
@@ -278,6 +276,32 @@ console.log(
     realAdapterEnabled: process.env.REAL_ADAPTER_ENABLED === "true",
   }),
 );
+
+// Workers are already consuming; run startup maintenance and scheduling in
+// the background so a slow step cannot stall every queue after a deploy.
+void (async () => {
+  const steps: Array<[string, () => Promise<unknown>]> = [
+    ["seed_catalog_dictionary", seedCatalogDictionary],
+    ["startup_cleanup", processCleanup],
+    ["backfill_unmatched_listings", backfillUnmatchedListings],
+    ["schedule_jobs", scheduleJobs],
+    ["dispatch_monitoring_keywords", dispatchMonitoringKeywords],
+  ];
+  for (const [name, step] of steps) {
+    try {
+      await step();
+      console.log(JSON.stringify({ event: "startup_step_completed", name }));
+    } catch (error) {
+      console.error(
+        JSON.stringify({
+          event: "startup_step_failed",
+          name,
+          error: String(error).slice(0, 500),
+        }),
+      );
+    }
+  }
+})();
 
 async function shutdown(signal: string) {
   console.log(JSON.stringify({ event: "worker_shutdown", signal }));

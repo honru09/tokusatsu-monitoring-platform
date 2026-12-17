@@ -833,7 +833,54 @@ export function startCrawlJobHeartbeat(
   };
 }
 
+/**
+ * Bound how long one search job may occupy a source-search worker slot.
+ * The underlying operation is not cancelled (adapter fetches carry their own
+ * timeouts), but a hung job must not block every other source behind it:
+ * on 2026-12-17 two Yahoo!フリマ jobs held both slots for over ninety
+ * minutes and no scan, including the new ジモティー bootstrap, could start.
+ */
+export async function runWithJobTimeout<T>(
+  operation: Promise<T>,
+  timeoutMs: number,
+  label: string,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      operation,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(
+          () =>
+            reject(
+              new Error(
+                `${label} exceeded ${timeoutMs}ms job timeout; worker slot released`,
+              ),
+            ),
+          timeoutMs,
+        );
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export function searchJobTimeoutMs(env: NodeJS.ProcessEnv = process.env) {
+  const value = Number(env.SEARCH_JOB_TIMEOUT_MS);
+  return Number.isFinite(value) && value >= 60_000 ? value : 15 * 60_000;
+}
+
 export async function processSearch(job: Job<SearchJobData>) {
+  return runWithJobTimeout(
+    processSearchInner(job),
+    searchJobTimeoutMs(),
+    `source-search job ${job.id} (${job.data.adapterKey})`,
+  );
+}
+
+async function processSearchInner(job: Job<SearchJobData>) {
   let monitoringKeyword = job.data.monitoringKeywordId
     ? await prisma.monitoringKeyword.findUnique({
         where: { id: job.data.monitoringKeywordId },
