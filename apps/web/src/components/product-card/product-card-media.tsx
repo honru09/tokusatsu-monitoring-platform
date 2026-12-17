@@ -4,6 +4,7 @@ import React from "react";
 
 import { ImageGallery } from "../image-gallery";
 import {
+  isLocalPickupListing,
   relativeTime,
   useLiveAuctionTimeline,
 } from "../../lib/listing-display";
@@ -27,6 +28,7 @@ export function ProductCardMedia({
   onOpenNote: () => void;
 }) {
   const auction = useLiveAuctionTimeline(item, serverOffset, nowTick);
+  const localPickup = isLocalPickupListing(item);
   return (
     <div className="product-card-media relative block aspect-[3/2] w-full overflow-hidden bg-ink text-left">
       <ImageGallery
@@ -38,8 +40,15 @@ export function ProductCardMedia({
         onSurfaceClick={onOpen}
       />
       <div className="product-card-media-meta absolute inset-x-0 top-0 z-30 flex items-start justify-between p-2.5">
-        <span className="max-w-[70%] truncate rounded-md bg-ink/55 px-2 py-1 text-[10px] font-semibold text-white backdrop-blur-sm">
-          {sourceName(item.source.key, item.source.displayName, item.sourceUrl)}
+        <span className="product-card-source-group flex max-w-[75%] min-w-0 items-center gap-1">
+          <span className="min-w-0 truncate rounded-md bg-ink/65 px-2 py-1 text-[10px] font-semibold text-white backdrop-blur-sm">
+            {sourceName(item.source.key, item.source.displayName, item.sourceUrl)}
+          </span>
+          {localPickup && (
+            <span className="product-card-pickup-chip shrink-0 rounded-md bg-[#047857] px-1.5 py-1 text-[10px] font-bold text-white">
+              自取
+            </span>
+          )}
         </span>
         <button
           type="button"

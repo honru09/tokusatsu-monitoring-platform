@@ -1403,7 +1403,7 @@ describe("Dashboard favorite synchronization", () => {
     expect(scrollToMock).toHaveBeenCalledWith({ top: 640, behavior: "auto" });
   });
 
-  it("does not let the previous catalog response overwrite a newly opened value-king catalog", async () => {
+  it("does not let the previous catalog response overwrite a newly opened jianlou catalog", async () => {
     const ordinary = makeItem({
       id: "ordinary-direct",
       titleRaw: "普通直购商品",
@@ -1419,7 +1419,10 @@ describe("Dashboard favorite synchronization", () => {
       inventory: [ordinary],
       favorites: [],
       listItems: (url) => {
-        if (url.searchParams.get("valueKing") === "true")
+        if (
+          url.searchParams.get("jianlou") === "true" ||
+          url.searchParams.get("valueKing") === "true"
+        )
           return json({
             items: [],
             total: 0,
@@ -1436,15 +1439,13 @@ describe("Dashboard favorite synchronization", () => {
     await renderAsManager();
     await openCatalog();
     await ordinaryStarted;
-    // The value-king entry moved from the retired home overview into
-    // the catalog header.
-    const valueKingButton = host.querySelector(
-      'button[aria-label="性价比之王"]',
+    const jianlouButton = host.querySelector(
+      'button[aria-label="百分百捡漏"]',
     ) as HTMLButtonElement;
-    expect(valueKingButton).not.toBeNull();
+    expect(jianlouButton).not.toBeNull();
 
     await act(async () => {
-      valueKingButton.click();
+      jianlouButton.click();
       await Promise.resolve();
       resolveOrdinary?.(
         testResponse({
@@ -1458,12 +1459,74 @@ describe("Dashboard favorite synchronization", () => {
       await Promise.resolve();
     });
 
-    expect(host.textContent).toContain("性价比之王 · 0 件");
+    expect(host.textContent).toContain("百分百捡漏 · 0 件");
     expect(host.textContent).not.toContain("普通直购商品");
     await waitFor(() =>
-      expect(host.textContent).toContain("性价比之王 · 0 件"),
+      expect(host.textContent).toContain("百分百捡漏 · 0 件"),
     );
     expect(host.textContent).not.toContain("普通直购商品");
+  });
+
+  it("opens the gashapon zone and filters by IP from the catalog zone rail", async () => {
+    const requestedUrls: string[] = [];
+    const ultramanGashapon = makeItem({
+      id: "gashapon-ultra-1",
+      titleRaw: "ウルトラマン ガチャポン",
+      titleZh: "奥特曼扭蛋",
+      categoryIp: "ultraman",
+      categoryToyType: "gashapon",
+    });
+    createApi({
+      inventory: [ultramanGashapon],
+      favorites: [],
+      listItems: (url) => {
+        requestedUrls.push(url.search);
+        return json({
+          items: [ultramanGashapon],
+          total: 1,
+          facets: { direct: 1, auction: 0, unknown: 0 },
+          serverTime: "2026-09-01T00:00:00.000Z",
+        });
+      },
+    });
+
+    await renderAsManager();
+    await openCatalog();
+    const gashaponButton = host.querySelector(
+      'button[aria-label="扭蛋专区"]',
+    ) as HTMLButtonElement;
+    expect(gashaponButton).not.toBeNull();
+
+    await act(async () => {
+      gashaponButton.click();
+    });
+
+    await waitFor(() =>
+      expect(host.textContent).toContain("扭蛋专区 · 1 件"),
+    );
+    expect(
+      requestedUrls.some((search) => search.includes("toyType=gashapon")),
+    ).toBe(true);
+
+    const ultramanPill = [
+      ...host.querySelectorAll<HTMLButtonElement>(".catalog-subzone-pill"),
+    ].find((button) => button.textContent?.includes("奥特曼"));
+    expect(ultramanPill).toBeDefined();
+
+    await act(async () => {
+      ultramanPill?.click();
+    });
+
+    await waitFor(() =>
+      expect(
+        requestedUrls.some(
+          (search) =>
+            search.includes("toyType=gashapon") &&
+            search.includes("ip=ultraman"),
+        ),
+      ).toBe(true),
+    );
+    expect(host.textContent).toContain("扭蛋专区 · 奥特曼 · 1 件");
   });
 
   it("inserts known favorites, fetches unknown favorites by id, and rejects a cancelled stale response", async () => {

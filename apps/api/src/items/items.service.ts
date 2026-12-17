@@ -26,7 +26,10 @@ import { Queue } from "bullmq";
 import { Redis } from "ioredis";
 import { randomUUID } from "node:crypto";
 import { PrismaService } from "../prisma.service.js";
-import { valueKingPeerRelation } from './value-king.js';
+import {
+  JIANLOU_ULTRA_LOW_PRICE_MAX_JPY,
+  valueKingPeerRelation,
+} from './value-king.js';
 import {
   effectiveMemberQuantity,
   ensureInventoryOrderFromBundle,
@@ -1411,16 +1414,16 @@ export class ItemsService {
               : { gte: 5000 };
     }
 
+    const requestsJianlou =
+      query.jianlou === true || query.valueKing === true;
     let valueKingRelation: ReturnType<
       typeof publicValueKingOpportunityRelation
     > = null;
-    if (query.valueKing === true) {
+    if (requestsJianlou) {
       const valueKingNow = new Date();
       const opportunityRelation =
         publicValueKingOpportunityRelation(valueKingNow);
-      if (
-        (query.listingType && query.listingType !== "direct")
-      )
+      if (query.listingType && query.listingType !== "direct")
         return {
           items: [],
           total: 0,
@@ -1429,15 +1432,30 @@ export class ItemsService {
         };
       where.listingType = ListingType.direct;
       where.status = "active";
-      where.shippingFee = { not: null };
-      where.quantityEst = { not: null };
-      where.conditionGrade = {
-        in: [
-          ConditionGrade.new_sealed,
-          ConditionGrade.like_new,
-          ConditionGrade.used,
-        ],
-      };
+      const existingAnd = Array.isArray(where.AND)
+        ? where.AND
+        : where.AND
+          ? [where.AND]
+          : [];
+      where.AND = [
+        ...existingAnd,
+        {
+          OR: [
+            { priceCurrent: { lte: JIANLOU_ULTRA_LOW_PRICE_MAX_JPY } },
+            {
+              shippingFee: { not: null },
+              quantityEst: { not: null },
+              conditionGrade: {
+                in: [
+                  ConditionGrade.new_sealed,
+                  ConditionGrade.like_new,
+                  ConditionGrade.used,
+                ],
+              },
+            },
+          ],
+        },
+      ];
       valueKingRelation = opportunityRelation;
     }
 
@@ -1565,7 +1583,7 @@ export class ItemsService {
       };
     }
 
-    if (query.valueKing === true) {
+    if (requestsJianlou) {
       const candidates = await this.prisma.item.findMany({
         where,
         include: {
@@ -1575,6 +1593,11 @@ export class ItemsService {
         },
         orderBy: [{ detectedAt: "desc" }, { id: "asc" }],
       });
+      const tierOf = (kind: string | undefined) => {
+        if (kind === "free") return 0;
+        if (kind === "ultra_low_price") return 1;
+        return 2;
+      };
       const verified = candidates
         .map((item) =>
           itemResponseWithChinaComparison({
@@ -1594,12 +1617,30 @@ export class ItemsService {
           if (query.sortBy === "price")
             return (
               (left.priceCurrent - right.priceCurrent) *
-              (query.sortOrder === "desc" ? -1 : 1)
+                (query.sortOrder === "desc" ? -1 : 1) ||
+              right.detectedAt.getTime() - left.detectedAt.getTime()
             );
+          const tierDiff =
+            tierOf(left.valueKing?.kind) - tierOf(right.valueKing?.kind);
+          if (tierDiff !== 0) return tierDiff;
+          if (left.valueKing?.kind === "free") {
+            return right.detectedAt.getTime() - left.detectedAt.getTime();
+          }
+          if (left.valueKing?.kind === "ultra_low_price") {
+            return (
+              left.priceCurrent - right.priceCurrent ||
+              right.detectedAt.getTime() - left.detectedAt.getTime()
+            );
+          }
           return (
-            Number(right.valueKing?.savingsJpy ?? right.valueKing?.netProfitJpy ?? 0) -
-              Number(left.valueKing?.savingsJpy ?? left.valueKing?.netProfitJpy ?? 0) ||
-            Number(left.valueKing?.unitCostJpy ?? 0) - Number(right.valueKing?.unitCostJpy ?? 0) ||
+            Number(
+              right.valueKing?.savingsJpy ?? right.valueKing?.netProfitJpy ?? 0,
+            ) -
+              Number(
+                left.valueKing?.savingsJpy ?? left.valueKing?.netProfitJpy ?? 0,
+              ) ||
+            Number(left.valueKing?.unitCostJpy ?? 0) -
+              Number(right.valueKing?.unitCostJpy ?? 0) ||
             right.detectedAt.getTime() - left.detectedAt.getTime()
           );
         });

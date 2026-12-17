@@ -100,4 +100,20 @@ describe("detail price breakdown", () => {
     expect(row("unit-price")?.textContent).toContain("待确认");
     expect(row("total-cny")?.textContent).toContain("暂无汇率");
   });
+
+  it("renders 免费 and 本地自取 for 0-yen Jimoty listings", () => {
+    render(
+      base({
+        priceCurrent: 0,
+        shippingFee: null,
+        quantityEst: 1,
+        source: { key: "jimoty" },
+        sourceData: { shippingStatus: "local_pickup" },
+      }),
+      0.0425,
+    );
+    expect(row("list-price")?.textContent).toContain("免费（¥0）");
+    expect(row("shipping")?.textContent).toContain("本地自取");
+    expect(row("total")?.textContent).toContain("免费（¥0）");
+  });
 });

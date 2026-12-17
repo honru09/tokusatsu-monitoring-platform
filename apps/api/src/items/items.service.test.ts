@@ -640,8 +640,17 @@ describe("ItemsService.list", () => {
         where: expect.objectContaining({
           listingType: "direct",
           status: "active",
-          shippingFee: { not: null },
-          quantityEst: { not: null },
+          AND: expect.arrayContaining([
+            expect.objectContaining({
+              OR: expect.arrayContaining([
+                { priceCurrent: { lte: 500 } },
+                expect.objectContaining({
+                  shippingFee: { not: null },
+                  quantityEst: { not: null },
+                }),
+              ]),
+            }),
+          ]),
         }),
         include: expect.objectContaining({
           crossMarketOpportunities: expect.objectContaining({ take: 3 }),
@@ -690,6 +699,101 @@ describe("ItemsService.list", () => {
     const result=await new ItemsService(prisma as never).list({valueKing:true,listingType:'direct',limit:20,offset:0} as ListItemsQuery);
     expect(result.total).toBe(1);expect(result.items[0].valueKing?.referenceBasis).toBe('unit_cost');
     expect(prisma.item.findMany.mock.calls[0][0].where).not.toHaveProperty('crossMarketOpportunities');
+  });
+
+  it("supports jianlou=true, merges free + <=500 + value-king, and ranks free items first", async () => {
+    vi.stubEnv("CHINA_MARKET_COMPARISON_ENABLED", "false");
+    vi.stubEnv("XIANYU_CROSS_MARKET_ARBITRAGE_ENABLED", "false");
+    const now = new Date();
+    const bundle = {
+      id: "bundle-item",
+      source: { key: "mercari", displayName: "Mercari" },
+      listingType: "direct",
+      status: "active",
+      channel: "online",
+      ignored: false,
+      archivedAt: null,
+      purchaseRecord: null,
+      titleRaw: "仮面ライダー SHF 5体セット",
+      descriptionRaw: "仮面ライダー SHF 正規品5体セット、付属品完備。まとめて出品します。",
+      categoryToyType: "figure",
+      categoryIp: "kamen_rider",
+      collectibleSeries: "shf",
+      conditionGrade: "used",
+      quantityEst: 5,
+      priceCurrent: 3000,
+      shippingFee: 500,
+      images: [{ url: "https://example.com/a.jpg", position: 0 }],
+      lastSeenAt: now,
+      detectedAt: now,
+      crossMarketOpportunities: [],
+      product: null,
+    };
+    const ultraLow = {
+      id: "cheap-300",
+      source: { key: "mercari", displayName: "Mercari" },
+      listingType: "direct",
+      status: "active",
+      channel: "online",
+      ignored: false,
+      archivedAt: null,
+      purchaseRecord: null,
+      titleRaw: "ウルトラマン ガチャポン",
+      descriptionRaw: "美品です",
+      categoryToyType: "gashapon",
+      categoryIp: "ultraman",
+      conditionGrade: "unknown",
+      quantityEst: 1,
+      priceCurrent: 300,
+      shippingFee: null,
+      images: [],
+      lastSeenAt: now,
+      detectedAt: new Date(now.getTime() - 60_000),
+      crossMarketOpportunities: [],
+      product: null,
+    };
+    const freeJimoty = {
+      id: "jimoty-free",
+      source: { key: "jimoty", displayName: "ジモティー" },
+      sourceData: { shippingStatus: "local_pickup" },
+      locationText: "東京都 世田谷区",
+      listingType: "direct",
+      status: "active",
+      channel: "online",
+      ignored: false,
+      archivedAt: null,
+      purchaseRecord: null,
+      titleRaw: "仮面ライダー ベルト あげます",
+      descriptionRaw: "無料",
+      categoryToyType: "dx_belt",
+      categoryIp: "kamen_rider",
+      conditionGrade: "unknown",
+      quantityEst: null,
+      priceCurrent: 0,
+      shippingFee: null,
+      images: [],
+      lastSeenAt: now,
+      detectedAt: new Date(now.getTime() - 120_000),
+      crossMarketOpportunities: [],
+      product: null,
+    };
+    const prisma = {
+      item: {
+        findMany: vi.fn().mockResolvedValue([bundle, ultraLow, freeJimoty]),
+        count: vi.fn(),
+      },
+    };
+    const result = await new ItemsService(prisma as never).list({
+      jianlou: true,
+      limit: 20,
+      offset: 0,
+    } as ListItemsQuery);
+    expect(result.total).toBe(3);
+    expect(result.items.map((item) => [item.id, item.valueKing?.shortLabel])).toEqual([
+      ["jimoty-free", "免费"],
+      ["cheap-300", "超低价"],
+      ["bundle-item", "捆包"],
+    ]);
   });
 });
 

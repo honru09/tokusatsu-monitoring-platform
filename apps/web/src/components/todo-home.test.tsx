@@ -211,4 +211,67 @@ describe("TodoHome", () => {
     ).not.toBeNull();
     expect(host.textContent).not.toContain("全部处理完");
   });
+
+  it("renders plain-language home zone entries with live counts and routes clicks", async () => {
+    stubEndpoints({
+      "share-rounds": { rounds: [] },
+      negotiations: { cases: [] },
+    });
+    const onOpenJianlou = vi.fn();
+    const onOpenGashapon = vi.fn();
+    const onOpenPlatform = vi.fn();
+    await act(async () => {
+      root.render(
+        <TodoHome
+          apiBaseUrl="http://api.test"
+          accountId="manager-1"
+          purchasedItemIds={new Set()}
+          dislikedItemIds={new Set()}
+          purchaseAnalyses={[]}
+          failedJobs24h={0}
+          market={{
+            activeTotal: 420,
+            jianlouTotal: 19,
+            jianlouFreeTotal: 4,
+            gashaponTotal: 68,
+            categories: [
+              { key: "kamen_rider", count: 280 },
+              { key: "ultraman", count: 140 },
+            ],
+            sources: [{ key: "jimoty", displayName: "ジモティー", count: 7 }],
+          }}
+          onNavigate={() => undefined}
+          onOpenJianlou={onOpenJianlou}
+          onOpenGashapon={onOpenGashapon}
+          onOpenPlatform={onOpenPlatform}
+          onPendingCountChange={() => undefined}
+        />,
+      );
+    });
+    expect(host.textContent).toContain("找货分区");
+    expect(host.textContent).toContain("百分百捡漏");
+    expect(host.textContent).toContain("含 4 件免费");
+    expect(host.textContent).toContain("扭蛋专区");
+    expect(host.textContent).toContain("68");
+    expect(host.textContent).toContain("ジモティー自取");
+
+    const jianlouBtn = host.querySelector<HTMLButtonElement>(
+      '[data-zone-entry="jianlou"]',
+    );
+    const gashaponBtn = host.querySelector<HTMLButtonElement>(
+      '[data-zone-entry="gashapon"]',
+    );
+    const jimotyBtn = [...host.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("ジモティー自取"),
+    );
+
+    await act(async () => {
+      jianlouBtn?.click();
+      gashaponBtn?.click();
+      jimotyBtn?.click();
+    });
+    expect(onOpenJianlou).toHaveBeenCalledTimes(1);
+    expect(onOpenGashapon).toHaveBeenCalledTimes(1);
+    expect(onOpenPlatform).toHaveBeenCalledWith("jimoty");
+  });
 });

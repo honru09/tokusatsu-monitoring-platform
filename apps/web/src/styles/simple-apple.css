@@ -142,9 +142,15 @@ html[data-apple-input="keyboard"] :is(.procurement-shell,.shell-overlay-root) :i
 }
 .procurement-shell .product-card-body {display:flex;flex-direction:column;gap:0;padding:16px;}
 .procurement-shell .product-card-title {order:0;font-size:15px;font-weight:600;line-height:1.55;min-height:48px !important;max-height:none !important;margin-bottom:8px;}
-.procurement-shell .product-card-tags {order:1;margin-block:0 4px;min-height:0;}
+.procurement-shell .product-card-tags {order:1;margin-block:0 4px;min-height:0;align-items:center;}
 .procurement-shell .product-card-tags>span {font-size:12px;font-weight:400 !important;background:transparent !important;color:var(--ui-secondary);padding:0 8px 0 0;border-right:1px solid var(--ui-line);border-radius:0;}
-.procurement-shell .product-card-tags>span:last-child {border-right:0;}
+.procurement-shell .product-card-tags>span:last-of-type {border-right:0;}
+.procurement-shell .product-card-tags>span.product-card-jianlou-chip {font-size:11px;font-weight:700 !important;padding:3px 7px;border-right:0;border-radius:6px;line-height:1.1;flex-shrink:0;}
+.procurement-shell .product-card-tags>span.product-card-jianlou-chip.is-free {background:#dcfce7 !important;color:#14532d !important;}
+.procurement-shell .product-card-tags>span.product-card-jianlou-chip.is-low {background:#ffedd5 !important;color:#9a3412 !important;}
+.procurement-shell .product-card-tags>span.product-card-jianlou-chip.is-value {background:#e6f0fc !important;color:#004a99 !important;}
+.procurement-shell .product-card-decision .product-card-total dd.product-card-price-free,
+.procurement-shell .procurement-grid .product-card-decision .product-card-total dd.product-card-price-free {color:#15803d !important;}
 .procurement-shell .product-card-standard {order:2;font-size:12px;}
 .procurement-shell .product-card-decision {
   order:3;padding:12px 0;background:transparent !important;border:0 !important;
@@ -168,9 +174,11 @@ html[data-apple-input="keyboard"] :is(.procurement-shell,.shell-overlay-root) :i
 .procurement-shell .product-card-media .image-gallery-counter {left:auto;right:8px;bottom:8px;transform:none;}
 .procurement-shell .product-card-media:has(.product-card-auction-countdown) .image-gallery-counter {bottom:44px;}
 .procurement-shell .product-card-media-meta>span {font-size:12px;border-radius:4px;}
+.procurement-shell .product-card-media-meta>span.product-card-source-group {background:transparent !important;padding:0 !important;}
+.procurement-shell .product-card-pickup-chip {background:#047857 !important;color:#ffffff !important;}
 .procurement-shell .product-card-media-footer>span {font-size:12px;}
 .procurement-shell .product-card-media-footer {background:linear-gradient(to top,#000c,transparent) !important;color:white;}
-.procurement-shell .product-card-cost-evidence>span:not(.product-card-value-king),
+.procurement-shell .product-card-cost-evidence>span,
 .procurement-shell .product-card-decision .product-card-total>small {color:var(--ui-secondary) !important;}
 .procurement-shell .home-dashboard {display:grid;grid-template-columns:minmax(0,1fr) 360px;gap:32px;align-items:start;padding-block:8px 32px;}
 .procurement-shell .home-market-overview {border-radius:28px !important;background:#ffffff !important;border:1px solid rgba(0, 0, 0, 0.06) !important;padding:24px !important;box-shadow:0 10px 30px rgba(0, 0, 0, 0.06) !important;}
@@ -227,8 +235,6 @@ html[data-apple-input="keyboard"] :is(.procurement-shell,.shell-overlay-root) :i
 .procurement-shell .home-library-entry :is(strong,b) {color:white;}
 .procurement-shell .home-library-entry-icon {background:transparent;color:white;}
 .procurement-shell .home-library-entry>span:last-child {color:#e9f3ff;}
-.procurement-shell .home-value-king-entry {border:0 !important;border-block:1px solid var(--ui-line) !important;border-radius:0;background:transparent !important;box-shadow:none !important;}
-.procurement-shell .home-value-king-copy small {display:none;}
 .procurement-shell .home-catalog-entry-grid {grid-template-columns:1fr;gap:0;border-bottom:1px solid var(--ui-line);}
 .procurement-shell .home-catalog-entry-grid button {display:grid;grid-template-columns:24px 1fr auto;gap:12px;align-items:center;text-align:left;background:transparent !important;border:0 !important;border-radius:0;box-shadow:none !important;min-height:48px;padding:8px 12px;}
 .procurement-shell .home-catalog-entry-grid button+button {border-top:1px solid var(--ui-line) !important;}
@@ -252,13 +258,58 @@ html[data-apple-input="keyboard"] :is(.procurement-shell,.shell-overlay-root) :i
 .procurement-shell .home-menu-entry {min-height:52px;border:0;border-bottom:1px solid var(--ui-line);background:transparent !important;}
 .procurement-shell .home-menu-entry:last-child {border-bottom:0;}
 .procurement-shell .home-menu-entry-icon {background:transparent;color:var(--ui-secondary);border-radius:0;width:24px;height:24px;}
-.procurement-shell :is(.home-library-entry,.home-value-king-entry,.home-catalog-entry-grid button,.home-menu-entry,.home-task-bridge button) {transition:background-color var(--ui-feedback),box-shadow var(--ui-feedback),transform var(--ui-press-motion);}
-.procurement-shell :is(.home-library-entry,.home-value-king-entry,.home-task-bridge button):active {transform:scale(.97);}
+.procurement-shell :is(.home-library-entry,.home-catalog-entry-grid button,.home-menu-entry,.home-task-bridge button) {transition:background-color var(--ui-feedback),box-shadow var(--ui-feedback),transform var(--ui-press-motion);}
+.procurement-shell :is(.home-library-entry,.home-task-bridge button):active {transform:scale(.97);}
 .procurement-shell .catalog-toolbar {
-  position:sticky;top:8px;z-index:16;padding:16px 0;
+  position:sticky;top:8px;z-index:16;padding:14px 16px;
   background:#fff !important;border:1px solid rgba(0,0,0,0.06) !important;
   border-radius:28px !important;box-shadow:0 10px 30px rgba(0,0,0,0.06) !important;backdrop-filter:none !important;
-  padding-inline:16px;
+}
+.procurement-shell .catalog-zone-rail {
+  display:flex;flex-wrap:nowrap;gap:8px;overflow-x:auto;scrollbar-width:none;
+  padding-bottom:10px;margin-bottom:10px;border-bottom:1px solid var(--ui-line);
+  max-width:100%;
+}
+.procurement-shell .catalog-zone-rail::-webkit-scrollbar,
+.procurement-shell .catalog-subzone-rail::-webkit-scrollbar {display:none;}
+.procurement-shell .catalog-zone-tab {
+  display:inline-flex;align-items:center;gap:6px;flex:0 0 auto;
+  min-height:44px;padding:0 14px;border-radius:9999px;
+  border:1px solid var(--ui-line);background:#f4f5f7;color:var(--ui-ink);
+  font-size:13px;font-weight:600;white-space:nowrap;cursor:pointer;
+  transition:background-color var(--ui-feedback),border-color var(--ui-feedback),color var(--ui-feedback),transform var(--ui-press-motion);
+}
+.procurement-shell .catalog-zone-tab b {
+  font-size:12px;font-weight:700;color:var(--ui-secondary);font-variant-numeric:tabular-nums;
+}
+.procurement-shell .catalog-zone-tab:active {transform:scale(.97);}
+.procurement-shell .catalog-zone-tab[aria-pressed="true"] {
+  background:#1d1d1f;border-color:#1d1d1f;color:#ffffff;
+  box-shadow:0 4px 12px rgba(29,29,31,0.16);
+}
+.procurement-shell .catalog-zone-tab[aria-pressed="true"] b {color:rgba(255,255,255,0.88);}
+.procurement-shell .catalog-subzone-rail {
+  display:flex;flex-wrap:nowrap;gap:6px;overflow-x:auto;scrollbar-width:none;
+  padding-bottom:10px;margin-bottom:10px;border-bottom:1px solid var(--ui-line);
+  max-width:100%;
+}
+.procurement-shell .catalog-subzone-pill {
+  display:inline-flex;align-items:center;gap:5px;flex:0 0 auto;
+  min-height:44px;padding:0 12px;border-radius:9999px;
+  border:1px solid var(--ui-line);background:#ffffff;color:var(--ui-ink);
+  font-size:12px;font-weight:600;white-space:nowrap;cursor:pointer;
+  transition:background-color var(--ui-feedback),border-color var(--ui-feedback),color var(--ui-feedback),transform var(--ui-press-motion);
+}
+.procurement-shell .catalog-subzone-pill b {
+  font-size:11px;font-weight:700;color:var(--ui-secondary);font-variant-numeric:tabular-nums;
+}
+.procurement-shell .catalog-subzone-pill:active {transform:scale(.97);}
+.procurement-shell .catalog-subzone-pill[aria-pressed="true"] {
+  background:#e8f2fc;border-color:#0071e3;color:#004a99;
+}
+.procurement-shell .catalog-subzone-pill[aria-pressed="true"] b {color:#004a99;}
+.procurement-shell .catalog-zone-hint {
+  margin:3px 0 0;font-size:12px;line-height:1.45;color:var(--ui-secondary);
 }
 .procurement-shell .catalog-toolbar h2 {font-size:22px;font-weight:600;letter-spacing:0;scroll-margin-top:140px;}
 .procurement-shell .catalog-actions {align-items:center;gap:8px;}
@@ -384,8 +435,8 @@ html.manager-gate-open,body.manager-gate-open {background:#f4f4f5 !important;}
   :is(.procurement-shell,.shell-overlay-root) [data-apple-feedback-ready] {transition:none !important;}
   .procurement-shell .procurement-content>section,
   .procurement-shell .procurement-content>div {animation:none !important;}
-  .procurement-shell :is(.header-tools button,.product-card-actions>button,.catalog-mode-indicator,.home-library-entry,.home-value-king-entry,.home-menu-entry,.home-task-bridge button) {transition:none !important;animation:none !important;}
-  .procurement-shell :is(.header-tools button,.home-library-entry,.home-value-king-entry,.home-task-bridge button,.product-card-actions>button):active {transform:none;}
+  .procurement-shell :is(.header-tools button,.product-card-actions>button,.catalog-mode-indicator,.catalog-zone-tab,.catalog-subzone-pill,.home-library-entry,.home-menu-entry,.home-task-bridge button) {transition:none !important;animation:none !important;}
+  .procurement-shell :is(.header-tools button,.catalog-zone-tab,.catalog-subzone-pill,.home-library-entry,.home-task-bridge button,.product-card-actions>button):active {transform:none;}
 }
 html[data-apple-input="keyboard"] .procurement-shell :is(.home-category-drawer,.home-xianyu-drawer)::details-content {transition:none;}
 html[data-apple-input="keyboard"] .procurement-shell :is(.home-category-drawer-chevron,.home-xianyu-chevron) svg {transition:none;}
@@ -524,6 +575,8 @@ html[data-apple-input="keyboard"] .procurement-shell :is(.home-category-drawer-c
   --product-card-meta-height: 20px;
 }
 .procurement-shell .product-card-tags {
+  display: flex !important;
+  align-items: center;
   height: var(--product-card-tags-height) !important;
   min-height: var(--product-card-tags-height) !important;
   max-height: var(--product-card-tags-height) !important;

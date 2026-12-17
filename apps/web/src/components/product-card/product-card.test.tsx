@@ -406,4 +406,90 @@ describe("ProductCard price facts", () => {
       expect(button.textContent?.trim()).toBe("");
     }
   });
+
+  it("displays 免费, 自取 badge, locationText, and 免费 reason chip for 0-yen Jimoty items without altering card slots", () => {
+    const skeleton = () => {
+      const body = host.querySelector(".product-card-body");
+      return [...(body?.children ?? [])].map((el) => el.className);
+    };
+    act(() => {
+      root.render(<ProductCard {...cardProps(makeItem())} />);
+    });
+    const baseline = skeleton();
+
+    act(() => {
+      root.render(
+        <ProductCard
+          {...cardProps(
+            makeItem({
+              priceCurrent: 0,
+              shippingFee: null,
+              quantityEst: 1,
+              locationText: "宮城県 仙台市",
+              source: { key: "jimoty", displayName: "ジモティー" },
+              sourceData: { shippingStatus: "local_pickup" },
+              valueKing: {
+                kind: "free",
+                label: "免费送出",
+                shortLabel: "免费",
+                facts: ["标价 ¥0（免费送出）"],
+              },
+            }),
+          )}
+        />,
+      );
+    });
+
+    expect(skeleton()).toEqual(baseline);
+    expect(host.querySelector(".product-card-pickup-chip")?.textContent).toBe(
+      "自取",
+    );
+    expect(host.querySelector(".product-card-media-meta")?.textContent).toContain(
+      "ジモティー",
+    );
+    expect(host.querySelector(".product-card-price-slot dt")?.textContent).toBe(
+      "自取",
+    );
+    expect(host.querySelector(".product-card-price-slot dd")?.textContent).toBe(
+      "免费",
+    );
+    expect(
+      host.querySelector(".product-card-price-slot dd")?.textContent,
+    ).not.toBe("¥0");
+    expect(host.querySelector(".product-card-meta")?.textContent).toBe(
+      "自取 · 宮城県 仙台市",
+    );
+    expect(
+      host.querySelector(".product-card-jianlou-chip")?.textContent,
+    ).toBe("免费");
+  });
+
+  it("renders jianlou reason badges for 超低价, 同款低价, and 捆包", () => {
+    for (const [kind, expected] of [
+      ["ultra_low_price", "超低价"],
+      ["high_value_low_price", "同款低价"],
+      ["ultra_low_bundle", "捆包"],
+    ] as const) {
+      act(() => {
+        root.render(
+          <ProductCard
+            {...cardProps(
+              makeItem({
+                priceCurrent: kind === "ultra_low_price" ? 300 : 3_000,
+                valueKing: {
+                  kind,
+                  label: expected,
+                  shortLabel: expected,
+                  facts: [],
+                },
+              }),
+            )}
+          />,
+        );
+      });
+      expect(
+        host.querySelector(".product-card-jianlou-chip")?.textContent,
+      ).toBe(expected);
+    }
+  });
 });

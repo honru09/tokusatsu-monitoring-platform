@@ -53,7 +53,9 @@ export function DetailPriceBreakdown({
       <dl>
         <div data-row="list-price">
           <dt>标价</dt>
-          <dd>{fmtYen(item.priceCurrent)}</dd>
+          <dd>
+            {item.priceCurrent === 0 ? "免费（¥0）" : fmtYen(item.priceCurrent)}
+          </dd>
         </div>
         <div data-row="shipping">
           <dt>邮费</dt>
@@ -88,7 +90,13 @@ export function DetailPriceBreakdown({
             总价
             {totalQualifier ? <small>（{totalQualifier}）</small> : null}
           </dt>
-          <dd>{cost.total == null ? "待确认" : fmtYen(cost.total)}</dd>
+          <dd>
+            {cost.total == null
+              ? "待确认"
+              : cost.total === 0
+                ? "免费（¥0）"
+                : fmtYen(cost.total)}
+          </dd>
         </div>
         <div data-row="total-cny">
           <dt>
