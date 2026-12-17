@@ -4,7 +4,12 @@ import {
   backfillUnmatchedListings,
   seedCatalogDictionary,
 } from "@tokusatsu/product-intelligence";
-import { connection, ensureStatusRefreshCoverage, scheduleJobs } from "./queues.js";
+import {
+  connection,
+  enqueueJimotyBootstrap,
+  ensureStatusRefreshCoverage,
+  scheduleJobs,
+} from "./queues.js";
 import { dispatchMonitoringKeywords } from "./monitoring-keywords.js";
 import { startPeriodicTask } from "./periodic-task.js";
 import { rescheduleCompletedStatusJob } from "./status-refresh-lifecycle.js";
@@ -284,6 +289,7 @@ void (async () => {
     // Scheduling first: bootstrap/repeat jobs (including prioritized ones
     // for newly added sources) must be enqueued promptly after a deploy,
     // not after minutes of dictionary seeding and backfill.
+    ["jimoty_bootstrap", enqueueJimotyBootstrap],
     ["schedule_jobs", scheduleJobs],
     ["seed_catalog_dictionary", seedCatalogDictionary],
     ["startup_cleanup", processCleanup],

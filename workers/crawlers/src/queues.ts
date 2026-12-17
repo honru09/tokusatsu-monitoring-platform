@@ -1371,6 +1371,46 @@ export async function schedulePendingAutomaticClassifications() {
   return { inspected, scheduled };
 }
 
+/**
+ * Enqueue one prioritized ジモティー search at worker startup.
+ *
+ * The static jimoty repeat/bootstrap registration further down only runs in
+ * the legacy no-DB-keywords branch; production has DB monitoring keywords,
+ * so scheduleJobs returns before ever reaching it and jimoty would wait
+ * behind the whole keyword backlog (2026-12-17: itemCount stayed 0 for
+ * hours). The hourly job id dedupes restarts within the hour while still
+ * letting a later deploy re-prove ingestion.
+ */
+export async function enqueueJimotyBootstrap(
+  env: Record<string, string | undefined> = process.env,
+) {
+  if (
+    env.REAL_ADAPTER_ENABLED !== "true" ||
+    env.JIMOTY_SEARCH_ENABLED === "false"
+  )
+    return { queued: false as const };
+  await searchQueue.add(
+    "jimoty-bootstrap",
+    {
+      adapterKey: "jimoty",
+      query: {
+        keyword: "仮面ライダー",
+        highPriority: true,
+        limit: 20,
+        pages: 1,
+        scanMode: "incremental",
+      },
+    },
+    {
+      jobId: `bootstrap-jimoty-${new Date().toISOString().slice(0, 13)}`,
+      priority: 1,
+      removeOnComplete: 50,
+      removeOnFail: 50,
+    },
+  );
+  return { queued: true as const };
+}
+
 export async function scheduleJobs() {
   const paidAutomationEnabled = automaticPaidAiEnabled();
   const backgroundAiEnabled = automaticBackgroundAiEnabled();
