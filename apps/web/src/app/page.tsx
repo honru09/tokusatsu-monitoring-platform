@@ -188,6 +188,15 @@ import {
   standalonePurchaseRecords,
 } from "../lib/purchase-history";
 import {
+  bundleAnomaly,
+  bundleMatchesFilter,
+  bundleMatchesQuery,
+  categorySubtotals,
+  groupBundlesByMonth,
+  LEDGER_CATEGORY_LABELS,
+  type LedgerFilter,
+} from "../lib/purchase-ledger";
+import {
   dedupeJobsByUrl,
   parsePurchaseLinkInput,
 } from "../lib/purchase-link-input";
@@ -2979,6 +2988,22 @@ function PurchaseRecordsPanel({
     0,
   );
   const completeTotal = authoritativePurchaseTotal(bundleGrandTotal);
+  const [ledgerQuery, setLedgerQuery] = useState("");
+  const [ledgerFilter, setLedgerFilter] = useState<LedgerFilter>("all");
+  const [expandedBundleId, setExpandedBundleId] = useState<string | null>(
+    null,
+  );
+  const subtotals = categorySubtotals(bundles);
+  const anomalyCount = bundles.filter(
+    (bundle) => bundleAnomaly(bundle) !== null,
+  ).length;
+  const visibleBundles = bundles.filter(
+    (bundle) =>
+      bundleMatchesFilter(bundle, ledgerFilter) &&
+      bundleMatchesQuery(bundle, ledgerQuery),
+  );
+  const monthGroups = groupBundlesByMonth(visibleBundles);
+  const filtering = ledgerFilter !== "all" || ledgerQuery.trim() !== "";
 
   const purchaseRow = (
     purchase: PurchaseRecord,
@@ -3067,7 +3092,7 @@ function PurchaseRecordsPanel({
       aria-labelledby="purchase-records-title"
       className="ios-surface workspace-surface mb-4 rounded-[28px] border border-black/[0.06] bg-white p-4 sm:p-5 shadow-[0_10px_30px_rgba(0,0,0,0.06)]"
     >
-      <div className="flex flex-wrap items-end justify-between gap-3 border-b border-ink/8 pb-4">
+      <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <h2
             id="purchase-records-title"
@@ -3075,23 +3100,110 @@ function PurchaseRecordsPanel({
           >
             购买记录
           </h2>
-          <p className="mt-1 text-xs text-ink/45">
-            {purchases.length} 件商品 · {bundleCount} 个购买包
+          <p className="mt-1 text-xs text-ink/60">
+            {purchases.length} 件 · {bundleCount} 个购买包
             {bundles.length < bundleCount
-              ? ` · 已显示 ${bundles.length} 个`
+              ? ` · 已载入 ${bundles.length} 个`
               : ""}
           </p>
         </div>
-        <div className="text-right">
-          <span className="block text-[10px] font-semibold text-meta">
-            总支出
-          </span>
-          <strong className="block font-mono text-[22px] font-bold tabular-nums text-ink">
-            {fmtYen(completeTotal)}
-          </strong>
-          <span className="block font-mono text-[10px] tabular-nums text-meta">
+      </div>
+
+      <div className="mt-3 rounded-[20px] bg-[#101014] p-4 text-white">
+        <span className="block text-[11px] font-semibold text-white/60">
+          总成本
+        </span>
+        <strong className="mt-0.5 block font-mono text-[26px] font-bold leading-8 tabular-nums">
+          {fmtYen(completeTotal)}
+          <span className="ml-2 align-middle font-mono text-[11px] font-medium tabular-nums text-white/60">
             {fmtCny(completeTotal, exchangeRate)}
           </span>
+        </strong>
+        {subtotals.length > 0 && (
+          <div className="mt-3 flex flex-wrap gap-1.5">
+            {subtotals.map(({ category, total, count }) => (
+              <button
+                key={category}
+                type="button"
+                aria-pressed={ledgerFilter === category}
+                onClick={() =>
+                  setLedgerFilter(
+                    ledgerFilter === category ? "all" : category,
+                  )
+                }
+                className={`inline-flex min-h-11 items-center gap-1.5 rounded-full px-3 text-[11px] font-semibold tabular-nums transition-colors ${
+                  ledgerFilter === category
+                    ? "bg-white text-ink"
+                    : "bg-white/10 text-white hover:bg-white/20"
+                }`}
+              >
+                {LEDGER_CATEGORY_LABELS[category]} {fmtYen(total)}
+                <span className="opacity-60">{count} 笔</span>
+              </button>
+            ))}
+            {anomalyCount > 0 && (
+              <button
+                type="button"
+                aria-pressed={ledgerFilter === "anomaly"}
+                onClick={() =>
+                  setLedgerFilter(
+                    ledgerFilter === "anomaly" ? "all" : "anomaly",
+                  )
+                }
+                className={`inline-flex min-h-11 items-center gap-1.5 rounded-full px-3 text-[11px] font-semibold tabular-nums transition-colors ${
+                  ledgerFilter === "anomaly"
+                    ? "bg-[#ff9f0a] text-ink"
+                    : "bg-[#ff9f0a]/20 text-[#ffb340] hover:bg-[#ff9f0a]/30"
+                }`}
+              >
+                待核对 {anomalyCount} 笔
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+
+      <div className="mt-3 grid gap-2">
+        <input
+          type="search"
+          value={ledgerQuery}
+          onChange={(event) => setLedgerQuery(event.target.value)}
+          placeholder="搜商品名、平台或备注"
+          aria-label="搜索购买记录"
+          className="min-h-11 w-full rounded-xl border border-ink/10 bg-fog/55 px-3 text-sm text-ink placeholder:text-ink/45"
+        />
+        <div
+          className="flex gap-1.5 overflow-x-auto pb-0.5"
+          role="group"
+          aria-label="购买记录筛选"
+        >
+          {(
+            [
+              ["all", "全部"],
+              ["goods", "只看商品"],
+              ["cost", "只看成本"],
+              ["anomaly", "待核对"],
+            ] as [LedgerFilter, string][]
+          ).map(([value, label]) => (
+            <button
+              key={value}
+              type="button"
+              aria-pressed={ledgerFilter === value}
+              onClick={() => setLedgerFilter(value)}
+              className={`min-h-11 shrink-0 whitespace-nowrap rounded-full px-4 text-xs font-semibold transition-colors ${
+                ledgerFilter === value
+                  ? "bg-ink text-white"
+                  : "bg-fog text-ink/70 hover:bg-black/10"
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+          {filtering && (
+            <span className="inline-flex min-h-11 shrink-0 items-center text-[11px] tabular-nums text-ink/60">
+              已载入中 {visibleBundles.length} 个购买包
+            </span>
+          )}
         </div>
       </div>
 
@@ -3120,34 +3232,49 @@ function PurchaseRecordsPanel({
         />
       ) : (
         <div className="purchase-history-list mt-3 grid min-w-0 grid-cols-1 gap-3">
-          {bundles.map((bundle) => {
+          {filtering && visibleBundles.length === 0 && (
+            <p role="status" className="rounded-2xl bg-fog/60 px-4 py-6 text-center text-sm text-ink/60">
+              已载入的记录里没有符合的。换个关键词，或加载更多后再筛。
+            </p>
+          )}
+          {monthGroups.map((group) => (
+            <div key={group.key} className="grid min-w-0 grid-cols-1 gap-3">
+              <div className="flex items-baseline justify-between gap-3 px-1 pt-1">
+                <h3 className="text-[13px] font-bold text-ink">{group.label}</h3>
+                <span className="font-mono text-[11px] font-semibold tabular-nums text-ink/60">
+                  小计 {fmtYen(group.subtotal)}
+                </span>
+              </div>
+              {group.bundles.map((bundle) => {
             const isSingle = bundle.purchases.length === 1;
+            const anomaly = bundleAnomaly(bundle);
+            const expanded = expandedBundleId === bundle.id;
             return (
               <article
                 key={bundle.id}
-                className="purchase-history-card min-w-0 w-full rounded-2xl bg-white p-3 shadow-sm ring-1 ring-ink/5"
+                className={`purchase-history-card min-w-0 w-full rounded-2xl bg-white p-3 shadow-sm ring-1 ${anomaly ? "ring-[#ff9f0a]/60" : "ring-ink/5"}`}
               >
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0">
-                    <h3 className="text-sm font-bold text-ink">
+                    <h4 className="flex flex-wrap items-center gap-1.5 text-sm font-bold text-ink">
                       {bundle.purchases.length > 1
                         ? `打包购买 · ${bundle.purchases.length} 件`
                         : "单件购买"}
-                    </h3>
-                    <p className="mt-1 text-[11px] text-meta">
+                      {anomaly && (
+                        <span className="rounded-full bg-[#ff9f0a]/15 px-2 py-0.5 text-[10px] font-bold text-[#8a5200]">
+                          {anomaly}
+                        </span>
+                      )}
+                    </h4>
+                    <p className="mt-1 text-[11px] tabular-nums text-ink/60">
                       {fmtDate(bundle.purchasedAt)}
                     </p>
-                    {bundle.note && (
-                      <p className="mt-1 whitespace-pre-wrap text-xs leading-5 text-ink/60">
-                        {bundle.note}
-                      </p>
-                    )}
                   </div>
                   <div className="shrink-0 text-right">
-                    <strong className="block font-mono text-lg font-bold tabular-nums text-ink">
+                    <strong className={`block font-mono text-lg font-bold tabular-nums ${anomaly ? "text-ink/45 line-through decoration-[#ff9f0a] decoration-2" : "text-ink"}`}>
                       {fmtYen(bundle.totalPurchaseAmount)}
                     </strong>
-                    <span className="block font-mono text-[10px] tabular-nums text-meta">
+                    <span className="block font-mono text-[10px] tabular-nums text-ink/60">
                       {fmtCny(bundle.totalPurchaseAmount, exchangeRate)}
                     </span>
                   </div>
@@ -3160,27 +3287,53 @@ function PurchaseRecordsPanel({
                     }),
                   )}
                 </div>
-                <div className="mt-2 flex flex-wrap justify-end gap-2 border-t border-ink/8 pt-3">
+                <div className="mt-2 border-t border-ink/8 pt-1">
                   <button
                     type="button"
-                    onClick={() => onEditBundle(bundle)}
-                    className="inline-flex min-h-10 items-center gap-1.5 rounded-xl bg-fog px-3 text-xs font-semibold text-ink/70"
+                    aria-expanded={expanded}
+                    onClick={() =>
+                      setExpandedBundleId(expanded ? null : bundle.id)
+                    }
+                    className="inline-flex min-h-11 items-center gap-1 rounded-xl px-2 text-xs font-semibold text-moss"
                   >
-                    <EditIcon className="h-4 w-4" />
-                    编辑 / 改价
+                    {expanded ? "收起详情" : "备注与操作"}
+                    <span aria-hidden="true">{expanded ? "▴" : "▾"}</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => onOpenHistory(bundle)}
-                    className="inline-flex min-h-10 items-center gap-1.5 rounded-xl bg-transparent px-3 text-xs font-semibold text-ink/55 hover:bg-black/5"
-                  >
-                    <HistoryIcon className="h-4 w-4" />
-                    变更历史
-                  </button>
+                  {expanded && (
+                    <div className="grid gap-2 pb-2">
+                      {bundle.note ? (
+                        <p className="whitespace-pre-wrap rounded-xl bg-fog/60 px-3 py-2 text-xs leading-5 text-ink/70">
+                          {bundle.note}
+                        </p>
+                      ) : (
+                        <p className="px-1 text-xs text-ink/60">无备注</p>
+                      )}
+                      <div className="flex flex-wrap justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => onEditBundle(bundle)}
+                          className="inline-flex min-h-11 items-center gap-1.5 rounded-xl bg-fog px-3 text-xs font-semibold text-ink/80"
+                        >
+                          <EditIcon className="h-4 w-4" />
+                          编辑 / 改价
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onOpenHistory(bundle)}
+                          className="inline-flex min-h-11 items-center gap-1.5 rounded-xl bg-transparent px-3 text-xs font-semibold text-ink/70 hover:bg-black/5"
+                        >
+                          <HistoryIcon className="h-4 w-4" />
+                          变更历史
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               </article>
             );
-          })}
+              })}
+            </div>
+          ))}
 
           {standalonePurchases.length > 0 && (
             <article className="purchase-history-card min-w-0 w-full rounded-2xl bg-white p-3 shadow-sm ring-1 ring-ink/5">
