@@ -304,6 +304,7 @@ const purchaseBundleSnapshotInclude = {
 } satisfies Prisma.PurchaseBundleInclude;
 
 const purchaseBundleApiInclude = {
+  inventoryOrder: { select: { platform: true } },
   purchases: {
     orderBy: [{ createdAt: "asc" as const }, { id: "asc" as const }],
     include: {
@@ -2022,6 +2023,9 @@ export class ItemsService {
               priceTotalEst: offCatalog.amountYen ?? 0,
               quantityEst: offCatalog.quantity ?? 1,
               importOrigin: "purchase",
+              ...(offCatalog.platform
+                ? { sourceData: { platform: offCatalog.platform } }
+                : {}),
               ...(offCatalog.imageUrl
                 ? {
                     images: {
@@ -2088,12 +2092,6 @@ export class ItemsService {
               actor,
               reason,
             );
-            const previousQuantity = effectiveMemberQuantity({
-              quantityEst: item.quantityEst,
-              quantityOverride:
-                (item.purchaseRecord as { quantityOverride?: number | null })
-                  .quantityOverride ?? null,
-            });
             await tx.purchaseRecord.update({
               where: { id: item.purchaseRecord.id },
               data: {
@@ -2328,12 +2326,6 @@ export class ItemsService {
               actor,
               reason,
             );
-            const previousQuantity = effectiveMemberQuantity({
-              quantityEst: item.quantityEst,
-              quantityOverride:
-                (item.purchaseRecord as { quantityOverride?: number | null })
-                  .quantityOverride ?? null,
-            });
             await tx.purchaseRecord.update({
               where: { id: item.purchaseRecord.id },
               data: {

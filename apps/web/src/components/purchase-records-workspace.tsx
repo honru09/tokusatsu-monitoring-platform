@@ -87,8 +87,7 @@ export function PurchaseRecordsWorkspace({
   return (
     <div className="purchases-workspace">
       <section className="ios-surface workspace-surface mb-4 rounded-[28px] border border-black/[0.06] bg-white p-5 shadow-[0_10px_30px_rgba(0,0,0,0.06)]">
-        <>
-          <div className="mb-4 border-b border-ink/8 pb-4">
+        <div className="mb-4 border-b border-ink/8 pb-4">
             <div className="flex items-center justify-between gap-3">
               <div className="flex min-w-0 items-center gap-1">
                 <h2 className="text-[15px] font-semibold text-ink">
@@ -236,19 +235,16 @@ export function PurchaseRecordsWorkspace({
               </div>
             )}
           </div>
-        </>
       </section>
-      <>
-        <div className="purchases-next-step"><span>登记完成后，继续跟踪到货与库存。</span><button type="button" onClick={onOpenOrdersTab}>查看{TERMS.orders} <span aria-hidden="true">↗</span></button></div>
-        {purchasesError && (
-          <LoadError
-            message={purchasesError}
-            onRetry={onRetryPurchases}
-            retryTestId="retry-purchases"
-          />
-        )}
-        {recordsPanel}
-      </>
+      <div className="purchases-next-step"><span>登记完成后，继续跟踪到货与库存。</span><button type="button" onClick={onOpenOrdersTab}>查看{TERMS.orders} <span aria-hidden="true">↗</span></button></div>
+      {purchasesError && (
+        <LoadError
+          message={purchasesError}
+          onRetry={onRetryPurchases}
+          retryTestId="retry-purchases"
+        />
+      )}
+      {recordsPanel}
     </div>
   );
 }

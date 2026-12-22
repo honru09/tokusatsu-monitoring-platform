@@ -208,4 +208,99 @@ describe("PurchaseRegistrationForm", () => {
       { itemId: "item-2", quantity: 1 },
     ]);
   });
+
+  it("lets blank registration switch to transport/shipping/other cost with simplified form and canonical platform", async () => {
+    renderForm([]);
+
+    const transportTab = overlay.querySelector<HTMLButtonElement>(
+      '[data-testid="registration-type-transport"]',
+    )!;
+    expect(transportTab).not.toBeNull();
+    act(() => transportTab.click());
+
+    // Simplified cost form omits goods-only inputs (quantity / platform free-text / off-catalog item row)
+    expect(
+      overlay.querySelector('[data-testid="cost-registration-fields"]'),
+    ).not.toBeNull();
+    expect(
+      overlay.querySelector('[data-testid="purchase-registration-offcatalog-title"]'),
+    ).toBeNull();
+    expect(overlay.querySelector('input[aria-label="站外商品平台"]')).toBeNull();
+    expect(overlay.querySelector('input[aria-label^="商品数量"]')).toBeNull();
+
+    const costTitle = overlay.querySelector<HTMLInputElement>(
+      '[data-testid="purchase-registration-cost-title"]',
+    )!;
+    setInputValue(costTitle, "秋叶原取货电车费");
+    const amount = overlay.querySelector<HTMLInputElement>(
+      '[data-testid="purchase-registration-amount"]',
+    )!;
+    setInputValue(amount, "628");
+
+    await act(async () => {
+      submitButton().click();
+      await Promise.resolve();
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+    expect(body.platform).toBe("交通费");
+    expect(body.totalPurchaseAmountYen).toBe(628);
+    expect(body.members).toEqual([
+      {
+        title: "秋叶原取货电车费",
+        platform: "交通费",
+        quantity: 1,
+        amountYen: 628,
+      },
+    ]);
+  });
+
+  it("submits canonical platform for postage and other-cost with default title fallback", async () => {
+    renderForm([], { initialCategory: "shipping" });
+    const amount = overlay.querySelector<HTMLInputElement>(
+      '[data-testid="purchase-registration-amount"]',
+    )!;
+    setInputValue(amount, "1430");
+
+    await act(async () => {
+      submitButton().click();
+      await Promise.resolve();
+    });
+
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+    expect(body.platform).toBe("邮费");
+    expect(body.members).toEqual([
+      { title: "邮费支出", platform: "邮费", quantity: 1, amountYen: 1430 },
+    ]);
+
+    fetchMock.mockClear();
+    const otherTab = overlay.querySelector<HTMLButtonElement>(
+      '[data-testid="registration-type-other-cost"]',
+    )!;
+    act(() => otherTab.click());
+    const otherAmount = overlay.querySelector<HTMLInputElement>(
+      '[data-testid="purchase-registration-amount"]',
+    )!;
+    setInputValue(otherAmount, "380");
+
+    await act(async () => {
+      submitButton().click();
+      await Promise.resolve();
+    });
+
+    const [, init2] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const body2 = JSON.parse(String(init2.body)) as Record<string, unknown>;
+    expect(body2.platform).toBe("其他成本");
+    expect(body2.members).toEqual([
+      {
+        title: "其他成本",
+        platform: "其他成本",
+        quantity: 1,
+        amountYen: 380,
+      },
+    ]);
+  });
 });

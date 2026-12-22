@@ -7,6 +7,12 @@ import { springs } from "../lib/motion-tokens";
 import { getShellOverlayRoot } from "../lib/shell-overlay";
 import { useTransactionPresentation } from "../lib/use-transaction-presentation";
 import { TERMS } from "../lib/terms";
+import {
+  LEDGER_CATEGORY_LABELS,
+  LEDGER_CATEGORY_PLATFORM_CANONICAL,
+  classifyPlatform,
+  type LedgerCategory,
+} from "../lib/purchase-ledger";
 import { SafeItemImage } from "./item-image";
 import transactionStyles from "./transaction-feedback.module.css";
 
@@ -23,14 +29,13 @@ import transactionStyles from "./transaction-feedback.module.css";
  * - bundle / share round: several catalog rows, all pre-selected;
  * - link analysis: rows prefilled from the analysis result
  *   (`initialAmounts` / `initialTotal` carry the suggested amounts);
- * - blank / inventory mode: no rows - the form starts with one empty
- *   off-catalog row whose title the user types in.
+ * - blank / manual mode: no rows — supports choosing between 商品 and
+ *   operating costs (路费 / 邮费 / 其他), simplifying the form for cost
+ *   entries and persisting canonical `platform` values.
  *
  * Submitting always goes to the bundle endpoint
  * (POST /items/purchases/bundles, PATCH .../:id when editing an
- * existing bundle). There is no second registration path in the web
- * app any more; the legacy single-item endpoint is only kept
- * server-side for receipt uploads and delegates to the same service.
+ * existing bundle).
  */
 
 export type PurchaseRegistrationItem = {
@@ -89,9 +94,43 @@ export type PurchaseRegistrationFormProps = {
   initialAmounts?: Record<string, number>;
   /** Bundle-level source/platform label (mainly off-catalog buys). */
   platform?: string;
+  /** Optional initial category when opening blank/manual registration. */
+  initialCategory?: LedgerCategory;
   onClose: () => void;
   onSaved: (bundle: PurchaseRegistrationSavedBundle) => void;
 };
+
+const REGISTRATION_TYPE_OPTIONS: {
+  value: LedgerCategory;
+  label: string;
+  placeholder: string;
+  defaultTitle: string;
+}[] = [
+  {
+    value: "goods",
+    label: "商品",
+    placeholder: "商品名称",
+    defaultTitle: "",
+  },
+  {
+    value: "transport",
+    label: "路费",
+    placeholder: "例如：秋叶原面交往返电车费",
+    defaultTitle: "路费支出",
+  },
+  {
+    value: "shipping",
+    label: "邮费",
+    placeholder: "例如：EMS 国际寄送邮费",
+    defaultTitle: "邮费支出",
+  },
+  {
+    value: "other-cost",
+    label: "其他",
+    placeholder: "例如：打包纸箱、气泡膜或手续费",
+    defaultTitle: "其他成本",
+  },
+];
 
 function CloseGlyph() {
   return (
@@ -120,6 +159,7 @@ export function PurchaseRegistrationForm({
   initialTotal,
   initialAmounts,
   platform,
+  initialCategory,
   onClose,
   onSaved,
 }: PurchaseRegistrationFormProps) {
@@ -159,15 +199,33 @@ export function PurchaseRegistrationForm({
   const [selectedKeys, setSelectedKeys] = useState<string[]>(() =>
     items.length
       ? items
-          .map(
-            (entry, index) => entry.itemId ?? `off-${index}`,
-          )
-          .filter((key) =>
-            initialRows.some((row) => row.key === key),
-          )
+          .map((entry, index) => entry.itemId ?? `off-${index}`)
+          .filter((key) => initialRows.some((row) => row.key === key))
       : rows.map((row) => row.key),
   );
   const selectedRows = rows.filter((row) => selectedKeys.includes(row.key));
+  const hasCatalogRows = rows.some((row) => row.itemId);
+
+  const [entryCategory, setEntryCategory] = useState<LedgerCategory>(() => {
+    if (initialCategory) return initialCategory;
+    if (!initialRows.some((row) => row.itemId) && platform?.trim()) {
+      return classifyPlatform(platform);
+    }
+    return "goods";
+  });
+  const canChooseType = !hasCatalogRows && !editing;
+  const isCostMode = canChooseType && entryCategory !== "goods";
+
+  const [costTitle, setCostTitle] = useState(
+    () => initialRows[0]?.title ?? "",
+  );
+  const [costAmount, setCostAmount] = useState(() =>
+    initialTotal != null
+      ? String(initialTotal)
+      : initialRows[0]?.amountYen != null
+        ? String(initialRows[0].amountYen)
+        : "",
+  );
 
   const purchaseFor = (row: Row) =>
     row.itemId
@@ -255,6 +313,67 @@ export function PurchaseRegistrationForm({
 
   async function submit() {
     if (savingRef.current) return;
+
+    if (isCostMode) {
+      const costCategory = entryCategory as Exclude<LedgerCategory, "goods">;
+      const option = REGISTRATION_TYPE_OPTIONS.find(
+        (entry) => entry.value === costCategory,
+      )!;
+      const parsedAmount = costAmount.trim() === "" ? NaN : Number(costAmount);
+      if (!Number.isFinite(parsedAmount) || parsedAmount < 0) {
+        setMessage("请填写有效的费用金额");
+        return;
+      }
+      const canonicalPlatform = LEDGER_CATEGORY_PLATFORM_CANONICAL[costCategory];
+      const resolvedTitle = costTitle.trim() || option.defaultTitle;
+
+      savingRef.current = true;
+      setSaving(true);
+      setMessage("");
+      try {
+        const response = await fetch(`${apiBaseUrl}/items/purchases/bundles`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            pricingMode: "per_item",
+            members: [
+              {
+                title: resolvedTitle,
+                platform: canonicalPlatform,
+                quantity: 1,
+                amountYen: parsedAmount,
+              },
+            ],
+            totalPurchaseAmountYen: parsedAmount,
+            purchasedAt: new Date(`${purchasedAt}T12:00:00+09:00`).toISOString(),
+            note: note.trim() || null,
+            platform: canonicalPlatform,
+            actor: accountId || "shared-user",
+            reason: `登记${LEDGER_CATEGORY_LABELS[costCategory]}成本`,
+          }),
+        });
+        const result = await response
+          .json()
+          .catch(() => ({ message: `API ${response.status}` }));
+        if (!response.ok)
+          throw new Error(
+            Array.isArray(result.message)
+              ? result.message.join("；")
+              : (result.message ?? "保存成本记录失败"),
+          );
+        onSaved(result.bundle as PurchaseRegistrationSavedBundle);
+        onClose();
+      } catch (error) {
+        setMessage(
+          error instanceof Error ? error.message : "保存成本记录失败",
+        );
+      } finally {
+        setSaving(false);
+        savingRef.current = false;
+      }
+      return;
+    }
+
     if (!selectedRows.length) {
       setMessage("至少选择一个商品");
       return;
@@ -362,12 +481,16 @@ export function PurchaseRegistrationForm({
     }
   }
 
-  const hasCatalogRows = rows.some((row) => row.itemId);
+  const activeCostOption = isCostMode
+    ? REGISTRATION_TYPE_OPTIONS.find((entry) => entry.value === entryCategory)!
+    : null;
   const title = editing
     ? "编辑购买包"
-    : selectedRows.length > 1
-      ? `${TERMS.registerPurchase} · ${selectedRows.length} 件`
-      : TERMS.registerPurchase;
+    : isCostMode
+      ? `登记${LEDGER_CATEGORY_LABELS[entryCategory]}`
+      : selectedRows.length > 1
+        ? `${TERMS.registerPurchase} · ${selectedRows.length} 件`
+        : TERMS.registerPurchase;
 
   return createPortal(
     <div
@@ -381,6 +504,7 @@ export function PurchaseRegistrationForm({
         ref={presentationRef}
         aria-busy={saving}
         data-submit-state={message ? "error" : saving ? "saving" : "idle"}
+        data-entry-category={entryCategory}
         onPointerDownCapture={() => {
           pointerInputRef.current = true;
         }}
@@ -402,11 +526,15 @@ export function PurchaseRegistrationForm({
             >
               {title}
             </h2>
-            <p className="mt-1 text-xs text-ink/50">
-              {editing ? `版本 ${bundle?.version}` : "保存后进入库存订单"}
+            <p className="mt-1 text-xs text-[#52525b]">
+              {editing
+                ? `版本 ${bundle?.version}`
+                : isCostMode
+                  ? `按「${LEDGER_CATEGORY_PLATFORM_CANONICAL[entryCategory as Exclude<LedgerCategory, "goods">]}」归入运营成本，与商品成本分开统计。`
+                  : "保存后进入库存订单"}
             </p>
-            {rows.length > 1 && (
-              <p className="mt-2 text-xs font-semibold text-ink/55">
+            {!isCostMode && rows.length > 1 && (
+              <p className="mt-2 text-xs font-semibold text-[#52525b]">
                 {editing
                   ? `已选 ${selectedRows.length} / 候选 ${rows.length}，可勾选增删成员`
                   : `已选 ${selectedRows.length} 件，可勾选要登记的商品`}
@@ -425,262 +553,350 @@ export function PurchaseRegistrationForm({
           </button>
         </div>
 
-        {rows.length > 1 && (
+        {canChooseType && (
           <div
-            className="ios-segment mt-4 grid grid-cols-2 rounded-xl p-1"
-            aria-label="购买计价方式"
+            className="mt-4 grid grid-cols-4 gap-1 rounded-xl bg-black/[0.06] p-1"
+            role="group"
+            aria-label="登记类型"
           >
-            <button
-              type="button"
-              aria-pressed={pricingMode === "bundle_total"}
-              onClick={() => setPricingMode("bundle_total")}
-              className="relative isolate min-h-11 rounded-lg px-3 text-xs font-semibold"
-            >
-              {pricingMode === "bundle_total" && (
-                <motion.span
-                  data-apple-motion-owned
-                  tabIndex={-1}
-                  aria-hidden="true"
-                  className={transactionStyles.pricingSelection}
-                  layoutId="purchase-pricing-selection"
-                  transition={
-                    reduceMotion || !pointerInputRef.current
-                      ? { duration: 0 }
-                      : springs.appleSelection
-                  }
-                />
-              )}
-              打包总价
-            </button>
-            <button
-              type="button"
-              aria-pressed={pricingMode === "per_item"}
-              onClick={() => setPricingMode("per_item")}
-              className="relative isolate min-h-11 rounded-lg px-3 text-xs font-semibold"
-            >
-              {pricingMode === "per_item" && (
-                <motion.span
-                  data-apple-motion-owned
-                  tabIndex={-1}
-                  aria-hidden="true"
-                  className={transactionStyles.pricingSelection}
-                  layoutId="purchase-pricing-selection"
-                  transition={
-                    reduceMotion || !pointerInputRef.current
-                      ? { duration: 0 }
-                      : springs.appleSelection
-                  }
-                />
-              )}
-              分别计价
-            </button>
+            {REGISTRATION_TYPE_OPTIONS.map((option) => {
+              const active = entryCategory === option.value;
+              return (
+                <button
+                  key={option.value}
+                  type="button"
+                  aria-pressed={active}
+                  data-testid={`registration-type-${option.value}`}
+                  onClick={() => {
+                    setEntryCategory(option.value);
+                    setMessage("");
+                  }}
+                  className={`min-h-11 whitespace-nowrap rounded-lg px-2 text-xs font-semibold transition-colors ${
+                    active
+                      ? "bg-[#101014] text-white shadow-sm"
+                      : "text-[#3f3f46] hover:bg-white/70"
+                  }`}
+                >
+                  {option.label}
+                </button>
+              );
+            })}
           </div>
         )}
 
-        <div className="mt-3 grid gap-2">
-          {rows.map((row) => {
-            const selected = selectedKeys.includes(row.key);
-            const offCatalog = !row.itemId;
-            return (
+        {isCostMode && activeCostOption ? (
+          <div className="mt-3 grid gap-3" data-testid="cost-registration-fields">
+            <label className="grid gap-1 text-xs font-semibold text-[#3f3f46]">
+              费用说明
+              <input
+                value={costTitle}
+                maxLength={300}
+                onChange={(event) => setCostTitle(event.target.value)}
+                placeholder={activeCostOption.placeholder}
+                aria-label="费用说明"
+                data-testid="purchase-registration-cost-title"
+                className="min-h-11 rounded-xl border border-ink/10 bg-white px-3 text-sm text-ink placeholder:text-[#71717a]"
+              />
+            </label>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <label className="grid gap-1 text-xs font-semibold text-[#3f3f46]">
+                金额（日元）
+                <input
+                  type="number"
+                  inputMode="numeric"
+                  min="0"
+                  value={costAmount}
+                  onChange={(event) => setCostAmount(event.target.value)}
+                  placeholder="例如 628"
+                  aria-label="费用金额"
+                  data-testid="purchase-registration-amount"
+                  className="min-h-11 rounded-xl border border-ink/10 bg-white px-3 font-mono text-sm font-bold text-ink tabular-nums placeholder:font-sans placeholder:font-normal placeholder:text-[#71717a]"
+                />
+              </label>
+              <label className="grid gap-1 text-xs font-semibold text-[#3f3f46]">
+                发生日期
+                <input
+                  type="date"
+                  value={purchasedAt}
+                  onChange={(event) => setPurchasedAt(event.target.value)}
+                  className="min-h-11 rounded-xl border border-ink/10 bg-white px-3 text-sm text-ink"
+                />
+              </label>
+            </div>
+            <label className="grid gap-1 text-xs font-semibold text-[#3f3f46]">
+              备注（选填）
+              <input
+                value={note}
+                maxLength={1000}
+                onChange={(event) => setNote(event.target.value)}
+                placeholder="例如：对应哪批取货或寄送"
+                className="min-h-11 rounded-xl border border-ink/10 bg-white px-3 text-sm text-ink placeholder:text-[#71717a]"
+              />
+            </label>
+          </div>
+        ) : (
+          <>
+            {rows.length > 1 && (
               <div
-                key={row.key}
-                className={`grid grid-cols-[36px_minmax(0,1fr)] items-start gap-2 rounded-2xl p-2 shadow-sm sm:grid-cols-[44px_48px_minmax(0,1fr)] sm:items-center ${selected ? "bg-white" : "bg-fog/40 opacity-60"}`}
+                className="ios-segment mt-4 grid grid-cols-2 rounded-xl p-1"
+                aria-label="购买计价方式"
               >
-                <label className="grid h-11 w-9 place-items-center sm:w-11">
-                  <input
-                    type="checkbox"
-                    checked={selected}
-                    onChange={() =>
-                      setSelectedKeys((current) =>
-                        selected
-                          ? current.filter((key) => key !== row.key)
-                          : [...current, row.key],
-                      )
-                    }
-                    aria-label={`选择商品 ${row.title || "站外商品"}`}
-                    className="h-5 w-5 accent-moss"
-                  />
-                </label>
-                <div className="hidden h-12 w-12 overflow-hidden rounded-xl bg-fog sm:block">
-                  <SafeItemImage
-                    src={row.imageUrl}
-                    alt={row.title || "站外商品"}
-                    className="h-full w-full object-cover"
-                  />
-                </div>
-                <div className="min-w-0">
-                  <div className="flex items-start justify-between gap-2">
-                    <span className="h-10 w-10 shrink-0 overflow-hidden rounded-lg bg-fog sm:hidden">
+                <button
+                  type="button"
+                  aria-pressed={pricingMode === "bundle_total"}
+                  onClick={() => setPricingMode("bundle_total")}
+                  className="relative isolate min-h-11 rounded-lg px-3 text-xs font-semibold"
+                >
+                  {pricingMode === "bundle_total" && (
+                    <motion.span
+                      data-apple-motion-owned
+                      tabIndex={-1}
+                      aria-hidden="true"
+                      className={transactionStyles.pricingSelection}
+                      layoutId="purchase-pricing-selection"
+                      transition={
+                        reduceMotion || !pointerInputRef.current
+                          ? { duration: 0 }
+                          : springs.appleSelection
+                      }
+                    />
+                  )}
+                  打包总价
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={pricingMode === "per_item"}
+                  onClick={() => setPricingMode("per_item")}
+                  className="relative isolate min-h-11 rounded-lg px-3 text-xs font-semibold"
+                >
+                  {pricingMode === "per_item" && (
+                    <motion.span
+                      data-apple-motion-owned
+                      tabIndex={-1}
+                      aria-hidden="true"
+                      className={transactionStyles.pricingSelection}
+                      layoutId="purchase-pricing-selection"
+                      transition={
+                        reduceMotion || !pointerInputRef.current
+                          ? { duration: 0 }
+                          : springs.appleSelection
+                      }
+                    />
+                  )}
+                  分别计价
+                </button>
+              </div>
+            )}
+
+            <div className="mt-3 grid gap-2">
+              {rows.map((row) => {
+                const selected = selectedKeys.includes(row.key);
+                const offCatalog = !row.itemId;
+                return (
+                  <div
+                    key={row.key}
+                    className={`grid grid-cols-[36px_minmax(0,1fr)] items-start gap-2 rounded-2xl p-2 shadow-sm sm:grid-cols-[44px_48px_minmax(0,1fr)] sm:items-center ${selected ? "bg-white" : "bg-fog/40 opacity-60"}`}
+                  >
+                    <label className="grid h-11 w-9 place-items-center sm:w-11">
+                      <input
+                        type="checkbox"
+                        checked={selected}
+                        onChange={() =>
+                          setSelectedKeys((current) =>
+                            selected
+                              ? current.filter((key) => key !== row.key)
+                              : [...current, row.key],
+                          )
+                        }
+                        aria-label={`选择商品 ${row.title || "站外商品"}`}
+                        className="h-5 w-5 accent-moss"
+                      />
+                    </label>
+                    <div className="hidden h-12 w-12 overflow-hidden rounded-xl bg-fog sm:block">
                       <SafeItemImage
                         src={row.imageUrl}
                         alt={row.title || "站外商品"}
                         className="h-full w-full object-cover"
                       />
-                    </span>
-                    {offCatalog ? (
-                      <input
-                        value={row.title}
-                        onChange={(event) =>
-                          updateRow(row.key, { title: event.target.value })
-                        }
-                        placeholder="商品名称"
-                        aria-label="站外商品名称"
-                        data-testid="purchase-registration-offcatalog-title"
-                        className="min-h-11 min-w-0 flex-1 rounded-xl border border-ink/10 bg-fog/50 px-3 text-sm text-ink"
-                      />
-                    ) : (
-                      <p className="line-clamp-2 text-[13px] font-semibold leading-5 text-ink">
-                        {row.title}
-                      </p>
-                    )}
-                    <span
-                      className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold ${selected ? "bg-moss/10 text-moss" : "bg-fog text-meta"}`}
-                    >
-                      {selected ? "已选" : editing ? "候选" : "待选"}
-                    </span>
-                  </div>
-                  {offCatalog && selected && (
-                    <label className="mt-1 flex items-center gap-2 text-[11px] text-meta">
-                      平台
-                      <input
-                        value={row.platform ?? ""}
-                        onChange={(event) =>
-                          updateRow(row.key, { platform: event.target.value })
-                        }
-                        placeholder="Mercari / 闲鱼…"
-                        aria-label="站外商品平台"
-                        className="min-h-11 min-w-0 flex-1 rounded-xl border border-ink/10 bg-fog/50 px-3 text-sm text-ink"
-                      />
-                    </label>
-                  )}
-                  {selected && pricingMode === "per_item" && (
-                    <label className="mt-1 flex items-center gap-2 text-[11px] text-meta">
-                      实付金额
-                      <input
-                        type="number"
-                        min="0"
-                        value={amounts[row.key] ?? ""}
-                        onChange={(event) =>
-                          setAmounts((current) => ({
-                            ...current,
-                            [row.key]: event.target.value,
-                          }))
-                        }
-                        aria-label={`实付金额 ${row.title || "站外商品"}`}
-                        data-testid="purchase-registration-amount"
-                        className="min-h-11 min-w-0 flex-1 rounded-xl border border-ink/10 bg-fog/50 px-3 font-mono text-sm text-ink"
-                      />
-                    </label>
-                  )}
-                  {selected && (
-                    <label className="mt-1 flex items-center gap-2 text-[11px] text-meta">
-                      数量
-                      <input
-                        type="number"
-                        min="1"
-                        step="1"
-                        value={quantities[row.key] ?? ""}
-                        onChange={(event) =>
-                          setQuantities((current) => ({
-                            ...current,
-                            [row.key]: event.target.value,
-                          }))
-                        }
-                        aria-label={`商品数量 ${row.title || "站外商品"}`}
-                        className="min-h-11 w-24 rounded-xl border border-ink/10 bg-fog/50 px-3 font-mono text-sm text-ink"
-                      />
-                      {row.quantityEst != null && (
-                        <span className="text-[10px] text-meta">
-                          识别 {row.quantityEst} 件，可改
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex items-start justify-between gap-2">
+                        <span className="h-10 w-10 shrink-0 overflow-hidden rounded-lg bg-fog sm:hidden">
+                          <SafeItemImage
+                            src={row.imageUrl}
+                            alt={row.title || "站外商品"}
+                            className="h-full w-full object-cover"
+                          />
                         </span>
+                        {offCatalog ? (
+                          <input
+                            value={row.title}
+                            onChange={(event) =>
+                              updateRow(row.key, { title: event.target.value })
+                            }
+                            placeholder="商品名称"
+                            aria-label="站外商品名称"
+                            data-testid="purchase-registration-offcatalog-title"
+                            className="min-h-11 min-w-0 flex-1 rounded-xl border border-ink/10 bg-fog/50 px-3 text-sm text-ink"
+                          />
+                        ) : (
+                          <p className="line-clamp-2 text-[13px] font-semibold leading-5 text-ink">
+                            {row.title}
+                          </p>
+                        )}
+                        <span
+                          className={`shrink-0 whitespace-nowrap rounded-full px-2 py-0.5 text-[10px] font-semibold ${selected ? "bg-moss/10 text-moss" : "bg-fog text-[#52525b]"}`}
+                        >
+                          {selected ? "已选" : editing ? "候选" : "待选"}
+                        </span>
+                      </div>
+                      {offCatalog && selected && (
+                        <label className="mt-1 flex items-center gap-2 text-[11px] text-[#52525b]">
+                          平台
+                          <input
+                            value={row.platform ?? ""}
+                            onChange={(event) =>
+                              updateRow(row.key, {
+                                platform: event.target.value,
+                              })
+                            }
+                            placeholder="Mercari / 闲鱼…"
+                            aria-label="站外商品平台"
+                            className="min-h-11 min-w-0 flex-1 rounded-xl border border-ink/10 bg-fog/50 px-3 text-sm text-ink"
+                          />
+                        </label>
                       )}
-                    </label>
-                  )}
-                  {offCatalog && !editing && (
-                    <button
-                      type="button"
-                      onClick={() => removeRow(row.key)}
-                      className="mt-1 min-h-11 text-[11px] font-semibold text-rust"
-                    >
-                      移除这一件
-                    </button>
-                  )}
-                </div>
-              </div>
-            );
-          })}
-        </div>
+                      {selected && pricingMode === "per_item" && (
+                        <label className="mt-1 flex items-center gap-2 text-[11px] text-[#52525b]">
+                          实付金额
+                          <input
+                            type="number"
+                            min="0"
+                            value={amounts[row.key] ?? ""}
+                            onChange={(event) =>
+                              setAmounts((current) => ({
+                                ...current,
+                                [row.key]: event.target.value,
+                              }))
+                            }
+                            aria-label={`实付金额 ${row.title || "站外商品"}`}
+                            data-testid="purchase-registration-amount"
+                            className="min-h-11 min-w-0 flex-1 rounded-xl border border-ink/10 bg-fog/50 px-3 font-mono text-sm text-ink"
+                          />
+                        </label>
+                      )}
+                      {selected && (
+                        <label className="mt-1 flex items-center gap-2 text-[11px] text-[#52525b]">
+                          数量
+                          <input
+                            type="number"
+                            min="1"
+                            step="1"
+                            value={quantities[row.key] ?? ""}
+                            onChange={(event) =>
+                              setQuantities((current) => ({
+                                ...current,
+                                [row.key]: event.target.value,
+                              }))
+                            }
+                            aria-label={`商品数量 ${row.title || "站外商品"}`}
+                            className="min-h-11 w-24 rounded-xl border border-ink/10 bg-fog/50 px-3 font-mono text-sm text-ink"
+                          />
+                          {row.quantityEst != null && (
+                            <span className="text-[10px] text-[#52525b]">
+                              识别 {row.quantityEst} 件，可改
+                            </span>
+                          )}
+                        </label>
+                      )}
+                      {offCatalog && !editing && (
+                        <button
+                          type="button"
+                          onClick={() => removeRow(row.key)}
+                          className="mt-1 min-h-11 text-[11px] font-semibold text-rust"
+                        >
+                          移除这一件
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
 
-        {!hasCatalogRows && (
-          <button
-            type="button"
-            onClick={addBlankRow}
-            className="mt-2 min-h-11 rounded-xl bg-white px-3 text-xs font-semibold text-moss shadow-sm"
-          >
-            添加一件站外商品
-          </button>
-        )}
-        {editing && rows.length > selectedRows.length && (
-          <p className="mt-2 text-xs text-ink/45">
-            未选中的候选成员会保留在列表里，方便后续补录。
-          </p>
+            {!hasCatalogRows && (
+              <button
+                type="button"
+                onClick={addBlankRow}
+                className="mt-2 min-h-11 rounded-xl bg-white px-3 text-xs font-semibold text-moss shadow-sm"
+              >
+                添加一件站外商品
+              </button>
+            )}
+            {editing && rows.length > selectedRows.length && (
+              <p className="mt-2 text-xs text-[#52525b]">
+                未选中的候选成员会保留在列表里，方便后续补录。
+              </p>
+            )}
+
+            {pricingMode === "bundle_total" && (
+              <label className="mt-3 grid gap-1 text-xs font-semibold text-[#3f3f46]">
+                打包价格
+                <input
+                  type="number"
+                  min="0"
+                  value={total}
+                  onChange={(event) => setTotal(event.target.value)}
+                  className="min-h-12 rounded-xl border border-ink/10 bg-white px-3 font-mono text-base font-bold text-ink"
+                />
+              </label>
+            )}
+            <div className="mt-3 grid gap-3 sm:grid-cols-2">
+              <label className="grid gap-1 text-xs font-semibold text-[#3f3f46]">
+                购买日期
+                <input
+                  type="date"
+                  value={purchasedAt}
+                  onChange={(event) => setPurchasedAt(event.target.value)}
+                  className="min-h-11 rounded-xl border border-ink/10 bg-white px-3 text-sm text-ink"
+                />
+              </label>
+              <label className="grid gap-1 text-xs font-semibold text-[#3f3f46]">
+                来源 / 平台
+                <input
+                  value={sourceLabel}
+                  maxLength={80}
+                  onChange={(event) => setSourceLabel(event.target.value)}
+                  placeholder="例如 Mercari"
+                  className="min-h-11 rounded-xl border border-ink/10 bg-white px-3 text-sm text-ink"
+                />
+              </label>
+            </div>
+            <label className="mt-3 grid gap-1 text-xs font-semibold text-[#3f3f46]">
+              备注
+              <input
+                value={note}
+                maxLength={1000}
+                onChange={(event) => setNote(event.target.value)}
+                placeholder="例如：含国际转运费"
+                className="min-h-11 rounded-xl border border-ink/10 bg-white px-3 text-sm text-ink"
+              />
+            </label>
+            {editing && (
+              <label className="mt-3 grid gap-1 text-xs font-semibold text-[#3f3f46]">
+                变更原因
+                <input
+                  value={reason}
+                  maxLength={1000}
+                  onChange={(event) => setReason(event.target.value)}
+                  placeholder="例如：补录实际付款金额"
+                  className="min-h-11 rounded-xl border border-ink/10 bg-white px-3 text-sm text-ink"
+                />
+              </label>
+            )}
+          </>
         )}
 
-        {pricingMode === "bundle_total" && (
-          <label className="mt-3 grid gap-1 text-xs font-semibold text-ink/55">
-            打包价格
-            <input
-              type="number"
-              min="0"
-              value={total}
-              onChange={(event) => setTotal(event.target.value)}
-              className="min-h-12 rounded-xl border border-ink/10 bg-white px-3 font-mono text-base font-bold text-ink"
-            />
-          </label>
-        )}
-        <div className="mt-3 grid gap-3 sm:grid-cols-2">
-          <label className="grid gap-1 text-xs font-semibold text-ink/55">
-            购买日期
-            <input
-              type="date"
-              value={purchasedAt}
-              onChange={(event) => setPurchasedAt(event.target.value)}
-              className="min-h-11 rounded-xl border border-ink/10 bg-white px-3 text-sm text-ink"
-            />
-          </label>
-          <label className="grid gap-1 text-xs font-semibold text-ink/55">
-            来源 / 平台
-            <input
-              value={sourceLabel}
-              maxLength={80}
-              onChange={(event) => setSourceLabel(event.target.value)}
-              placeholder="例如 Mercari"
-              className="min-h-11 rounded-xl border border-ink/10 bg-white px-3 text-sm text-ink"
-            />
-          </label>
-        </div>
-        <label className="mt-3 grid gap-1 text-xs font-semibold text-ink/55">
-          备注
-          <input
-            value={note}
-            maxLength={1000}
-            onChange={(event) => setNote(event.target.value)}
-            placeholder="例如：含国际转运费"
-            className="min-h-11 rounded-xl border border-ink/10 bg-white px-3 text-sm text-ink"
-          />
-        </label>
-        {editing && (
-          <label className="mt-3 grid gap-1 text-xs font-semibold text-ink/55">
-            变更原因
-            <input
-              value={reason}
-              maxLength={1000}
-              onChange={(event) => setReason(event.target.value)}
-              placeholder="例如：补录实际付款金额"
-              className="min-h-11 rounded-xl border border-ink/10 bg-white px-3 text-sm text-ink"
-            />
-          </label>
-        )}
         {message && (
           <p
             role="alert"

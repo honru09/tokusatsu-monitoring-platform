@@ -50,6 +50,7 @@ import { DetailSellerMeta } from "../components/detail-seller-meta";
 import { InventoryOrdersWorkspace } from "../components/inventory-orders-workspace";
 import { ShippingWorkspace } from "../components/shipping-workspace";
 import { PurchaseRecordsWorkspace } from "../components/purchase-records-workspace";
+import { PurchaseRecordsPanel } from "../components/purchase-records-panel";
 import { ContextInfo } from "../components/context-info";
 import { ProductReadingPanel } from "../components/product-reading-panel";
 import {
@@ -182,19 +183,10 @@ import {
   withoutItemDetailHistoryState,
   withItemDetailHistoryState,
 } from "../lib/item-detail-history";
-import {
-  authoritativePurchaseTotal,
-  mergePurchaseBundlePage,
-  standalonePurchaseRecords,
-} from "../lib/purchase-history";
-import {
-  bundleAnomaly,
-  bundleMatchesFilter,
-  bundleMatchesQuery,
-  categorySubtotals,
-  groupBundlesByMonth,
-  LEDGER_CATEGORY_LABELS,
-  type LedgerFilter,
+import { mergePurchaseBundlePage } from "../lib/purchase-history";
+import type {
+  LedgerCategory,
+  LedgerCostBreakdown,
 } from "../lib/purchase-ledger";
 import {
   dedupeJobsByUrl,
@@ -497,6 +489,7 @@ type PurchaseBundle = {
   note?: string | null;
   archivedAt?: string | null;
   version: number;
+  inventoryOrder?: { platform?: string | null } | null;
   purchases: PurchaseRecord[];
   audits?: PurchaseBundleAudit[];
 };
@@ -735,61 +728,6 @@ function ExternalLinkIcon({ className = "h-4 w-4" }: IconProps) {
       strokeLinejoin="round"
     >
       <path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
-    </svg>
-  );
-}
-
-function EditIcon({ className = "h-4 w-4" }: IconProps) {
-  return (
-    <svg
-      aria-hidden="true"
-      viewBox="0 0 24 24"
-      className={className}
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.8"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    >
-      <path d="m4 16.5-.8 4.3 4.3-.8L19 8.5a2.8 2.8 0 0 0-4-4L4 16.5Z" />
-      <path d="m13.5 6.5 4 4" />
-    </svg>
-  );
-}
-
-function HistoryIcon({ className = "h-4 w-4" }: IconProps) {
-  return (
-    <svg
-      aria-hidden="true"
-      viewBox="0 0 24 24"
-      className={className}
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.8"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    >
-      <path d="M3 12a9 9 0 1 0 3-6.7" />
-      <path d="M3 4v5h5M12 7v5l3 2" />
-    </svg>
-  );
-}
-
-function PhotoIcon({ className = "h-5 w-5" }: IconProps) {
-  return (
-    <svg
-      aria-hidden="true"
-      viewBox="0 0 24 24"
-      className={className}
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.8"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    >
-      <rect x="3" y="4" width="18" height="16" rx="2.5" />
-      <circle cx="9" cy="9" r="1.5" />
-      <path d="m4 17 4.7-4.7a2 2 0 0 1 2.8 0l2.1 2.1 1.2-1.2a2 2 0 0 1 2.8 0L21 16.6" />
     </svg>
   );
 }
@@ -2947,440 +2885,6 @@ function PurchaseBundleHistoryDialog({
   );
 }
 
-function PurchaseRecordsPanel({
-  purchases,
-  bundles,
-  bundleCount,
-  bundleGrandTotal,
-  bundlePage,
-  bundlePageCount,
-  bundlesLoading,
-  bundlesError,
-  exchangeRate,
-  onOpenItem,
-  onOpenImages,
-  onViewReceipt,
-  onEditBundle,
-  onOpenHistory,
-  onLoadMoreBundles,
-  onRetryBundles,
-}: {
-  purchases: PurchaseRecord[];
-  bundles: PurchaseBundle[];
-  bundleCount: number;
-  bundleGrandTotal: number;
-  bundlePage: number;
-  bundlePageCount: number;
-  bundlesLoading: boolean;
-  bundlesError: string;
-  exchangeRate?: number;
-  onOpenItem: (item: Item) => void;
-  onOpenImages: (item: Item) => void;
-  onViewReceipt: (purchase: PurchaseRecord, receiptId: string) => void;
-  onEditBundle: (bundle: PurchaseBundle) => void;
-  onOpenHistory: (bundle: PurchaseBundle) => void;
-  onLoadMoreBundles: () => void;
-  onRetryBundles: () => void;
-}) {
-  const standalonePurchases = standalonePurchaseRecords(purchases);
-  const standaloneTotal = standalonePurchases.reduce(
-    (sum, purchase) => sum + purchase.purchaseAmount,
-    0,
-  );
-  const completeTotal = authoritativePurchaseTotal(bundleGrandTotal);
-  const [ledgerQuery, setLedgerQuery] = useState("");
-  const [ledgerFilter, setLedgerFilter] = useState<LedgerFilter>("all");
-  const [expandedBundleId, setExpandedBundleId] = useState<string | null>(
-    null,
-  );
-  const subtotals = categorySubtotals(bundles);
-  const anomalyCount = bundles.filter(
-    (bundle) => bundleAnomaly(bundle) !== null,
-  ).length;
-  const visibleBundles = bundles.filter(
-    (bundle) =>
-      bundleMatchesFilter(bundle, ledgerFilter) &&
-      bundleMatchesQuery(bundle, ledgerQuery),
-  );
-  const monthGroups = groupBundlesByMonth(visibleBundles);
-  const filtering = ledgerFilter !== "all" || ledgerQuery.trim() !== "";
-
-  const purchaseRow = (
-    purchase: PurchaseRecord,
-    options?: { bundlePurchasedAt?: string; isSingle?: boolean },
-  ) => {
-    const isSingle = Boolean(options?.isSingle);
-    const item = purchase.item;
-    const title = itemDisplayTitle(item, "zh");
-    const firstImage = item.images?.[0]?.url;
-    const hasImage = Boolean(firstImage);
-    return (
-      <div
-        key={purchase.id}
-        className="grid min-w-0 grid-cols-[48px_minmax(0,1fr)] items-start gap-3 border-t border-ink/8 py-3 first:border-t-0"
-      >
-        <button
-          type="button"
-          onClick={() => (hasImage ? onOpenImages(item) : onOpenItem(item))}
-          aria-label={hasImage ? `查看${title}的图片` : `查看${title}详情`}
-          className="flex h-12 w-12 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-fog ring-1 ring-ink/5"
-        >
-          {hasImage ? (
-            <img
-              src={firstImage}
-              alt=""
-              loading="lazy"
-              className="h-12 w-12 rounded-lg object-cover ring-1 ring-ink/5"
-            />
-          ) : (
-            <PhotoIcon className="h-5 w-5 text-ink/30" />
-          )}
-        </button>
-        <div className="min-w-0">
-          <button
-            type="button"
-            onClick={() => onOpenItem(item)}
-            className="line-clamp-2 w-full min-w-0 break-words text-left text-sm font-semibold leading-5 text-ink transition-colors hover:text-moss"
-          >
-            {title}
-          </button>
-          <div className="mt-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[11px] text-meta">
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-              <span>
-                {sourceName(item.source.key, item.source.displayName)}
-              </span>
-              {!isSingle && <time>{fmtDate(purchase.purchasedAt)}</time>}
-              {purchase.amountAllocated === false ? (
-                <strong className="font-mono font-semibold tabular-nums text-ink/70">
-                  计入打包总价
-                </strong>
-              ) : !isSingle ? (
-                <strong className="font-mono font-semibold tabular-nums text-ink/70">
-                  {fmtYen(purchase.purchaseAmount)}
-                </strong>
-              ) : null}
-            </div>
-            {purchase.receipts.length > 0 && (
-              <div className="flex flex-wrap items-center gap-1.5">
-                {purchase.receipts.map((receipt, index) => (
-                  <button
-                    key={receipt.id}
-                    type="button"
-                    onClick={() => onViewReceipt(purchase, receipt.id)}
-                    title={receipt.fileName}
-                    className="inline-flex min-h-9 items-center gap-1 rounded-lg bg-fog px-2.5 text-[11px] font-semibold text-ink/70"
-                  >
-                    <PhotoIcon className="h-3.5 w-3.5" />
-                    凭证{purchase.receipts.length > 1 ? index + 1 : ""}
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-          {purchase.note && (
-            <p className="mt-1 whitespace-pre-wrap text-xs leading-5 text-ink/60">
-              {purchase.note}
-            </p>
-          )}
-        </div>
-      </div>
-    );
-  };
-
-  return (
-    <section
-      aria-labelledby="purchase-records-title"
-      className="ios-surface workspace-surface mb-4 rounded-[28px] border border-black/[0.06] bg-white p-4 sm:p-5 shadow-[0_10px_30px_rgba(0,0,0,0.06)]"
-    >
-      <div className="flex flex-wrap items-end justify-between gap-3">
-        <div>
-          <h2
-            id="purchase-records-title"
-            className="font-heading text-xl font-bold text-ink"
-          >
-            购买记录
-          </h2>
-          <p className="mt-1 text-xs text-ink/60">
-            {purchases.length} 件 · {bundleCount} 个购买包
-            {bundles.length < bundleCount
-              ? ` · 已载入 ${bundles.length} 个`
-              : ""}
-          </p>
-        </div>
-      </div>
-
-      <div className="mt-3 rounded-[20px] bg-[#101014] p-4 text-white">
-        <span className="block text-[11px] font-semibold text-white/60">
-          总成本
-        </span>
-        <strong className="mt-0.5 block font-mono text-[26px] font-bold leading-8 tabular-nums">
-          {fmtYen(completeTotal)}
-          <span className="ml-2 align-middle font-mono text-[11px] font-medium tabular-nums text-white/60">
-            {fmtCny(completeTotal, exchangeRate)}
-          </span>
-        </strong>
-        {subtotals.length > 0 && (
-          <div className="mt-3 flex flex-wrap gap-1.5">
-            {subtotals.map(({ category, total, count }) => (
-              <button
-                key={category}
-                type="button"
-                aria-pressed={ledgerFilter === category}
-                onClick={() =>
-                  setLedgerFilter(
-                    ledgerFilter === category ? "all" : category,
-                  )
-                }
-                className={`inline-flex min-h-11 items-center gap-1.5 rounded-full px-3 text-[11px] font-semibold tabular-nums transition-colors ${
-                  ledgerFilter === category
-                    ? "bg-white text-ink"
-                    : "bg-white/10 text-white hover:bg-white/20"
-                }`}
-              >
-                {LEDGER_CATEGORY_LABELS[category]} {fmtYen(total)}
-                <span className="opacity-60">{count} 笔</span>
-              </button>
-            ))}
-            {anomalyCount > 0 && (
-              <button
-                type="button"
-                aria-pressed={ledgerFilter === "anomaly"}
-                onClick={() =>
-                  setLedgerFilter(
-                    ledgerFilter === "anomaly" ? "all" : "anomaly",
-                  )
-                }
-                className={`inline-flex min-h-11 items-center gap-1.5 rounded-full px-3 text-[11px] font-semibold tabular-nums transition-colors ${
-                  ledgerFilter === "anomaly"
-                    ? "bg-[#ff9f0a] text-ink"
-                    : "bg-[#ff9f0a]/20 text-[#ffb340] hover:bg-[#ff9f0a]/30"
-                }`}
-              >
-                待核对 {anomalyCount} 笔
-              </button>
-            )}
-          </div>
-        )}
-      </div>
-
-      <div className="mt-3 grid gap-2">
-        <input
-          type="search"
-          value={ledgerQuery}
-          onChange={(event) => setLedgerQuery(event.target.value)}
-          placeholder="搜商品名、平台或备注"
-          aria-label="搜索购买记录"
-          className="min-h-11 w-full rounded-xl border border-ink/10 bg-fog/55 px-3 text-sm text-ink placeholder:text-ink/45"
-        />
-        <div
-          className="flex gap-1.5 overflow-x-auto pb-0.5"
-          role="group"
-          aria-label="购买记录筛选"
-        >
-          {(
-            [
-              ["all", "全部"],
-              ["goods", "只看商品"],
-              ["cost", "只看成本"],
-              ["anomaly", "待核对"],
-            ] as [LedgerFilter, string][]
-          ).map(([value, label]) => (
-            <button
-              key={value}
-              type="button"
-              aria-pressed={ledgerFilter === value}
-              onClick={() => setLedgerFilter(value)}
-              className={`min-h-11 shrink-0 whitespace-nowrap rounded-full px-4 text-xs font-semibold transition-colors ${
-                ledgerFilter === value
-                  ? "bg-ink text-white"
-                  : "bg-fog text-ink/70 hover:bg-black/10"
-              }`}
-            >
-              {label}
-            </button>
-          ))}
-          {filtering && (
-            <span className="inline-flex min-h-11 shrink-0 items-center text-[11px] tabular-nums text-ink/60">
-              已载入中 {visibleBundles.length} 个购买包
-            </span>
-          )}
-        </div>
-      </div>
-
-      {bundlesLoading && bundles.length === 0 ? (
-        <p role="status" className="py-8 text-center text-sm text-ink/45">
-          正在读取购买记录…
-        </p>
-      ) : bundlesError && bundles.length === 0 ? (
-        <div className="grid justify-items-center gap-3 py-8 text-center">
-          <p role="alert" className="text-sm font-semibold text-rust">
-            {bundlesError}
-          </p>
-          <button
-            type="button"
-            onClick={onRetryBundles}
-            className="min-h-11 rounded-xl bg-fog px-4 text-sm font-semibold text-ink"
-          >
-            重新读取
-          </button>
-        </div>
-      ) : bundles.length === 0 && standalonePurchases.length === 0 ? (
-        <EmptyState
-          art="receipt"
-          title="暂无购买记录"
-          description="登记一笔购买后，购买包和单件记录会出现在这里。"
-        />
-      ) : (
-        <div className="purchase-history-list mt-3 grid min-w-0 grid-cols-1 gap-3">
-          {filtering && visibleBundles.length === 0 && (
-            <p role="status" className="rounded-2xl bg-fog/60 px-4 py-6 text-center text-sm text-ink/60">
-              已载入的记录里没有符合的。换个关键词，或加载更多后再筛。
-            </p>
-          )}
-          {monthGroups.map((group) => (
-            <div key={group.key} className="grid min-w-0 grid-cols-1 gap-3">
-              <div className="flex items-baseline justify-between gap-3 px-1 pt-1">
-                <h3 className="text-[13px] font-bold text-ink">{group.label}</h3>
-                <span className="font-mono text-[11px] font-semibold tabular-nums text-ink/60">
-                  小计 {fmtYen(group.subtotal)}
-                </span>
-              </div>
-              {group.bundles.map((bundle) => {
-            const isSingle = bundle.purchases.length === 1;
-            const anomaly = bundleAnomaly(bundle);
-            const expanded = expandedBundleId === bundle.id;
-            return (
-              <article
-                key={bundle.id}
-                className={`purchase-history-card min-w-0 w-full rounded-2xl bg-white p-3 shadow-sm ring-1 ${anomaly ? "ring-[#ff9f0a]/60" : "ring-ink/5"}`}
-              >
-                <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0">
-                    <h4 className="flex flex-wrap items-center gap-1.5 text-sm font-bold text-ink">
-                      {bundle.purchases.length > 1
-                        ? `打包购买 · ${bundle.purchases.length} 件`
-                        : "单件购买"}
-                      {anomaly && (
-                        <span className="rounded-full bg-[#ff9f0a]/15 px-2 py-0.5 text-[10px] font-bold text-[#8a5200]">
-                          {anomaly}
-                        </span>
-                      )}
-                    </h4>
-                    <p className="mt-1 text-[11px] tabular-nums text-ink/60">
-                      {fmtDate(bundle.purchasedAt)}
-                    </p>
-                  </div>
-                  <div className="shrink-0 text-right">
-                    <strong className={`block font-mono text-lg font-bold tabular-nums ${anomaly ? "text-ink/45 line-through decoration-[#ff9f0a] decoration-2" : "text-ink"}`}>
-                      {fmtYen(bundle.totalPurchaseAmount)}
-                    </strong>
-                    <span className="block font-mono text-[10px] tabular-nums text-ink/60">
-                      {fmtCny(bundle.totalPurchaseAmount, exchangeRate)}
-                    </span>
-                  </div>
-                </div>
-                <div className="mt-2">
-                  {bundle.purchases.map((purchase) =>
-                    purchaseRow(purchase, {
-                      bundlePurchasedAt: bundle.purchasedAt,
-                      isSingle,
-                    }),
-                  )}
-                </div>
-                <div className="mt-2 border-t border-ink/8 pt-1">
-                  <button
-                    type="button"
-                    aria-expanded={expanded}
-                    onClick={() =>
-                      setExpandedBundleId(expanded ? null : bundle.id)
-                    }
-                    className="inline-flex min-h-11 items-center gap-1 rounded-xl px-2 text-xs font-semibold text-moss"
-                  >
-                    {expanded ? "收起详情" : "备注与操作"}
-                    <span aria-hidden="true">{expanded ? "▴" : "▾"}</span>
-                  </button>
-                  {expanded && (
-                    <div className="grid gap-2 pb-2">
-                      {bundle.note ? (
-                        <p className="whitespace-pre-wrap rounded-xl bg-fog/60 px-3 py-2 text-xs leading-5 text-ink/70">
-                          {bundle.note}
-                        </p>
-                      ) : (
-                        <p className="px-1 text-xs text-ink/60">无备注</p>
-                      )}
-                      <div className="flex flex-wrap justify-end gap-2">
-                        <button
-                          type="button"
-                          onClick={() => onEditBundle(bundle)}
-                          className="inline-flex min-h-11 items-center gap-1.5 rounded-xl bg-fog px-3 text-xs font-semibold text-ink/80"
-                        >
-                          <EditIcon className="h-4 w-4" />
-                          编辑 / 改价
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onOpenHistory(bundle)}
-                          className="inline-flex min-h-11 items-center gap-1.5 rounded-xl bg-transparent px-3 text-xs font-semibold text-ink/70 hover:bg-black/5"
-                        >
-                          <HistoryIcon className="h-4 w-4" />
-                          变更历史
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              </article>
-            );
-              })}
-            </div>
-          ))}
-
-          {standalonePurchases.length > 0 && (
-            <article className="purchase-history-card min-w-0 w-full rounded-2xl bg-white p-3 shadow-sm ring-1 ring-ink/5">
-              <div className="flex items-center justify-between gap-3">
-                <h3 className="text-sm font-bold text-ink">旧版单件记录</h3>
-                <strong className="font-mono text-sm tabular-nums text-ink/70">
-                  {fmtYen(standaloneTotal)}
-                </strong>
-              </div>
-              <div className="mt-2">
-                {standalonePurchases.map((purchase) => purchaseRow(purchase))}
-              </div>
-            </article>
-          )}
-
-          {bundlePage < bundlePageCount && (
-            <button
-              type="button"
-              disabled={bundlesLoading}
-              onClick={onLoadMoreBundles}
-              className="min-h-11 rounded-xl bg-fog px-4 text-sm font-semibold text-ink disabled:opacity-45"
-            >
-              {bundlesLoading
-                ? "正在读取…"
-                : `加载更多购买包（${bundles.length}/${bundleCount}）`}
-            </button>
-          )}
-          {bundlesError && bundles.length > 0 && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-rust/8 px-3 py-2">
-              <p role="alert" className="text-xs font-semibold text-rust">
-                {bundlesError}
-              </p>
-              <button
-                type="button"
-                onClick={onRetryBundles}
-                className="min-h-11 rounded-xl bg-white px-3 text-xs font-semibold text-ink"
-              >
-                重试
-              </button>
-            </div>
-          )}
-        </div>
-      )}
-    </section>
-  );
-}
-
 function IgnoreConfirmationDialog({
   item,
   translatedTitle,
@@ -3804,6 +3308,8 @@ export default function Dashboard() {
   const [purchaseBundles, setPurchaseBundles] = useState<PurchaseBundle[]>([]);
   const [purchaseBundlesTotal, setPurchaseBundlesTotal] = useState(0);
   const [purchaseGrandTotal, setPurchaseGrandTotal] = useState(0);
+  const [purchaseFinanceSummary, setPurchaseFinanceSummary] =
+    useState<LedgerCostBreakdown | null>(null);
   const [purchaseBundlesPage, setPurchaseBundlesPage] = useState(1);
   const [purchaseBundlesPageCount, setPurchaseBundlesPageCount] = useState(1);
   const [purchaseBundlesLoading, setPurchaseBundlesLoading] = useState(true);
@@ -3824,6 +3330,7 @@ export default function Dashboard() {
     initialTotal?: number;
     initialAmounts?: Record<string, number>;
     platform?: string;
+    initialCategory?: LedgerCategory;
   } | null>(null);
   const [purchaseHistoryBundle, setPurchaseHistoryBundle] =
     useState<PurchaseBundle | null>(null);
@@ -4849,10 +4356,17 @@ export default function Dashboard() {
     setPurchaseBundlesLoading(true);
     setPurchaseBundlesError("");
     try {
-      const response = await fetch(
-        `${API}/items/purchases/bundles?page=${pageToLoad}&limit=${PURCHASE_BUNDLE_PAGE_SIZE}`,
-        { cache: "no-store" },
-      );
+      const [response, summaryResponse] = await Promise.all([
+        fetch(
+          `${API}/items/purchases/bundles?page=${pageToLoad}&limit=${PURCHASE_BUNDLE_PAGE_SIZE}`,
+          { cache: "no-store" },
+        ),
+        pageToLoad === 1
+          ? fetch(`${API}/finance/summary`, { cache: "no-store" }).catch(
+              () => null,
+            )
+          : Promise.resolve(null),
+      ]);
       if (!response.ok) throw new Error(`API ${response.status}`);
       const payload = (await response.json()) as {
         bundles?: PurchaseBundle[];
@@ -4870,6 +4384,27 @@ export default function Dashboard() {
       setPurchaseGrandTotal(payload.grandTotalPurchaseAmountYen ?? 0);
       setPurchaseBundlesPage(payload.page ?? pageToLoad);
       setPurchaseBundlesPageCount(payload.pageCount ?? 1);
+      if (summaryResponse?.ok) {
+        const summaryPayload = (await summaryResponse
+          .json()
+          .catch(() => null)) as Partial<LedgerCostBreakdown> | null;
+        if (
+          summaryPayload &&
+          typeof summaryPayload.totalCostYen === "number" &&
+          typeof summaryPayload.goodsCostYen === "number" &&
+          typeof summaryPayload.transportCostYen === "number" &&
+          typeof summaryPayload.postageCostYen === "number" &&
+          typeof summaryPayload.otherCostYen === "number"
+        ) {
+          setPurchaseFinanceSummary({
+            totalCostYen: summaryPayload.totalCostYen,
+            goodsCostYen: summaryPayload.goodsCostYen,
+            transportCostYen: summaryPayload.transportCostYen,
+            postageCostYen: summaryPayload.postageCostYen,
+            otherCostYen: summaryPayload.otherCostYen,
+          });
+        }
+      }
     } catch (reason) {
       setPurchaseBundlesError(
         reason instanceof Error ? reason.message : "购买记录读取失败",
@@ -6945,6 +6480,7 @@ export default function Dashboard() {
                     bundlesLoading={purchaseBundlesLoading}
                     bundlesError={purchaseBundlesError}
                     exchangeRate={exchangeRate?.rate}
+                    financeSummary={purchaseFinanceSummary}
                     onOpenItem={(item) => void openAnalysisItem(item.id)}
                     onOpenImages={(item) => setPurchaseGallery(item)}
                     onViewReceipt={(purchase, receiptId) =>
@@ -6957,6 +6493,9 @@ export default function Dashboard() {
                     }
                     onRetryBundles={() =>
                       void loadPurchaseBundles(purchaseBundlesPage)
+                    }
+                    onOpenManualRegistration={(initialCategory) =>
+                      setPurchaseRegistration({ items: [], initialCategory })
                     }
                   />
                 }
@@ -8654,6 +8193,7 @@ export default function Dashboard() {
           initialTotal={purchaseRegistration.initialTotal}
           initialAmounts={purchaseRegistration.initialAmounts}
           platform={purchaseRegistration.platform}
+          initialCategory={purchaseRegistration.initialCategory}
           onClose={() => setPurchaseRegistration(null)}
           onSaved={(savedBundle) => {
             setPurchaseRegistration(null);
