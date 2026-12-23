@@ -92,7 +92,7 @@ const EXPLICIT_OTHER_COST_PATTERN =
   /其他成本|其它成本|其他费用|其它费用|成本费|杂费|包装|耗材|纸箱|手续费|代购费|服务费|平台费|税费|关税|仓储|维护费|その他|手数料|梱包|資材|関税|諸経費|経費|^(?:其他|其它|成本)$|other[\s_-]*cost|other[\s_-]*fee|\bmisc\b|packaging|packing|customs|handling|commission|expense|^other$/i;
 
 const GOODS_PLATFORM_PATTERN =
-  /mercari|メルカリ|煤炉|yahoo[\s_-]*auctions?|yahoo!オークション|ヤフオク|雅虎拍卖|雅虎日拍|日拍|yahoo[\s_-]*fleamarket|yahoo!フリマ|paypayフリマ|paypay[\s_-]*fleamarket|雅虎跳蚤|雅虎闲置|yahoo[\s_-]*shopping|yahoo!ショッピング|雅虎购物|rakuma|ラクマ|fril|乐天跳蚤|乐天二手|rakuten|楽天|乐天|jimoty|ジモティー|jmty|吉莫蒂|surugaya|駿河屋|骏河屋|mandarake|まんだらけ|曼陀罗|amazon|亚马逊|hard[\s_-]*off|book[\s_-]*off|hobby[\s_-]*off|lashinbang|らしんばん|指南针|amiami|あみあみ|bandai|プレミアムバンダイ|魂商店|tamashii|animate|アニメイト|2nd[\s_-]*street|セカンドストリート|xianyu|闲鱼|鹹魚|goofish|taobao|淘宝|pdd|拼多多|\bjd\b|京东|weidian|微店|千岛|实体店|中古店|线下店|面交|firecrawl|apify|playwright_page|public_page|manual_purchase|站外购买|站外商品|^(?:商品|goods|offline|mock)$|本地测试来源/i;
+  /mercari|メルカリ|煤炉|yahoo[\s_-]*auctions?|yahoo!オークション|ヤフオク|雅虎拍卖|雅虎日拍|日拍|yahoo[\s_-]*fleamarket|yahoo!フリマ|paypayフリマ|paypay[\s_-]*fleamarket|雅虎跳蚤|雅虎闲置|yahoo[\s_-]*shopping|yahoo!ショッピング|雅虎购物|rakuma|ラクマ|fril|乐天跳蚤|乐天二手|rakuten|楽天|乐天|jimoty|ジモティー|jmty|吉莫蒂|surugaya|駿河屋|骏河屋|mandarake|まんだらけ|曼陀罗|amazon|亚马逊|hard[\s_-]*off|book[\s_-]*off|hobby[\s_-]*off|lashinbang|らしんばん|指南针|amiami|あみあみ|bandai|プレミアムバンダイ|魂商店|tamashii|animate|アニメイト|2nd[\s_-]*street|セカンドストリート|xianyu|闲鱼|鹹魚|goofish|taobao|淘宝|pdd|拼多多|\bjd\b|京东|weidian|微店|千岛|实体店|中古店|线下店|线下交易|线下购买|现金交易|面交|firecrawl|apify|playwright_page|public_page|manual_purchase|站外购买|站外商品|^(?:商品|goods|offline|mock)$|本地测试来源/i;
 
 function normalizePlatformText(value: string | null | undefined): string {
   if (typeof value !== "string") return "";
