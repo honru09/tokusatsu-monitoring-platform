@@ -1,18 +1,26 @@
+.wrapper {
+  position: relative;
+  margin-top: -36px;
+  z-index: 10;
+  overflow: visible;
+}
+
 .panel {
   position: relative;
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 12px;
   padding: 0;
-  margin-top: -36px;
-  z-index: 10;
   overflow: visible;
 }
 
 @media (max-width: 639px) {
+  .wrapper {
+    margin-top: -32px;
+  }
+
   .panel {
     gap: 12px;
-    margin-top: -32px;
   }
 }
 
@@ -44,7 +52,8 @@
   font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.08em;
-  color: #8e8e93;
+  color: #b8b8c2;
+  white-space: nowrap;
 }
 
 .value {
@@ -57,7 +66,7 @@
   color: #ffffff;
 }
 
-/* Glyph-count step-downs (see Figure): 10-11 glyphs, then 12+. */
+/* Glyph-count step-downs (see Figure): 9-10 glyphs, then 11+. */
 .valueLong {
   font-size: clamp(15px, 4.2vw, 22px);
 }
@@ -77,8 +86,36 @@
 .subtitle {
   font-size: 11px;
   font-weight: 500;
-  color: #98989f;
+  color: #b8b8c2;
   margin-top: 2px;
+  white-space: nowrap;
+}
+
+.breakdown {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 12px;
+  margin-top: 8px;
+  padding: 10px 14px;
+  border-radius: 16px;
+  background: #101014;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: #d4d4d8;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.breakdown span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (min-width: 640px) {
+  .breakdown {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
 }
 
 .retry {
@@ -91,8 +128,8 @@
   border: 1px solid rgba(255, 255, 255, 0.2);
   font-size: 11px;
   font-weight: 700;
-  color: #8e8e93;
-  background: rgba(16, 16, 20, 0.6);
+  color: #d4d4d8;
+  background: rgba(16, 16, 20, 0.72);
   backdrop-filter: blur(8px);
   cursor: pointer;
 }

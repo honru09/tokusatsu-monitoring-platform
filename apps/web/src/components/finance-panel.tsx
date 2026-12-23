@@ -8,6 +8,10 @@ import styles from "./finance-panel.module.css";
 
 export type FinanceSummary = {
   totalCostYen: number;
+  goodsCostYen?: number;
+  transportCostYen?: number;
+  postageCostYen?: number;
+  otherCostYen?: number;
   totalIncomeYen: number;
   netProfitYen: number;
 };
@@ -77,11 +81,9 @@ function Figure({
 /**
  * The home money strip: one pool, three numbers - everything ever
  * spent on purchases, everything ever taken in from sales, and the
- * difference. Pinned above the todo queues; no copy beyond the labels.
- * Refetches whenever `refreshKey` changes identity: the dashboard
- * hands it the purchased-id set, which is rebuilt on every purchase
- * sync, so a purchase registered while the home stays mounted does
- * not leave stale totals on screen.
+ * difference. Pinned above the todo queues; when the API returns the
+ * 4-category split, shows a compact breakdown strip underneath so
+ * goods vs transport/postage/other costs are visible at a glance.
  */
 export function FinancePanel({
   apiBaseUrl,
@@ -109,6 +111,10 @@ export function FinancePanel({
         const payload = (await response.json()) as FinanceSummary;
         setSummary({
           totalCostYen: payload.totalCostYen ?? 0,
+          goodsCostYen: payload.goodsCostYen,
+          transportCostYen: payload.transportCostYen,
+          postageCostYen: payload.postageCostYen,
+          otherCostYen: payload.otherCostYen,
           totalIncomeYen: payload.totalIncomeYen ?? 0,
           netProfitYen: payload.netProfitYen ?? 0,
         });
@@ -120,35 +126,56 @@ export function FinancePanel({
   }, [apiBaseUrl, attempt, refreshKey]);
 
   const net = summary?.netProfitYen ?? null;
+  const hasBreakdown =
+    summary !== null &&
+    (summary.goodsCostYen !== undefined ||
+      summary.transportCostYen !== undefined ||
+      summary.postageCostYen !== undefined ||
+      summary.otherCostYen !== undefined);
+
   return (
-    <section className={styles.panel} aria-label="财务汇总">
-      <Figure
-        label={TERMS.totalCost}
-        value={summary?.totalCostYen ?? null}
-        reduceMotion={reduceMotion}
-        subtitle="累计支出"
-      />
-      <Figure
-        label={TERMS.totalIncome}
-        value={summary?.totalIncomeYen ?? null}
-        reduceMotion={reduceMotion}
-        subtitle="售出到账"
-      />
-      <Figure
-        label={TERMS.netProfit}
-        value={net}
-        reduceMotion={reduceMotion}
-        tone={net === null ? undefined : net >= 0 ? "positive" : "negative"}
-        subtitle="全周期利润"
-      />
-      {failed && (
-        <button
-          type="button"
-          className={styles.retry}
-          onClick={() => setAttempt((value) => value + 1)}
+    <section className={styles.wrapper} aria-label="财务汇总">
+      <div className={styles.panel}>
+        <Figure
+          label={TERMS.totalCost}
+          value={summary?.totalCostYen ?? null}
+          reduceMotion={reduceMotion}
+          subtitle="总投入"
+        />
+        <Figure
+          label={TERMS.totalIncome}
+          value={summary?.totalIncomeYen ?? null}
+          reduceMotion={reduceMotion}
+          subtitle="售出到账"
+        />
+        <Figure
+          label={TERMS.netProfit}
+          value={net}
+          reduceMotion={reduceMotion}
+          tone={net === null ? undefined : net >= 0 ? "positive" : "negative"}
+          subtitle="收入 − 总投入"
+        />
+        {failed && (
+          <button
+            type="button"
+            className={styles.retry}
+            onClick={() => setAttempt((value) => value + 1)}
+          >
+            重试
+          </button>
+        )}
+      </div>
+      {hasBreakdown && (
+        <div
+          className={styles.breakdown}
+          data-testid="finance-cost-breakdown"
+          aria-label="总投入分类明细"
         >
-          重试
-        </button>
+          <span>商品 {yen(summary.goodsCostYen ?? 0)}</span>
+          <span>路费 {yen(summary.transportCostYen ?? 0)}</span>
+          <span>邮费 {yen(summary.postageCostYen ?? 0)}</span>
+          <span>其他 {yen(summary.otherCostYen ?? 0)}</span>
+        </div>
       )}
     </section>
   );

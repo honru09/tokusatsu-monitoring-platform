@@ -345,6 +345,7 @@ describe("unified purchase registration", () => {
           titleRaw: "站外买的腰带",
           priceTotalEst: 9_800,
           importOrigin: "purchase",
+          sourceData: { platform: "闲鱼" },
         }),
       }),
     );
@@ -356,6 +357,36 @@ describe("unified purchase registration", () => {
     expect(orders).toHaveLength(1);
     expect(orders[0]!.platform).toBe("闲鱼");
     expect(orders[0]!.initialQuantity).toBe(2);
+  });
+
+  it("persists cost-entry platform into item sourceData and inventoryOrder for finance classification", async () => {
+    const harness = registrationHarness();
+    const service = new ItemsService(harness.prisma as never);
+
+    await service.createPurchaseBundle({
+      pricingMode: "per_item",
+      members: [
+        {
+          title: "秋叶原面交往返电车",
+          platform: "交通费",
+          amountYen: 628,
+          quantity: 1,
+        },
+      ],
+      platform: "交通费",
+      ...actorReason,
+    } as never);
+
+    expect(harness.tx.item.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          titleRaw: "秋叶原面交往返电车",
+          sourceData: { platform: "交通费" },
+        }),
+      }),
+    );
+    const orders = [...harness.inventoryOrders.values()];
+    expect(orders[0]!.platform).toBe("交通费");
   });
 
   it("rejects an off-catalog member without a title", async () => {

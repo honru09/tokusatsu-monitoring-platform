@@ -1,10 +1,37 @@
 import { describe, expect, it, vi } from "vitest";
 import { FinanceService } from "./finance.service.js";
 
+type MemberRow = {
+  purchaseAmount: number;
+  amountAllocated?: boolean;
+  item: {
+    sourceData?: unknown;
+    source: { key: string; displayName: string };
+  };
+};
+
 type BundleRow = {
   totalPurchaseAmount: number;
   archivedAt: Date | null;
+  inventoryOrder?: { platform?: string | null } | null;
+  purchases: MemberRow[];
 };
+
+function member(
+  purchaseAmount: number,
+  key: string,
+  displayName: string,
+  extra?: { amountAllocated?: boolean; sourceData?: unknown },
+): MemberRow {
+  return {
+    purchaseAmount,
+    amountAllocated: extra?.amountAllocated ?? true,
+    item: {
+      sourceData: extra?.sourceData ?? null,
+      source: { key, displayName },
+    },
+  };
+}
 
 function harness({
   bundles = [] as BundleRow[],
@@ -12,28 +39,14 @@ function harness({
 } = {}) {
   const prisma = {
     purchaseBundle: {
-      // Model the aggregate the way Prisma applies it: a row only
-      // contributes when it matches the where clause the service passes.
-      aggregate: vi.fn(
-        (args: { where?: { archivedAt?: Date | null } }) => {
-          const rows = bundles.filter((bundle) => {
-            if (!args.where) return true;
-            if (args.where.archivedAt === null)
-              return bundle.archivedAt === null;
-            return true;
-          });
-          return Promise.resolve({
-            _sum: {
-              totalPurchaseAmount: rows.length
-                ? rows.reduce(
-                    (sum, bundle) => sum + bundle.totalPurchaseAmount,
-                    0,
-                  )
-                : null,
-            },
-          });
-        },
-      ),
+      findMany: vi.fn((args: { where?: { archivedAt?: Date | null } }) => {
+        const rows = bundles.filter((bundle) => {
+          if (!args.where) return true;
+          if (args.where.archivedAt === null) return bundle.archivedAt === null;
+          return true;
+        });
+        return Promise.resolve(rows);
+      }),
     },
     salesRecord: {
       aggregate: vi.fn().mockResolvedValue({
@@ -44,43 +57,117 @@ function harness({
   return { service: new FinanceService(prisma as never), prisma };
 }
 
-function unarchived(totalPurchaseAmount: number): BundleRow {
-  return { totalPurchaseAmount, archivedAt: null };
+function unarchived(
+  totalPurchaseAmount: number,
+  purchases: MemberRow[] = [member(totalPurchaseAmount, "mercari", "Mercari")],
+  inventoryOrderPlatform?: string | null,
+): BundleRow {
+  return {
+    totalPurchaseAmount,
+    archivedAt: null,
+    inventoryOrder:
+      inventoryOrderPlatform !== undefined
+        ? { platform: inventoryOrderPlatform }
+        : null,
+    purchases,
+  };
 }
 
-function archived(totalPurchaseAmount: number): BundleRow {
-  return { totalPurchaseAmount, archivedAt: new Date("2026-10-20T00:00:00Z") };
+function archived(
+  totalPurchaseAmount: number,
+  purchases: MemberRow[] = [member(totalPurchaseAmount, "mercari", "Mercari")],
+): BundleRow {
+  return {
+    totalPurchaseAmount,
+    archivedAt: new Date("2026-10-20T00:00:00Z"),
+    inventoryOrder: null,
+    purchases,
+  };
 }
 
 describe("FinanceService.summary", () => {
-  it("maps aggregate sums to cost/income and computes net profit", async () => {
+  it("maps unarchived bundles to 4-category cost breakdown, totalCostYen, income, and netProfitYen", async () => {
     const { service, prisma } = harness({
-      bundles: [unarchived(120_000)],
+      bundles: [
+        unarchived(120_000, [member(120_000, "mercari", "Mercari")]),
+      ],
       salePrice: 150_000,
     });
 
     const result = await service.summary();
 
-    expect(prisma.purchaseBundle.aggregate).toHaveBeenCalledWith({
-      where: { archivedAt: null },
-      _sum: { totalPurchaseAmount: true },
-    });
+    expect(prisma.purchaseBundle.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { archivedAt: null },
+      }),
+    );
     expect(prisma.salesRecord.aggregate).toHaveBeenCalledWith({
       _sum: { salePrice: true },
     });
     expect(result.totalCostYen).toBe(120_000);
+    expect(result.goodsCostYen).toBe(120_000);
+    expect(result.transportCostYen).toBe(0);
+    expect(result.postageCostYen).toBe(0);
+    expect(result.otherCostYen).toBe(0);
     expect(result.totalIncomeYen).toBe(150_000);
     expect(result.netProfitYen).toBe(30_000);
     expect(typeof result.serverTime).toBe("string");
     expect(Number.isNaN(Date.parse(result.serverTime))).toBe(false);
   });
 
-  it("treats empty aggregates (null sums) as 0", async () => {
+  it("splits goods, transport, postage, and unknown/other costs using member platform rules", async () => {
+    const { service } = harness({
+      bundles: [
+        // Unallocated bundle_total of two Mercari items -> all goods
+        unarchived(15_000, [
+          member(0, "mercari", "Mercari", { amountAllocated: false }),
+          member(0, "mercari", "Mercari", { amountAllocated: false }),
+        ]),
+        // Mixed bundle: Jimoty goods + off-catalog transport via sourceData.platform
+        unarchived(5_628, [
+          member(5_000, "jimoty", "ジモティー"),
+          member(628, "manual_purchase", "站外购买", {
+            sourceData: { platform: "交通费" },
+          }),
+        ]),
+        // Postage registered via inventoryOrder.platform fallback
+        unarchived(
+          1_430,
+          [member(1_430, "manual_purchase", "站外购买")],
+          "邮费",
+        ),
+        // Unknown platform -> otherCostYen
+        unarchived(942, [member(942, "mystery_vendor", "未知平台")]),
+      ],
+      salePrice: 30_000,
+    });
+
+    const result = await service.summary();
+
+    expect(result.goodsCostYen).toBe(20_000);
+    expect(result.transportCostYen).toBe(628);
+    expect(result.postageCostYen).toBe(1_430);
+    expect(result.otherCostYen).toBe(942);
+    expect(result.totalCostYen).toBe(23_000);
+    expect(
+      result.goodsCostYen +
+        result.transportCostYen +
+        result.postageCostYen +
+        result.otherCostYen,
+    ).toBe(result.totalCostYen);
+    expect(result.netProfitYen).toBe(7_000);
+  });
+
+  it("treats empty results as 0 across all fields", async () => {
     const { service } = harness();
 
     const result = await service.summary();
 
     expect(result.totalCostYen).toBe(0);
+    expect(result.goodsCostYen).toBe(0);
+    expect(result.transportCostYen).toBe(0);
+    expect(result.postageCostYen).toBe(0);
+    expect(result.otherCostYen).toBe(0);
     expect(result.totalIncomeYen).toBe(0);
     expect(result.netProfitYen).toBe(0);
   });
@@ -101,12 +188,17 @@ describe("FinanceService.summary", () => {
     // keeps its old total; that spend now lives on the surviving bundle,
     // so counting the shell as well would double-count it.
     const { service } = harness({
-      bundles: [unarchived(105_309), archived(4_601)],
+      bundles: [
+        unarchived(105_309),
+        archived(4_601, [member(4_601, "交通费", "交通费")]),
+      ],
     });
 
     const result = await service.summary();
 
     expect(result.totalCostYen).toBe(105_309);
+    expect(result.goodsCostYen).toBe(105_309);
+    expect(result.transportCostYen).toBe(0);
     expect(result.netProfitYen).toBe(-105_309);
   });
 
@@ -118,9 +210,11 @@ describe("FinanceService.summary", () => {
 
     await expect(archivedOnly.service.summary()).resolves.toMatchObject({
       totalCostYen: 0,
+      goodsCostYen: 0,
     });
     await expect(withActive.service.summary()).resolves.toMatchObject({
       totalCostYen: 12_000,
+      goodsCostYen: 12_000,
     });
   });
 });

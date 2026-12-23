@@ -1,12 +1,13 @@
 import { Injectable } from "@nestjs/common";
 import { PrismaService } from "../prisma.service.js";
+import { summarizeFinanceCosts } from "./ledger-category.js";
 
 @Injectable()
 export class FinanceService {
   constructor(private readonly prisma: PrismaService) {}
 
   async summary() {
-    const [bundleAggregate, salesAggregate] = await Promise.all([
+    const [bundles, salesAggregate] = await Promise.all([
       // Only unarchived bundles count as cost, matching the purchases
       // ledger (listPurchases / listPurchaseBundles both filter
       // archivedAt: null). Archived bundles are the emptied shells left
@@ -14,9 +15,24 @@ export class FinanceService {
       // their members (and the spend) moved to the surviving bundle, but
       // the shell keeps its old totalPurchaseAmount for the audit trail,
       // so summing it here would double-count that spend.
-      this.prisma.purchaseBundle.aggregate({
+      this.prisma.purchaseBundle.findMany({
         where: { archivedAt: null },
-        _sum: { totalPurchaseAmount: true },
+        select: {
+          totalPurchaseAmount: true,
+          inventoryOrder: { select: { platform: true } },
+          purchases: {
+            select: {
+              purchaseAmount: true,
+              amountAllocated: true,
+              item: {
+                select: {
+                  sourceData: true,
+                  source: { select: { key: true, displayName: true } },
+                },
+              },
+            },
+          },
+        },
       }),
       // Income comes from sales_records (JPY): ResaleListing has no sold
       // status or JPY sale price — its statuses are a listing pipeline
@@ -26,13 +42,17 @@ export class FinanceService {
       }),
     ]);
 
-    const totalCostYen = bundleAggregate._sum.totalPurchaseAmount ?? 0;
+    const breakdown = summarizeFinanceCosts(bundles);
     const totalIncomeYen = salesAggregate._sum.salePrice ?? 0;
 
     return {
-      totalCostYen,
+      totalCostYen: breakdown.totalCostYen,
+      goodsCostYen: breakdown.goodsCostYen,
+      transportCostYen: breakdown.transportCostYen,
+      postageCostYen: breakdown.postageCostYen,
+      otherCostYen: breakdown.otherCostYen,
       totalIncomeYen,
-      netProfitYen: totalIncomeYen - totalCostYen,
+      netProfitYen: totalIncomeYen - breakdown.totalCostYen,
       serverTime: new Date().toISOString(),
     };
   }

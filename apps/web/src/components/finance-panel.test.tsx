@@ -62,6 +62,30 @@ describe("FinancePanel", () => {
     expect(host.textContent).toContain("¥150,500");
     expect(host.textContent).toContain("净利润");
     expect(host.textContent).toContain("¥30,500");
+    expect(host.textContent).toContain("收入 − 总投入");
+  });
+
+  it("renders the 4-category cost breakdown strip when returned by the summary endpoint", async () => {
+    fetchMock.mockResolvedValue(
+      response({
+        totalCostYen: 20_000,
+        goodsCostYen: 17_000,
+        transportCostYen: 628,
+        postageCostYen: 1_430,
+        otherCostYen: 942,
+        totalIncomeYen: 30_000,
+        netProfitYen: 10_000,
+      }),
+    );
+    await act(async () => {
+      root.render(<FinancePanel apiBaseUrl="/backend" />);
+    });
+    const strip = host.querySelector('[data-testid="finance-cost-breakdown"]');
+    expect(strip).not.toBeNull();
+    expect(strip?.textContent).toContain("商品 ¥17,000");
+    expect(strip?.textContent).toContain("路费 ¥628");
+    expect(strip?.textContent).toContain("邮费 ¥1,430");
+    expect(strip?.textContent).toContain("其他 ¥942");
   });
 
   it("steps the figure size down starting at 9 glyphs for long and 11 for xlong", async () => {
