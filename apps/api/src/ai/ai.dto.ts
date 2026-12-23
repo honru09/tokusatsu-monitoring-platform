@@ -112,6 +112,7 @@ export class InternalExecuteDto {
     "classification",
     "image_analysis",
     "seller_analysis",
+    "bundle_negotiation",
     "complex_analysis",
     "cross_validation",
     "market_analysis",
@@ -128,6 +129,10 @@ export class InternalExecuteDto {
   @IsOptional()
   @IsIn(["free_only", "free_first", "paid_allowed"])
   costPolicy?: "free_only" | "free_first" | "paid_allowed";
+
+  @IsOptional()
+  @IsIn(["realtime", "high", "background"])
+  priority?: "realtime" | "high" | "background";
 
   @IsArray()
   @ArrayNotEmpty()
@@ -201,6 +206,10 @@ export class InternalProductExecuteDto {
   @IsOptional()
   @IsIn(["free_only", "free_first", "paid_allowed"])
   costPolicy?: "free_only" | "free_first" | "paid_allowed";
+
+  @IsOptional()
+  @IsIn(["realtime", "high", "background"])
+  priority?: "realtime" | "high" | "background";
 
   @IsArray()
   @ArrayNotEmpty()

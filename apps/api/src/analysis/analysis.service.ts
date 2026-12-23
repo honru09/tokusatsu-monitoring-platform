@@ -14,6 +14,7 @@ import {
 import {
   AiGatewayService,
   type AiGatewayResult,
+  type AiRequestPriority,
 } from "../ai/ai-gateway.service.js";
 import { ProductAiService } from "../ai/product-ai.service.js";
 import type { AiCostPolicy } from "../ai/ai-router.js";
@@ -598,9 +599,17 @@ export class AnalysisService {
     };
   }
 
-  async translate(body: TranslateDto, costPolicy?: AiCostPolicy) {
+  async translate(
+    body: TranslateDto,
+    costPolicy?: AiCostPolicy,
+    priority?: AiRequestPriority,
+  ) {
     const texts = body.texts.map((text) => text.trim());
-    const execution = await this.executeTranslation(texts, costPolicy);
+    const execution = await this.executeTranslation(
+      texts,
+      costPolicy,
+      priority,
+    );
     const result = execution.data;
     const translations = Array.isArray(result.translations)
       ? result.translations.map((value, index) =>
@@ -622,7 +631,11 @@ export class AnalysisService {
     return { translations, model: execution.model, cached: execution.cached };
   }
 
-  private async executeTranslation(texts: string[], costPolicy?: AiCostPolicy) {
+  private async executeTranslation(
+    texts: string[],
+    costPolicy?: AiCostPolicy,
+    priority?: AiRequestPriority,
+  ) {
     const key = createHash("sha256")
       .update(JSON.stringify({ texts, costPolicy: costPolicy ?? "default" }))
       .digest("hex");
@@ -636,6 +649,7 @@ export class AnalysisService {
       responseSchema: batchTranslationSchema(texts),
       maxTokens: translationOutputTokenBudget(texts),
       ...(costPolicy ? { costPolicy } : {}),
+      ...(priority ? { priority } : {}),
       messages: [
         {
           role: "system",
@@ -658,6 +672,7 @@ export class AnalysisService {
     id: string,
     refresh = false,
     costPolicy?: AiCostPolicy,
+    priority?: AiRequestPriority,
   ) {
     const item = await this.prisma.item.findUnique({
       where: { id },
@@ -712,6 +727,7 @@ export class AnalysisService {
         }),
         itemId: id,
         ...(costPolicy ? { costPolicy } : {}),
+        ...(priority ? { priority } : {}),
         messages: [
           {
             role: "system",
@@ -747,6 +763,7 @@ export class AnalysisService {
         id,
         detailFields,
         costPolicy,
+        priority,
       );
       const translated = await this.prisma.item.update({
         where: { id },
@@ -805,6 +822,7 @@ export class AnalysisService {
     itemId: string,
     fields: Array<{ path: string; value: string }>,
     costPolicy?: AiCostPolicy,
+    priority?: AiRequestPriority,
   ) {
     if (!fields.length) return [];
     const chunks = publicDetailFieldChunks(fields);
@@ -835,6 +853,7 @@ export class AnalysisService {
           itemId,
           maxTokens: 4_000,
           ...(costPolicy ? { costPolicy } : {}),
+          ...(priority ? { priority } : {}),
           // A structurally incomplete response must not be replayed from the
           // long-lived translation cache. Retry only the omitted fragments.
           ...(attempt > 0 ? { bypassCache: true } : {}),

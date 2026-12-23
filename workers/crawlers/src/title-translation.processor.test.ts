@@ -66,6 +66,7 @@ describe("automatic title translation", () => {
     expect(dbMock.findMany).toHaveBeenCalledWith(
       expect.objectContaining({
         where: expect.objectContaining({ deletedAt: null }),
+        take: 30,
       }),
     );
     expect(dbMock.count).toHaveBeenCalledWith(

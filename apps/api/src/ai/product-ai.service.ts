@@ -1,8 +1,9 @@
-import { Injectable, ServiceUnavailableException } from "@nestjs/common";
+import { Injectable } from "@nestjs/common";
 import {
   AiGatewayService,
   type AiGatewayRequest,
   type AiGatewayResult,
+  type AiRequestPriority,
 } from "./ai-gateway.service.js";
 import type { AiCostPolicy, AiDataClass, AiTask } from "./ai-router.js";
 
@@ -25,13 +26,9 @@ export const PRODUCT_AI_OPERATIONS: readonly ProductAiOperation[] = [
   "translation",
 ];
 
-// Operations the scoped route actually serves; the rest of
-// PRODUCT_AI_OPERATIONS stays defined for callers but is refused in execute.
+// All product AI operations are open under MegaSeek primary routing.
 export const PRODUCT_AI_SCOPED_OPERATIONS: readonly ProductAiOperation[] = [
-  "product_identification",
-  "image_analysis",
-  "title_parsing",
-  "translation",
+  ...PRODUCT_AI_OPERATIONS,
 ];
 
 export type ProductAiInput<
@@ -44,6 +41,7 @@ export type ProductAiInput<
   cacheTtlMs?: number;
   dataClass?: AiDataClass;
   costPolicy?: AiCostPolicy;
+  priority?: AiRequestPriority;
   /** Set only by server code after every image URL was verified against storage. */
   publicImageUrlsVerified?: boolean;
 };
@@ -119,8 +117,6 @@ export class ProductAiService {
     operation: ProductAiOperation,
     input: ProductAiInput<T>,
   ): Promise<AiGatewayResult<T>> {
-    if (!PRODUCT_AI_SCOPED_OPERATIONS.includes(operation))
-      throw new ServiceUnavailableException("当前 AI 仅用于商品读取、翻译和聊天");
     const defaults = PRODUCT_AI_OPERATION_DEFAULTS[operation];
     const hasImages = Boolean(input.imageUrls?.length);
     const { publicImageUrlsVerified, ...gatewayInput } = input;

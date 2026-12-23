@@ -1,5 +1,6 @@
 import {
   classifyImages,
+  ImageAnalysisError,
   isNonRetryableImageAnalysisError,
   selectImageAnalysisUrls,
 } from "@tokusatsu/classification";
@@ -3029,6 +3030,16 @@ export async function processClassification(
       { authorization: "free" },
     );
   } catch (error) {
+    // When only text-only providers (e.g. MegaSeek) are configured, vision
+    // analysis soft-fails with AI_VISION_DEFERRED so the pipeline stays healthy
+    // without crashing or poisoning the worker queue.
+    if (error instanceof ImageAnalysisError && error.code === "AI_VISION_DEFERRED") {
+      return {
+        deferred: true,
+        reason: "no_vision_provider",
+        skipped: "vision_provider_unavailable",
+      };
+    }
     // Gateway assertion failures (image-count limit, disabled scope) fail
     // identically on every attempt; do not burn the job's retries on them.
     if (isNonRetryableImageAnalysisError(error))

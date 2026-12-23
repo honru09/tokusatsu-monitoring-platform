@@ -54,6 +54,18 @@ export async function fetchWithRetry(
 export async function processTitleTranslation() {
   if (!automaticBackgroundAiEnabled())
     return { skipped: "background_automation_not_authorized" } as const;
+  const configuredBatchSize = Number(
+    process.env.TITLE_TRANSLATION_BATCH_SIZE ?? 30,
+  );
+  const batchSize = Math.max(
+    1,
+    Math.min(
+      50,
+      Number.isFinite(configuredBatchSize)
+        ? Math.floor(configuredBatchSize)
+        : 30,
+    ),
+  );
   const items = await prisma.item.findMany({
     where: {
       titleZh: null,
@@ -65,10 +77,7 @@ export async function processTitleTranslation() {
     },
     select: { id: true, titleRaw: true },
     orderBy: [{ detectedAt: "asc" }, { id: "asc" }],
-    take: Math.max(
-      1,
-      Math.min(8, Number(process.env.TITLE_TRANSLATION_BATCH_SIZE ?? 2)),
-    ),
+    take: batchSize,
   });
   if (items.length === 0) return { translated: 0, remaining: 0 };
 
@@ -82,6 +91,7 @@ export async function processTitleTranslation() {
         headers: {
           "content-type": "application/json",
           accept: "application/json",
+          "x-ai-priority": "background",
         },
         body: JSON.stringify({
           texts: items.map((item) => item.titleRaw),

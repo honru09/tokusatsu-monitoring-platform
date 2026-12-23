@@ -1,14 +1,24 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  MEGASEEK_BROWSER_USER_AGENT,
   configuredProviderRuntimes,
   providerConfigurationStatuses,
   providerCredentialEnvironmentName,
 } from "./ai-provider-registry.js";
-import { ZHIPU_MODEL, type AiProvider } from "./ai-config.js";
+import {
+  MEGASEEK_MODEL,
+  ZHIPU_MODEL,
+  type AiProvider,
+} from "./ai-config.js";
 
 const originalEnvironment = { ...process.env };
 
 const managedEnvironment = [
+  "MEGASEEK_API_KEY",
+  "MEGASEEK_API_URL",
+  "MEGASEEK_API_TIER",
+  "MEGASEEK_CUSTOM_ENDPOINT_AUTHORIZED",
+  "MEGASEEK_PRIVATE_DATA_AUTHORIZED",
   "ZHIPU_API_KEY",
   "ZHIPU_API_URL",
   "ZHIPU_API_TIER",
@@ -59,7 +69,88 @@ describe("AI provider registry", () => {
     Object.assign(process.env, originalEnvironment);
   });
 
-  it("registers the Zhipu runtime from its credential", () => {
+  it("registers the MegaSeek runtime as primary with browser UA and OpenAI-compatible body shaping", () => {
+    process.env.MEGASEEK_API_KEY = "test-megaseek-secret";
+
+    const runtime = configuredProviderRuntimes()[0];
+
+    expect(configuredProviderRuntimes().map(({ id }) => id)).toEqual([
+      "megaseek",
+    ]);
+    expect(runtime).toMatchObject({
+      id: "megaseek",
+      label: "MegaSeek",
+      apiUrl: "https://api.megaseek.dev/v1",
+      catalogueUrl: "https://api.megaseek.dev/v1/models",
+      apiTier: "free",
+      quotaScope: "account",
+      staticModelIds: [MEGASEEK_MODEL],
+    });
+    expect(runtime?.credentialIds()).toEqual(["default"]);
+    expect(runtime?.headers(true)).toEqual({
+      accept: "application/json",
+      authorization: "Bearer test-megaseek-secret",
+      "content-type": "application/json",
+      "user-agent": MEGASEEK_BROWSER_USER_AGENT,
+    });
+    expect(runtime?.costTierFor(MEGASEEK_MODEL)).toBe("free");
+    expect(runtime?.allowsDataClass("public_market")).toBe(true);
+    expect(providerCredentialEnvironmentName("megaseek", "default")).toBe(
+      "MEGASEEK_API_KEY",
+    );
+
+    const shaped = runtime?.normalizeRequestBody({
+      model: "anything",
+      messages: [],
+      response_format: { type: "json_object" },
+      thinking: { type: "enabled" },
+      reasoning_effort: "low",
+    });
+    expect(shaped).toEqual({
+      model: MEGASEEK_MODEL,
+      messages: [],
+      stream: false,
+    });
+    expect(shaped).not.toHaveProperty("response_format");
+    expect(shaped).not.toHaveProperty("thinking");
+    expect(shaped).not.toHaveProperty("reasoning_effort");
+  });
+
+  it("keeps MegaSeek private and sensitive data blocked by default unless explicitly authorized", () => {
+    process.env.MEGASEEK_API_KEY = "test-megaseek-secret";
+
+    expect(
+      configuredProviderRuntimes()[0]?.allowsDataClass("user_private"),
+    ).toBe(false);
+    expect(
+      configuredProviderRuntimes()[0]?.allowsDataClass("sensitive_image"),
+    ).toBe(false);
+
+    process.env.MEGASEEK_PRIVATE_DATA_AUTHORIZED = "true";
+    expect(
+      configuredProviderRuntimes()[0]?.allowsDataClass("user_private"),
+    ).toBe(true);
+    expect(
+      configuredProviderRuntimes()[0]?.allowsDataClass("sensitive_image"),
+    ).toBe(true);
+  });
+
+  it("enforces the api.megaseek.dev domain whitelist and canonical /v1 path", () => {
+    process.env.MEGASEEK_API_KEY = "test-megaseek-secret";
+    process.env.MEGASEEK_API_URL = "https://untrusted-proxy.test/v1";
+    expect(configuredProviderRuntimes()).toHaveLength(0);
+
+    process.env.MEGASEEK_CUSTOM_ENDPOINT_AUTHORIZED = "true";
+    expect(configuredProviderRuntimes()).toHaveLength(0);
+
+    process.env.MEGASEEK_API_URL = "https://api.megaseek.dev/v2";
+    expect(configuredProviderRuntimes()).toHaveLength(0);
+
+    process.env.MEGASEEK_API_URL = "http://api.megaseek.dev/v1";
+    expect(configuredProviderRuntimes()).toHaveLength(0);
+  });
+
+  it("registers the Zhipu runtime from its credential as switchable fallback", () => {
     process.env.ZHIPU_API_KEY = "test-zhipu-secret";
 
     const runtime = configuredProviderRuntimes()[0];
@@ -128,7 +219,7 @@ describe("AI provider registry", () => {
     ).toBe(true);
   });
 
-  it("registers no runtime without the Zhipu credential", () => {
+  it("registers no runtime without MegaSeek or Zhipu credentials", () => {
     expect(configuredProviderRuntimes()).toEqual([]);
   });
 
@@ -156,8 +247,6 @@ describe("AI provider registry", () => {
     process.env.OVO_INTERNAL_EVALUATION = "true";
 
     expect(configuredProviderRuntimes()).toEqual([]);
-    // Removed provider ids are not part of the AiProvider type anymore;
-    // passed as plain strings they are simply not configured.
     expect(
       configuredProviderRuntimes([
         "litellm",
@@ -166,9 +255,9 @@ describe("AI provider registry", () => {
         "ovo",
       ] as unknown as AiProvider[]),
     ).toEqual([]);
-    expect(providerConfigurationStatuses().map(({ provider }) => provider)).toEqual(
-      ["zhipu"],
-    );
+    expect(
+      providerConfigurationStatuses().map(({ provider }) => provider),
+    ).toEqual(["megaseek", "zhipu"]);
   });
 
   it("rejects credentials in URLs and insecure Zhipu endpoints", () => {
@@ -187,14 +276,15 @@ describe("AI provider registry", () => {
     process.env.ZHIPU_API_URL = "https://zhipu-proxy.test/api/paas/v4";
 
     expect(configuredProviderRuntimes()).toHaveLength(0);
-    expect(providerConfigurationStatuses()[0]).toMatchObject({
+    const zhipuStatus = providerConfigurationStatuses().find(
+      ({ provider }) => provider === "zhipu",
+    );
+    expect(zhipuStatus).toMatchObject({
       provider: "zhipu",
       active: false,
       activationReason: "invalid_or_unauthorized_api_url",
     });
 
-    // The Zhipu endpoint is pinned to the canonical host and path; the
-    // generic custom-endpoint authorization does not loosen it.
     process.env.ZHIPU_CUSTOM_ENDPOINT_AUTHORIZED = "true";
     expect(configuredProviderRuntimes()).toHaveLength(0);
   });
@@ -207,8 +297,21 @@ describe("AI provider registry", () => {
     expect(configuredProviderRuntimes()).toHaveLength(0);
   });
 
-  it("reports the Zhipu configuration status without exposing the credential", () => {
+  it("reports configuration status for MegaSeek and Zhipu without exposing credentials", () => {
     expect(providerConfigurationStatuses()).toEqual([
+      expect.objectContaining({
+        provider: "megaseek",
+        label: "MegaSeek",
+        credentialEnvironmentNames: ["MEGASEEK_API_KEY"],
+        credentialConfigured: false,
+        configuredCredentialCount: 0,
+        active: false,
+        activationReason: "missing_credentials",
+        apiTier: "free",
+        quotaScope: "account",
+        publicMarketAllowed: false,
+        modelAvailabilityEvidence: "operator_static_route",
+      }),
       expect.objectContaining({
         provider: "zhipu",
         label: "智谱",
@@ -224,10 +327,20 @@ describe("AI provider registry", () => {
       }),
     ]);
 
+    process.env.MEGASEEK_API_KEY = "test-megaseek-secret";
     process.env.ZHIPU_API_KEY = "test-zhipu-secret";
     const statuses = providerConfigurationStatuses();
 
     expect(statuses).toEqual([
+      expect.objectContaining({
+        provider: "megaseek",
+        credentialConfigured: true,
+        configuredCredentialCount: 1,
+        active: true,
+        activationReason: "ready",
+        publicMarketAllowed: true,
+        privateDataAllowed: false,
+      }),
       expect.objectContaining({
         provider: "zhipu",
         credentialConfigured: true,
@@ -238,6 +351,7 @@ describe("AI provider registry", () => {
         privateDataAllowed: false,
       }),
     ]);
+    expect(JSON.stringify(statuses)).not.toContain("test-megaseek-secret");
     expect(JSON.stringify(statuses)).not.toContain("test-zhipu-secret");
   });
 });

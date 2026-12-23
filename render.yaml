@@ -43,212 +43,48 @@ services:
         value: "10000"
       - key: PROCUREMENT_MAX_UNIT_VOLUME_CM3
         value: "1000"
-      - key: BAI_API_KEY
+      # Primary AI provider: MegaSeek deepseek-v4.1-flash (text-only, free tier).
+      - key: MEGASEEK_API_KEY
         sync: false
-      - key: BAI_API_URL
-        value: https://ovo1.cn/v1
-      - key: BAI_API_TIER
-        value: unknown
-      - key: BAI_PROMOTION_MODELS
-        value: ""
-      - key: BAI_PRICING_VERIFIED_AT
-        value: ""
-      - key: OVO_API_KEY
-        sync: false
-      - key: OVO_API_URL
-        value: https://ovo1.cn/v1
-      - key: OVO_API_TIER
-        value: paid
-      - key: OVO_INTERNAL_EVALUATION
-        value: "true"
-      - key: OVO_PRODUCTION_AUTHORIZED
-        value: "true"
-      - key: OVO_PRIVATE_DATA_AUTHORIZED
-        value: "false"
-      - key: AI_PROVIDER_MAX_CONCURRENCY_OVO
-        value: "1"
-      - key: GEMINI_API_KEY
-        sync: false
-      - key: GEMINI_API_URL
-        value: https://generativelanguage.googleapis.com/v1beta/openai
-      - key: GEMINI_MODEL
-        value: gemini-3.1-flash-lite
-      - key: GEMINI_API_TIER
+      - key: MEGASEEK_API_URL
+        value: https://api.megaseek.dev/v1
+      - key: MEGASEEK_API_TIER
         value: free
-      - key: GEMINI_FREE_MODELS
-        value: ""
-      - key: GEMINI_PROMOTION_MODELS
-        value: ""
-      - key: GEMINI_PAID_MODELS
-        value: ""
-      - key: GEMINI_PRICING_VERIFIED_AT
-        value: ""
-      - key: AI_PROVIDER_MAX_CONCURRENCY_GEMINI
-        value: "3"
-      - key: AI_PROVIDER_RPM_GEMINI
-        value: "12"
-      - key: GROQ_API_KEY
-        sync: false
-      - key: GROQ_API_URL
-        value: https://api.groq.com/openai/v1
-      - key: GROQ_API_TIER
-        value: unknown
-      - key: GROQ_FREE_MODELS
-        value: ""
-      - key: GROQ_PROMOTION_MODELS
-        value: ""
-      - key: GROQ_PAID_MODELS
-        value: ""
-      - key: GROQ_PRICING_VERIFIED_AT
-        value: ""
-      - key: SILICONFLOW_API_KEY
-        sync: false
-      - key: SILICONFLOW_API_URL
-        value: https://api.siliconflow.cn/v1
-      - key: SILICONFLOW_API_TIER
-        value: unknown
-      - key: SILICONFLOW_FREE_MODELS
-        value: ""
-      - key: SILICONFLOW_PROMOTION_MODELS
-        value: ""
-      - key: SILICONFLOW_PAID_MODELS
-        value: ""
-      - key: SILICONFLOW_PRICING_VERIFIED_AT
-        value: ""
-      - key: CEREBRAS_API_KEY
-        sync: false
-      - key: CEREBRAS_API_URL
-        value: https://api.cerebras.ai/v1
-      - key: CEREBRAS_API_TIER
-        value: unknown
-      - key: CEREBRAS_FREE_MODELS
-        value: ""
-      - key: CEREBRAS_PROMOTION_MODELS
-        value: ""
-      - key: CEREBRAS_PAID_MODELS
-        value: ""
-      - key: CEREBRAS_PRICING_VERIFIED_AT
-        value: ""
-      - key: CEREBRAS_PRIVATE_DATA_AUTHORIZED
+      - key: MEGASEEK_PRIVATE_DATA_AUTHORIZED
         value: "false"
-      - key: CLOUDFLARE_AI_API_TOKEN
+      - key: MEGASEEK_DAILY_TOKEN_LIMIT
+        value: "100000000"
+      # Switchable fallback / vision provider: Zhipu glm-5.3-flash.
+      - key: ZHIPU_API_KEY
         sync: false
-      - key: CLOUDFLARE_ACCOUNT_ID
-        sync: false
-      - key: CLOUDFLARE_AI_API_URL
-        value: https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1
-      - key: CLOUDFLARE_AI_API_TIER
-        value: unknown
-      - key: CLOUDFLARE_AI_ALLOW_OVERAGE
-        value: "false"
-      - key: CLOUDFLARE_AI_DAILY_NEURON_BUDGET
-        value: "8000"
-      - key: CLOUDFLARE_AI_FREE_MODELS
-        value: ""
-      - key: CLOUDFLARE_AI_PROMOTION_MODELS
-        value: ""
-      - key: CLOUDFLARE_AI_PAID_MODELS
-        value: ""
-      - key: CLOUDFLARE_AI_PRICING_VERIFIED_AT
-        value: ""
-      - key: CLOUDFLARE_AI_PRIVATE_DATA_AUTHORIZED
-        value: "false"
-      - key: COHERE_API_KEY
-        sync: false
-      - key: COHERE_API_URL
-        value: https://api.cohere.ai/compatibility/v1
-      - key: COHERE_API_TIER
-        value: unknown
-      - key: COHERE_FREE_MODELS
-        value: ""
-      - key: COHERE_PROMOTION_MODELS
-        value: ""
-      - key: COHERE_PAID_MODELS
-        value: ""
-      - key: COHERE_PRICING_VERIFIED_AT
-        value: ""
-      - key: COHERE_INTERNAL_EVALUATION
-        value: "false"
-      - key: COHERE_PRODUCTION_AUTHORIZED
-        value: "false"
-      - key: COHERE_PRIVATE_DATA_AUTHORIZED
-        value: "false"
-      - key: NVIDIA_API_KEY
-        sync: false
-      - key: NVIDIA_API_URL
-        value: https://integrate.api.nvidia.com/v1
-      - key: NVIDIA_API_TIER
-        value: unknown
-      - key: NVIDIA_PRODUCTION_AUTHORIZED
-        value: "false"
-      - key: NVIDIA_INTERNAL_EVALUATION
-        value: "false"
-      - key: NVIDIA_PRIVATE_DATA_AUTHORIZED
-        value: "false"
-      - key: NVIDIA_FREE_MODELS
-        value: ""
-      - key: NVIDIA_PROMOTION_MODELS
-        value: ""
-      - key: NVIDIA_PAID_MODELS
-        value: ""
-      - key: NVIDIA_PRICING_VERIFIED_AT
-        value: ""
-      - key: SENSENOVA_API_KEY
-        sync: false
-      - key: SENSENOVA_TRANSLATION_API_KEY
-        sync: false
-      - key: SENSENOVA_API_URL
-        value: https://token.sensenova.cn/v1
-      - key: SENSENOVA_API_TIER
-        value: unknown
-      - key: SENSENOVA_FREE_MODELS
-        value: ""
-      - key: SENSENOVA_PROMOTION_MODELS
-        value: ""
-      - key: SENSENOVA_PAID_MODELS
-        value: ""
-      - key: SENSENOVA_PRICING_VERIFIED_AT
-        value: ""
-      - key: SENSENOVA_PRIVATE_DATA_AUTHORIZED
-        value: "false"
-      - key: OPENROUTER_API_KEY
-        sync: false
-      - key: OPENROUTER_API_URL
-        value: https://openrouter.ai/api/v1
-      - key: OPENROUTER_SITE_URL
-        value: https://tokusatsu-monitor-web.onrender.com
-      - key: OPENROUTER_APP_NAME
-        value: Kamen Procurement
-      - key: OPENROUTER_API_TIER
-        value: unknown
-      - key: OPENROUTER_FREE_MODELS
-        value: ""
-      - key: OPENROUTER_PROMOTION_MODELS
-        value: ""
-      - key: OPENROUTER_PAID_MODELS
-        value: ""
-      - key: OPENROUTER_PRICING_VERIFIED_AT
-        value: ""
+      - key: ZHIPU_API_URL
+        value: https://open.bigmodel.cn/api/paas/v4
+      - key: ZHIPU_API_TIER
+        value: promotion
+      - key: ZHIPU_PRIVATE_DATA_AUTHORIZED
+        value: "true"
+      - key: ZHIPU_FREE_TOKEN_LIMIT
+        value: "14000000"
+      - key: ZHIPU_DAILY_TOKEN_LIMIT
+        value: "200000"
+      - key: ZHIPU_FREE_RESOURCE_EXPIRES_AT
+        value: 2026-11-09T14:35:56+08:00
       - key: AI_PROVIDER_ORDER
-        value: gemini|ovo
+        value: megaseek,zhipu
+      - key: AI_EXTENDED_SCOPES_ENABLED
+        value: "true"
       - key: AI_COST_POLICY
-        value: free_first
+        value: free_only
       - key: AI_ALLOW_PAID_MODELS
-        value: "true"
-      - key: AI_PAID_PROVIDER_ALLOWLIST
-        value: ovo
+        value: "false"
       - key: AI_PUBLIC_COST_POLICY
-        value: free_first
+        value: free_only
       - key: AI_PUBLIC_ALLOW_PAID_MODELS
-        value: "true"
+        value: "false"
       - key: AI_PUBLIC_CHAT_RATE_LIMIT
         value: "12"
       - key: AI_PUBLIC_CHAT_RATE_WINDOW_MS
         value: "900000"
-      - key: AI_PUBLIC_DIAGNOSE_RATE_LIMIT
-        value: "2"
-      - key: AI_PUBLIC_DIAGNOSE_RATE_WINDOW_MS
-        value: "3600000"
       - key: AI_PUBLIC_RATE_LIMIT_MAX_BUCKETS
         value: "10000"
       - key: AI_PUBLIC_RATE_LIMIT_CLEANUP_MS
@@ -261,180 +97,24 @@ services:
         value: "60000"
       - key: AI_CATALOG_TIMEOUT_MS
         value: "5000"
-      - key: AI_PRICING_VERIFICATION_MAX_AGE_MS
-        value: "86400000"
       - key: AI_PROVIDER_CIRCUIT_COOLDOWN_MS
         value: "60000"
       - key: AI_PROVIDER_5XX_COOLDOWN_MS
         value: "900000"
       - key: AI_COOLDOWN_PROBE_INTERVAL_MS
         value: "60000"
-      - key: AI_PROVIDER_ORDER_BULK_FILTER
-        value: gemini|ovo
-      - key: AI_PROVIDER_ORDER_TRANSLATION
-        value: gemini|ovo
-      - key: AI_PROVIDER_ORDER_CLASSIFICATION
-        value: gemini|ovo
-      - key: AI_PROVIDER_ORDER_IMAGE_ANALYSIS
-        value: ovo
-      - key: AI_PROVIDER_ORDER_SELLER_ANALYSIS
-        value: gemini|ovo
-      - key: AI_PROVIDER_ORDER_COMPLEX_ANALYSIS
-        value: gemini|ovo
-      - key: AI_PROVIDER_ORDER_CROSS_VALIDATION
-        value: gemini|ovo
-      - key: AI_PROVIDER_ORDER_MARKET_ANALYSIS
-        value: gemini|ovo
-      - key: AI_PROVIDER_ORDER_CRAWLER_DIAGNOSIS
-        value: gemini|ovo
-      - key: AI_PROVIDER_ORDER_LOGISTICS_ANALYSIS
-        value: gemini|ovo
-      - key: AI_PROVIDER_ORDER_ASSISTANT_CHAT
-        value: gemini|ovo
-      - key: AI_ROUTE_GEMINI_BULK_FILTER
-        value: gemini-3.1-flash-lite
-      - key: AI_ROUTE_GEMINI_TRANSLATION
-        value: gemini-3.1-flash-lite
-      - key: AI_ROUTE_GEMINI_CLASSIFICATION
-        value: gemini-3.1-flash-lite
-      - key: AI_ROUTE_GEMINI_IMAGE_ANALYSIS
-        value: gemini-3.7-flash
-      - key: AI_ROUTE_GEMINI_SELLER_ANALYSIS
-        value: gemini-3.1-flash-lite
-      - key: AI_ROUTE_GEMINI_COMPLEX_ANALYSIS
-        value: gemini-3.1-flash-lite
-      - key: AI_ROUTE_GEMINI_CROSS_VALIDATION
-        value: gemini-3.1-flash-lite
-      - key: AI_ROUTE_GEMINI_MARKET_ANALYSIS
-        value: gemini-3.1-flash-lite
-      - key: AI_ROUTE_GEMINI_CRAWLER_DIAGNOSIS
-        value: gemini-3.1-flash-lite
-      - key: AI_ROUTE_GEMINI_LOGISTICS_ANALYSIS
-        value: gemini-3.1-flash-lite
-      - key: AI_ROUTE_GEMINI_ASSISTANT_CHAT
-        value: gemini-3.1-flash-lite
-      - key: AI_ROUTE_OVO_BULK_FILTER
-        value: "*"
-      - key: AI_ROUTE_OVO_TRANSLATION
-        value: "*"
-      - key: AI_ROUTE_OVO_CLASSIFICATION
-        value: "*"
-      - key: AI_ROUTE_OVO_IMAGE_ANALYSIS
-        value: "*"
-      - key: AI_ROUTE_OVO_SELLER_ANALYSIS
-        value: "*"
-      - key: AI_ROUTE_OVO_COMPLEX_ANALYSIS
-        value: "*"
-      - key: AI_ROUTE_OVO_CROSS_VALIDATION
-        value: "*"
-      - key: AI_ROUTE_OVO_MARKET_ANALYSIS
-        value: "*"
-      - key: AI_ROUTE_OVO_CRAWLER_DIAGNOSIS
-        value: "*"
-      - key: AI_ROUTE_OVO_LOGISTICS_ANALYSIS
-        value: "*"
-      - key: AI_ROUTE_OVO_ASSISTANT_CHAT
-        value: "*"
-      - key: AI_ROUTE_LITELLM_BULK_FILTER
-        value: fast|smart
-      - key: AI_ROUTE_LITELLM_TRANSLATION
-        value: fast|smart
-      - key: AI_ROUTE_LITELLM_CLASSIFICATION
-        value: fast|smart
-      - key: AI_ROUTE_LITELLM_IMAGE_ANALYSIS
-        value: vision|ocr
-      - key: AI_ROUTE_LITELLM_SELLER_ANALYSIS
-        value: smart|fast
-      - key: AI_ROUTE_LITELLM_COMPLEX_ANALYSIS
-        value: smart|fast
-      - key: AI_ROUTE_LITELLM_CROSS_VALIDATION
-        value: smart|fast
-      - key: AI_ROUTE_LITELLM_MARKET_ANALYSIS
-        value: smart|fast
-      - key: AI_ROUTE_LITELLM_CRAWLER_DIAGNOSIS
-        value: smart|fast
-      - key: AI_ROUTE_LITELLM_LOGISTICS_ANALYSIS
-        value: vision|smart
-      - key: AI_ROUTE_LITELLM_ASSISTANT_CHAT
-        value: smart|fast
-      - key: AI_ROUTE_CEREBRAS_BULK_FILTER
-        value: gemma-4-31b|gpt-oss-120b
-      - key: AI_ROUTE_CEREBRAS_TRANSLATION
-        value: gemma-4-31b|gpt-oss-120b
-      - key: AI_ROUTE_CEREBRAS_CLASSIFICATION
-        value: gemma-4-31b|gpt-oss-120b
-      - key: AI_ROUTE_CEREBRAS_IMAGE_ANALYSIS
-        value: gemma-4-31b
-      - key: AI_ROUTE_CEREBRAS_SELLER_ANALYSIS
-        value: gpt-oss-120b|gemma-4-31b
-      - key: AI_ROUTE_CEREBRAS_COMPLEX_ANALYSIS
-        value: gpt-oss-120b|gemma-4-31b
-      - key: AI_ROUTE_CEREBRAS_CROSS_VALIDATION
-        value: gpt-oss-120b|gemma-4-31b
-      - key: AI_ROUTE_CEREBRAS_MARKET_ANALYSIS
-        value: gpt-oss-120b|gemma-4-31b
-      - key: AI_ROUTE_CEREBRAS_CRAWLER_DIAGNOSIS
-        value: gpt-oss-120b|gemma-4-31b
-      - key: AI_ROUTE_CEREBRAS_LOGISTICS_ANALYSIS
-        value: gemma-4-31b|gpt-oss-120b
-      - key: AI_ROUTE_CEREBRAS_ASSISTANT_CHAT
-        value: gpt-oss-120b|gemma-4-31b
-      - key: AI_ROUTE_CLOUDFLARE_BULK_FILTER
-        value: "@cf/google/gemma-4-26b-a4b-it|@cf/zai-org/glm-4.7-flash|@cf/openai/gpt-oss-120b"
-      - key: AI_ROUTE_CLOUDFLARE_TRANSLATION
-        value: "@cf/zai-org/glm-4.7-flash|@cf/google/gemma-4-26b-a4b-it|@cf/openai/gpt-oss-120b"
-      - key: AI_ROUTE_CLOUDFLARE_CLASSIFICATION
-        value: "@cf/google/gemma-4-26b-a4b-it|@cf/zai-org/glm-4.7-flash|@cf/openai/gpt-oss-120b"
-      - key: AI_ROUTE_CLOUDFLARE_IMAGE_ANALYSIS
-        value: "@cf/meta/llama-3.2-11b-vision-instruct|@cf/google/gemma-4-26b-a4b-it"
-      - key: AI_ROUTE_CLOUDFLARE_SELLER_ANALYSIS
-        value: "@cf/zai-org/glm-4.7-flash|@cf/nvidia/nemotron-3-120b-a12b|@cf/openai/gpt-oss-120b"
-      - key: AI_ROUTE_CLOUDFLARE_COMPLEX_ANALYSIS
-        value: "@cf/nvidia/nemotron-3-120b-a12b|@cf/openai/gpt-oss-120b|@cf/zai-org/glm-4.7-flash"
-      - key: AI_ROUTE_CLOUDFLARE_CROSS_VALIDATION
-        value: "@cf/nvidia/nemotron-3-120b-a12b|@cf/openai/gpt-oss-120b|@cf/zai-org/glm-4.7-flash"
-      - key: AI_ROUTE_CLOUDFLARE_MARKET_ANALYSIS
-        value: "@cf/nvidia/nemotron-3-120b-a12b|@cf/zai-org/glm-4.7-flash|@cf/openai/gpt-oss-120b"
-      - key: AI_ROUTE_CLOUDFLARE_CRAWLER_DIAGNOSIS
-        value: "@cf/openai/gpt-oss-120b|@cf/nvidia/nemotron-3-120b-a12b|@cf/zai-org/glm-4.7-flash"
-      - key: AI_ROUTE_CLOUDFLARE_LOGISTICS_ANALYSIS
-        value: "@cf/zai-org/glm-4.7-flash|@cf/google/gemma-4-26b-a4b-it"
-      - key: AI_ROUTE_CLOUDFLARE_ASSISTANT_CHAT
-        value: "@cf/zai-org/glm-4.7-flash|@cf/google/gemma-4-26b-a4b-it|@cf/nvidia/nemotron-3-120b-a12b"
-      - key: AI_ROUTE_COHERE_BULK_FILTER
-        value: command-a-plus-05-2026|command-a-reasoning-08-2025
-      - key: AI_ROUTE_COHERE_TRANSLATION
-        value: command-a-translate-08-2025|command-a-plus-05-2026
-      - key: AI_ROUTE_COHERE_CLASSIFICATION
-        value: command-a-plus-05-2026|command-a-reasoning-08-2025
-      - key: AI_ROUTE_COHERE_IMAGE_ANALYSIS
-        value: command-a-plus-05-2026
-      - key: AI_ROUTE_COHERE_SELLER_ANALYSIS
-        value: command-a-plus-05-2026|command-a-reasoning-08-2025
-      - key: AI_ROUTE_COHERE_COMPLEX_ANALYSIS
-        value: command-a-reasoning-08-2025|command-a-plus-05-2026
-      - key: AI_ROUTE_COHERE_CROSS_VALIDATION
-        value: command-a-reasoning-08-2025|command-a-plus-05-2026
-      - key: AI_ROUTE_COHERE_MARKET_ANALYSIS
-        value: command-a-reasoning-08-2025|command-a-plus-05-2026
-      - key: AI_ROUTE_COHERE_CRAWLER_DIAGNOSIS
-        value: command-a-reasoning-08-2025|command-a-plus-05-2026
-      - key: AI_ROUTE_COHERE_LOGISTICS_ANALYSIS
-        value: command-a-plus-05-2026|command-a-reasoning-08-2025
-      - key: AI_ROUTE_COHERE_ASSISTANT_CHAT
-        value: command-a-plus-05-2026|command-a-reasoning-08-2025
       - key: AI_INTERNAL_TOKEN
         sync: false
       - key: AI_TIMEOUT_MS
-        value: "30000"
+        value: "60000"
       - key: AI_MODEL_TIMEOUT_MS
-        value: "30000"
+        value: "60000"
       - key: AI_BACKGROUND_MODEL_TIMEOUT_MS
-        value: "45000"
+        value: "60000"
       - key: AI_GATEWAY_DEADLINE_MS
         value: "240000"
       - key: AI_HTTP_RETRIES
-        value: "1"
+        value: "2"
       - key: AI_CHAT_PLANNER_ENABLED
         value: "false"
       # The API uses the same refresh/stale contract as the worker when
@@ -551,36 +231,14 @@ services:
         value: "false"
       # Provider credentials are intentionally API-only. Empty Worker values
       # make the isolation explicit even if environment groups are added later.
-      - key: BAI_API_KEY
+      - key: MEGASEEK_API_KEY
         value: ""
-      - key: OVO_API_KEY
-        value: ""
-      - key: GEMINI_API_KEY
-        value: ""
-      - key: GROQ_API_KEY
-        value: ""
-      - key: SILICONFLOW_API_KEY
-        value: ""
-      - key: CEREBRAS_API_KEY
-        value: ""
-      - key: CLOUDFLARE_AI_API_TOKEN
-        value: ""
-      - key: CLOUDFLARE_ACCOUNT_ID
-        value: ""
-      - key: COHERE_API_KEY
-        value: ""
-      - key: NVIDIA_API_KEY
-        value: ""
-      - key: SENSENOVA_API_KEY
-        value: ""
-      - key: SENSENOVA_TRANSLATION_API_KEY
-        value: ""
-      - key: OPENROUTER_API_KEY
+      - key: ZHIPU_API_KEY
         value: ""
       - key: AI_INTERNAL_TOKEN
         sync: false
       - key: AI_TIMEOUT_MS
-        value: "30000"
+        value: "60000"
       - key: AI_GATEWAY_CLIENT_TIMEOUT_MS
         value: "270000"
       - key: TITLE_TRANSLATION_INTERVAL_MS
@@ -588,17 +246,19 @@ services:
       - key: DETAIL_TRANSLATION_INTERVAL_MS
         value: "60000"
       - key: TITLE_TRANSLATION_BATCH_SIZE
-        value: "4"
+        value: "30"
       - key: DETAIL_TRANSLATION_BATCH_SIZE
-        value: "2"
+        value: "8"
       - key: IMAGE_CLASSIFICATION_RPM
         value: "2"
       - key: TITLE_TRANSLATION_RPM
-        value: "2"
+        value: "3"
       - key: DETAIL_TRANSLATION_RPM
-        value: "1"
+        value: "2"
       - key: BACKGROUND_AI_PAID_AUTOMATION_ENABLED
         value: "false"
+      - key: BACKGROUND_AI_FREE_AUTOMATION_ENABLED
+        value: "true"
       - key: MARKET_INTEL_INTERVAL_MS
         value: "3600000"
       - key: MARKET_INTEL_MAX_AGE_DAYS

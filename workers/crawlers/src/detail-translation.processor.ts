@@ -54,6 +54,7 @@ async function unavailableCode(response: Response) {
         "AI_GATEWAY_CAPACITY_COOLDOWN",
         "AI_GATEWAY_CATALOGUE_UNAVAILABLE",
         "AI_GATEWAY_NO_FREE_MODEL",
+        "AI_BACKGROUND_QUOTA_DEGRADED",
       ].includes(payload.code)
     )
       return "AI_GATEWAY_UNAVAILABLE";
@@ -123,9 +124,10 @@ export async function processDetailTranslationBatch(
 ) {
   if (!automaticBackgroundAiEnabled())
     return { skipped: "background_automation_not_authorized" } as const;
+  const rawBatchSize = dependencies.batchSize ?? 8;
   const batchSize = Math.max(
     1,
-    Math.min(4, Math.floor(dependencies.batchSize ?? 2)),
+    Math.min(12, Number.isFinite(rawBatchSize) ? Math.floor(rawBatchSize) : 8),
   );
   const items = await dependencies.findPending(batchSize);
   if (items.length === 0) return { translated: 0, failed: 0, remaining: 0 };
@@ -269,6 +271,6 @@ export async function processDetailTranslation() {
     revalidateItem: (item) => itemStillEligibleForDetailTranslation(item.id),
     fetcher: fetch,
     apiBaseUrl: normalizeHttpBaseUrl(process.env.API_INTERNAL_URL),
-    batchSize: Number(process.env.DETAIL_TRANSLATION_BATCH_SIZE ?? 2),
+    batchSize: Number(process.env.DETAIL_TRANSLATION_BATCH_SIZE ?? 8),
   });
 }

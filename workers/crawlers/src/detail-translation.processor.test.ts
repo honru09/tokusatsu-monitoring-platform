@@ -62,6 +62,23 @@ describe("historical item detail translation", () => {
     expect(result).toEqual({ translated: 2, failed: 0, remaining: 91 });
   });
 
+  it("defaults to 8 items per detail translation batch", async () => {
+    const findPending = vi.fn(async (limit: number) => {
+      expect(limit).toBe(8);
+      return [];
+    });
+    const result = await processDetailTranslationBatch({
+      findPending,
+      countPending: async () => 0,
+      fetcher: vi.fn(),
+      apiBaseUrl: "http://api:3001",
+      wait: async () => undefined,
+    });
+
+    expect(findPending).toHaveBeenCalledWith(8);
+    expect(result).toEqual({ translated: 0, failed: 0, remaining: 0 });
+  });
+
   it("skips items that stopped being eligible after the backlog query", async () => {
     const fetcher = vi.fn(
       async (_url: string) =>

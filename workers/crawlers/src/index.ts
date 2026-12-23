@@ -52,19 +52,19 @@ function positiveIntegerEnvironment(name: string, fallback: number) {
 }
 
 // Background enrichment must leave request headroom for interactive translation
-// and assistant chat. Each queue remains continuous, but its default RPM is kept
-// below the combined free-tier limits used by the shared provider pool.
+// and assistant chat. Queue RPMs are sized to stay within the AI Gateway
+// token bucket's 7 RPM background budget (out of 9 RPM total).
 const imageClassificationRpm = positiveIntegerEnvironment(
   "IMAGE_CLASSIFICATION_RPM",
   2,
 );
 const titleTranslationRpm = positiveIntegerEnvironment(
   "TITLE_TRANSLATION_RPM",
-  2,
+  3,
 );
 const detailTranslationRpm = positiveIntegerEnvironment(
   "DETAIL_TRANSLATION_RPM",
-  1,
+  2,
 );
 // Keep comparison work serial so provider requests and database writes never
 // fan out unexpectedly. Deployments with a larger catalog may raise the start

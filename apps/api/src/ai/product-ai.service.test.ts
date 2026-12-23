@@ -1,6 +1,6 @@
-import { ServiceUnavailableException } from "@nestjs/common";
 import { describe, expect, it, vi } from "vitest";
 import {
+  PRODUCT_AI_OPERATIONS,
   PRODUCT_AI_OPERATION_DEFAULTS,
   PRODUCT_AI_SCOPED_OPERATIONS,
   ProductAiService,
@@ -21,8 +21,8 @@ function serviceFixture() {
   const gateway = {
     executeJson: vi.fn().mockResolvedValue({
       data: { ok: true },
-      provider: "zhipu",
-      model: "test-model",
+      provider: "megaseek",
+      model: "deepseek-v4.1-flash",
     }),
   };
   return {
@@ -32,8 +32,23 @@ function serviceFixture() {
 }
 
 describe("ProductAiService", () => {
+  it("opens every ProductAiOperation under MegaSeek primary routing", () => {
+    expect(PRODUCT_AI_SCOPED_OPERATIONS).toEqual(PRODUCT_AI_OPERATIONS);
+    expect(PRODUCT_AI_SCOPED_OPERATIONS).toEqual(
+      expect.arrayContaining([
+        "product_identification",
+        "image_analysis",
+        "price_judgement",
+        "procurement_filter",
+        "title_parsing",
+        "automatic_classification",
+        "translation",
+      ]),
+    );
+  });
+
   it.each(
-    PRODUCT_AI_SCOPED_OPERATIONS.map(
+    PRODUCT_AI_OPERATIONS.map(
       (operation) =>
         [
           operation,
@@ -58,33 +73,9 @@ describe("ProductAiService", () => {
       maxTokens: defaults.maxTokens,
       cacheTtlMs: defaults.cacheTtlMs,
       dataClass: defaults.dataClass,
-      // The scoped route never spends paid capacity, whatever the
-      // operation default or the caller asked for.
       costPolicy: "free_only",
       purpose: operation === "translation" ? "translation" : "product_reading",
     });
-  });
-
-  it.each(
-    (Object.keys(PRODUCT_AI_OPERATION_DEFAULTS) as ProductAiOperation[]).filter(
-      (operation) => !PRODUCT_AI_SCOPED_OPERATIONS.includes(operation),
-    ),
-  )("refuses the out-of-scope %s operation before the gateway", (operation) => {
-    const { gateway, service } = serviceFixture();
-
-    expect(() =>
-      service.execute(operation, {
-        responseSchema: RESPONSE_SCHEMA,
-        messages: [{ role: "user", content: "商品信息" }],
-      }),
-    ).toThrow(ServiceUnavailableException);
-    expect(() =>
-      service.execute(operation, {
-        responseSchema: RESPONSE_SCHEMA,
-        messages: [{ role: "user", content: "商品信息" }],
-      }),
-    ).toThrow("当前 AI 仅用于商品读取、翻译和聊天");
-    expect(gateway.executeJson).not.toHaveBeenCalled();
   });
 
   it("forces images without a verified item to sensitive data", async () => {
@@ -174,5 +165,4 @@ describe("ProductAiService", () => {
       }),
     );
   });
-
 });

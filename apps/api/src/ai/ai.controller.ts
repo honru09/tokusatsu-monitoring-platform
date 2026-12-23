@@ -82,6 +82,7 @@ export class AiController {
     };
     return this.gateway.executeJson({
       ...request,
+      priority: request.priority ?? "background",
       responseSchema: internalGatewayResponseSchema(
         request.task,
         responseSchemaId,
@@ -110,6 +111,7 @@ export class AiController {
     };
     return this.productAi.execute(operation, {
       ...input,
+      priority: input.priority ?? "background",
       responseSchema: internalProductResponseSchema(
         operation,
         responseSchemaId,

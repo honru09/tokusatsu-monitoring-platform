@@ -7,12 +7,16 @@ import {
   type AiProvider,
   type AiTask,
 } from "./ai-router.js";
+import { MEGASEEK_MODEL, ZHIPU_MODEL } from "./ai-config.js";
 
 const TOUCHED_ENV = [
   "AI_EXTENDED_SCOPES_ENABLED",
+  "MEGASEEK_API_KEY",
   "ZHIPU_API_KEY",
 ] as const;
-const originalEnv = new Map(TOUCHED_ENV.map((name) => [name, process.env[name]]));
+const originalEnv = new Map(
+  TOUCHED_ENV.map((name) => [name, process.env[name]]),
+);
 
 beforeEach(() => {
   for (const name of TOUCHED_ENV) delete process.env[name];
@@ -27,58 +31,92 @@ afterEach(() => {
 });
 
 const ALL_TASKS: AiTask[] = [
-  "bulk_filter", "translation", "classification", "image_analysis",
-  "seller_analysis", "bundle_negotiation", "complex_analysis",
-  "cross_validation", "market_analysis", "crawler_diagnosis",
-  "logistics_analysis", "assistant_chat",
+  "bulk_filter",
+  "translation",
+  "classification",
+  "image_analysis",
+  "seller_analysis",
+  "bundle_negotiation",
+  "complex_analysis",
+  "cross_validation",
+  "market_analysis",
+  "crawler_diagnosis",
+  "logistics_analysis",
+  "assistant_chat",
 ];
-const ZHIPU_CANDIDATE = [{ provider: "zhipu", model: "glm-5.3-flash", costTier: "promotion" }] as const;
-
-// Candidate lists captured from the router as it stood before tiered
-// routing, keyed by task, for the two flag states with no premium provider
-// configured.
-const PRE_TIER_FLAG_OFF: Record<AiTask, unknown> = {
-  bulk_filter: [], translation: ZHIPU_CANDIDATE, classification: ZHIPU_CANDIDATE,
-  image_analysis: ZHIPU_CANDIDATE, seller_analysis: [], bundle_negotiation: [],
-  complex_analysis: ZHIPU_CANDIDATE, cross_validation: [], market_analysis: [],
-  crawler_diagnosis: [], logistics_analysis: [], assistant_chat: ZHIPU_CANDIDATE,
-};
-const PRE_TIER_FLAG_ON: Record<AiTask, unknown> = {
-  ...PRE_TIER_FLAG_OFF,
-  seller_analysis: ZHIPU_CANDIDATE, bundle_negotiation: ZHIPU_CANDIDATE,
-};
+const MEGASEEK_CANDIDATE = [
+  { provider: "megaseek", model: MEGASEEK_MODEL, costTier: "free" },
+] as const;
+const ZHIPU_CANDIDATE = [
+  { provider: "zhipu", model: ZHIPU_MODEL, costTier: "promotion" },
+] as const;
 
 describe("task tiers", () => {
-  it("classes the scoped product-reading tasks as bulk and the extended scopes as high-value", () => {
-    for (const task of ["translation", "classification", "image_analysis", "complex_analysis", "assistant_chat"] as const)
+  it("classes standard operations as bulk and seller_analysis/bundle_negotiation as high-value", () => {
+    for (const task of [
+      "bulk_filter",
+      "translation",
+      "classification",
+      "image_analysis",
+      "complex_analysis",
+      "cross_validation",
+      "market_analysis",
+      "crawler_diagnosis",
+      "logistics_analysis",
+      "assistant_chat",
+    ] as const)
       expect(taskTier(task)).toBe("bulk");
     for (const task of ["seller_analysis", "bundle_negotiation"] as const)
       expect(taskTier(task)).toBe("high_value");
-    for (const task of ["bulk_filter", "cross_validation", "market_analysis", "crawler_diagnosis", "logistics_analysis"] as const)
-      expect(taskTier(task)).toBeUndefined();
   });
 });
 
-describe("tiered routing equivalence with no premium provider configured", () => {
-  it("matches the pre-tier candidate lists for every task when the flag is off", () => {
-    for (const task of ALL_TASKS)
-      expect(candidatesForTask(task, ["zhipu"], { costPolicy: "free_first", requiresVision: false })).toEqual(PRE_TIER_FLAG_OFF[task]);
+describe("MegaSeek primary routing and Zhipu fallback tiers", () => {
+  it("routes all non-vision tasks to MegaSeek by default when extended scopes are enabled", () => {
+    for (const task of ALL_TASKS) {
+      const expected = task === "image_analysis" ? [] : MEGASEEK_CANDIDATE;
+      expect(
+        candidatesForTask(task, ["megaseek"], {
+          costPolicy: "free_only",
+          requiresVision: false,
+        }),
+      ).toEqual(expected);
+      expect(routeFor(task)).toEqual(
+        task === "image_analysis" ? [] : [MEGASEEK_MODEL],
+      );
+    }
   });
 
-  it("matches the pre-tier candidate lists for every task when the flag is on", () => {
-    vi.stubEnv("AI_EXTENDED_SCOPES_ENABLED", "true");
-    for (const task of ALL_TASKS)
-      expect(candidatesForTask(task, ["zhipu"], { costPolicy: "free_first", requiresVision: false })).toEqual(PRE_TIER_FLAG_ON[task]);
-    for (const task of ALL_TASKS)
-      expect(routeFor(task)).toEqual((PRE_TIER_FLAG_ON[task] as unknown[]).length > 0 ? ["glm-5.3-flash"] : []);
+  it("excludes extended high-value scopes when AI_EXTENDED_SCOPES_ENABLED is explicitly false", () => {
+    vi.stubEnv("AI_EXTENDED_SCOPES_ENABLED", "false");
+    for (const task of ["seller_analysis", "bundle_negotiation"] as const) {
+      expect(
+        candidatesForTask(task, ["megaseek", "zhipu"], {
+          costPolicy: "free_first",
+          requiresVision: false,
+        }),
+      ).toEqual([]);
+      expect(routeFor(task)).toEqual([]);
+    }
+    expect(
+      candidatesForTask("translation", ["zhipu"], {
+        costPolicy: "free_first",
+        requiresVision: false,
+      }),
+    ).toEqual(ZHIPU_CANDIDATE);
   });
 
-  it("stays equivalent when the provider list contains an unknown id", () => {
-    // Unknown ids are not part of the AiProvider type anymore; one arriving
-    // as a plain string changes nothing.
+  it("ignores unknown legacy provider ids", () => {
     const unknown = "gemini" as unknown as AiProvider;
-    for (const task of ALL_TASKS)
-      expect(candidatesForTask(task, ["zhipu", unknown], { costPolicy: "free_first", requiresVision: false })).toEqual(PRE_TIER_FLAG_OFF[task]);
+    for (const task of ALL_TASKS) {
+      const expected = task === "image_analysis" ? [] : MEGASEEK_CANDIDATE;
+      expect(
+        candidatesForTask(task, ["megaseek", unknown], {
+          costPolicy: "free_first",
+          requiresVision: false,
+        }),
+      ).toEqual(expected);
+    }
     expect(routeForProvider("seller_analysis", unknown)).toEqual([]);
   });
 });

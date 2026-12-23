@@ -8,13 +8,27 @@ import {
 import { Prisma } from "@tokusatsu/db";
 import { createHash } from "node:crypto";
 import { PrismaService } from "../prisma.service.js";
-import { normalizeScopedRequest, conservativeTokenReservation, zhipuResourcePolicy, type AiPurpose } from "./zhipu.policy.js";
+import {
+  conservativeTextTokenReservation,
+  megaseekResourcePolicy,
+  normalizeAiRequest,
+  type AiPurpose,
+} from "./megaseek.policy.js";
+import {
+  conservativeTokenReservation,
+  zhipuResourcePolicy,
+} from "./zhipu.policy.js";
 import {
   AI_ROUTE_REVISION,
+  MEGASEEK_BACKGROUND_RPM_LIMIT,
+  MEGASEEK_MAX_CONCURRENCY,
+  MEGASEEK_RPM_LIMIT,
   candidatesForTask,
   isAiProvider,
+  modelAcceptsImages,
   modelRole,
   modelStateKey,
+  primaryProvider,
   providerOrder,
   routeUsesLiveCatalogue,
   type AiCostPolicy,
@@ -44,11 +58,14 @@ export type AiMessage = {
   content: string;
 };
 
+export type AiRequestPriority = "realtime" | "high" | "background";
+
 export type AiGatewayRequest<
   T extends Record<string, unknown> = Record<string, unknown>,
 > = {
   task: AiTask;
   purpose?: AiPurpose;
+  priority?: AiRequestPriority;
   messages: AiMessage[];
   maxTokens: number;
   responseSchema: ResponseSchema<T>;
@@ -61,6 +78,25 @@ export type AiGatewayRequest<
   cacheTtlMs?: number;
   bypassCache?: boolean;
 };
+
+export function resolveRequestPriority(
+  request: Pick<AiGatewayRequest, "task" | "priority">,
+): AiRequestPriority {
+  if (request.priority) return request.priority;
+  if (
+    request.task === "assistant_chat" ||
+    request.task === "complex_analysis" ||
+    request.task === "translation"
+  )
+    return "realtime";
+  if (
+    request.task === "seller_analysis" ||
+    request.task === "bundle_negotiation" ||
+    request.task === "market_analysis"
+  )
+    return "high";
+  return "background";
+}
 
 export type AiGatewayResult<T> = {
   data: T;
@@ -149,6 +185,7 @@ type CooldownState = {
 };
 
 type ProviderSlotWaiter = {
+  priority: AiRequestPriority;
   timer: ReturnType<typeof setTimeout>;
   resolve: (release: () => void) => void;
   reject: (error: ModelCallError) => void;
@@ -158,6 +195,94 @@ type ProviderConcurrencyGate = {
   active: number;
   waiters: ProviderSlotWaiter[];
 };
+
+/**
+ * Dual token bucket for gateway-wide RPM pacing:
+ * - Total gateway budget: 9 req/min (headroom under MegaSeek's 10 RPM limit).
+ * - Background/non-realtime budget: 7 req/min max, keeping 2 req/min reserved
+ *   for realtime traffic (assistant_chat, product_identification, interactive
+ *   translation).
+ */
+export class GatewayTokenBucket {
+  private totalTokens: number;
+  private backgroundTokens: number;
+  private lastRefillAt: number;
+  private readonly totalRefillPerMs: number;
+  private readonly backgroundRefillPerMs: number;
+
+  constructor(
+    readonly totalCapacity = MEGASEEK_RPM_LIMIT,
+    readonly backgroundCapacity = MEGASEEK_BACKGROUND_RPM_LIMIT,
+    readonly windowMs = 60_000,
+    now = Date.now(),
+  ) {
+    this.totalTokens = totalCapacity;
+    this.backgroundTokens = Math.min(backgroundCapacity, totalCapacity);
+    this.lastRefillAt = now;
+    this.totalRefillPerMs = totalCapacity / windowMs;
+    this.backgroundRefillPerMs = this.backgroundTokens / windowMs;
+  }
+
+  private refill(now: number) {
+    const elapsed = Math.max(0, now - this.lastRefillAt);
+    if (elapsed === 0) return;
+    this.totalTokens = Math.min(
+      this.totalCapacity,
+      this.totalTokens + elapsed * this.totalRefillPerMs,
+    );
+    this.backgroundTokens = Math.min(
+      Math.min(this.backgroundCapacity, this.totalCapacity),
+      this.backgroundTokens + elapsed * this.backgroundRefillPerMs,
+    );
+    this.lastRefillAt = now;
+  }
+
+  tryAcquire(
+    priority: AiRequestPriority,
+    now = Date.now(),
+  ): { acquired: true } | { acquired: false; waitMs: number } {
+    this.refill(now);
+    if (priority === "realtime") {
+      if (this.totalTokens >= 1) {
+        this.totalTokens -= 1;
+        return { acquired: true };
+      }
+      const waitMs = Math.max(
+        1,
+        Math.ceil((1 - this.totalTokens) / this.totalRefillPerMs),
+      );
+      return { acquired: false, waitMs };
+    }
+
+    if (this.totalTokens >= 1 && this.backgroundTokens >= 1) {
+      this.totalTokens -= 1;
+      this.backgroundTokens -= 1;
+      return { acquired: true };
+    }
+    const waitTotal =
+      this.totalTokens >= 1
+        ? 0
+        : Math.ceil((1 - this.totalTokens) / this.totalRefillPerMs);
+    const waitBackground =
+      this.backgroundTokens >= 1
+        ? 0
+        : Math.ceil((1 - this.backgroundTokens) / this.backgroundRefillPerMs);
+    return {
+      acquired: false,
+      waitMs: Math.max(1, waitTotal, waitBackground),
+    };
+  }
+
+  snapshot(now = Date.now()) {
+    this.refill(now);
+    return {
+      totalTokens: this.totalTokens,
+      backgroundTokens: this.backgroundTokens,
+      totalCapacity: this.totalCapacity,
+      backgroundCapacity: this.backgroundCapacity,
+    };
+  }
+}
 
 class ModelCallError extends Error {
   constructor(
@@ -225,6 +350,7 @@ const NON_PROBE_COOLDOWN_CODES = new Set([
   "RATE_LIMIT",
   "FREE_QUOTA_BUDGET",
   "FREE_RESOURCE_EXPIRED",
+  "QUOTA_BACKGROUND_DEGRADED",
   "CREDENTIAL_COOLDOWN",
   "MODEL_NOT_AVAILABLE",
   "MODEL_CAPABILITY",
@@ -282,12 +408,14 @@ function sleep(milliseconds: number) {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
-// Zhipu is the only provider the gateway can still run (ai-config.ts), and
-// the gift package behind it is rate-limited: keep requests to it spaced out
-// and serial. The per-provider env knobs from the multi-provider era went
-// away with the retired providers.
-const PROVIDER_REQUEST_SPACING_MS = 5_000;
-const PROVIDER_CONCURRENCY_LIMIT = 1;
+const ZHIPU_REQUEST_SPACING_MS = 5_000;
+const ZHIPU_CONCURRENCY_LIMIT = 1;
+const DEFAULT_RATE_LIMIT_RETRY_DELAY_MS = 60_000;
+
+function concurrencyLimitForProvider(provider: AiProvider) {
+  if (provider === "zhipu") return ZHIPU_CONCURRENCY_LIMIT;
+  return MEGASEEK_MAX_CONCURRENCY;
+}
 
 /**
  * Keep the short in-provider retry staggered without allowing an unexpectedly
@@ -376,6 +504,10 @@ export class AiGatewayService implements OnApplicationBootstrap {
     ProviderConcurrencyGate
   >();
   private readonly providerNextRequestAt = new Map<AiProvider, number>();
+  private readonly tokenBucket = new GatewayTokenBucket(
+    MEGASEEK_RPM_LIMIT,
+    MEGASEEK_BACKGROUND_RPM_LIMIT,
+  );
   constructor(private readonly prisma: PrismaService) {}
 
   async onApplicationBootstrap() {
@@ -415,30 +547,96 @@ export class AiGatewayService implements OnApplicationBootstrap {
   async executeJson<T extends Record<string, unknown>>(
     request: AiGatewayRequest<T>,
   ): Promise<AiGatewayResult<T>> {
-    const scoped = normalizeScopedRequest(request);
+    const scoped = normalizeAiRequest(request);
     scoped.costPolicy = "free_only";
-    const key = createHash("sha256").update(JSON.stringify({ ...scoped, responseSchema: responseSchemaIdentity(scoped.responseSchema.id, scoped.responseSchema.version) })).digest("hex");
+    const { priority: _priority, ...dedupPayload } = scoped;
+    const key = createHash("sha256")
+      .update(
+        JSON.stringify({
+          ...dedupPayload,
+          responseSchema: responseSchemaIdentity(
+            scoped.responseSchema.id,
+            scoped.responseSchema.version,
+          ),
+        }),
+      )
+      .digest("hex");
     const pending = this.pending.get(key);
     if (pending) return pending as Promise<AiGatewayResult<T>>;
     const execution = this.executeScopedJson(scoped);
     this.pending.set(key, execution);
-    try { return await execution; } finally { this.pending.delete(key); }
+    try {
+      return await execution;
+    } finally {
+      this.pending.delete(key);
+    }
   }
 
   async resourceStatus() {
-    const policy = zhipuResourcePolicy();
-    const day = new Date(); day.setUTCHours(0, 0, 0, 0);
-    const [total, today] = await Promise.all([
-      this.prisma.aiRun.aggregate({ where: { quotaGroup: policy.group }, _sum: { quotaReservation: true } }),
-      this.prisma.aiRun.aggregate({ where: { quotaGroup: policy.group, startedAt: { gte: day } }, _sum: { quotaReservation: true } }),
-    ]);
-    const accountedTokens = Number(total._sum.quotaReservation ?? 0);
+    const activePrimary = this.providers()[0]?.id ?? primaryProvider();
+    const day = new Date();
+    day.setUTCHours(0, 0, 0, 0);
+
+    if (activePrimary === "zhipu") {
+      const policy = zhipuResourcePolicy();
+      const [total, today] = await Promise.all([
+        this.prisma.aiRun.aggregate({
+          where: { quotaGroup: policy.group },
+          _sum: { quotaReservation: true },
+        }),
+        this.prisma.aiRun.aggregate({
+          where: { quotaGroup: policy.group, startedAt: { gte: day } },
+          _sum: { quotaReservation: true },
+        }),
+      ]);
+      const accountedTokens = Number(total._sum.quotaReservation ?? 0);
+      const todayTokens = Number(today._sum.quotaReservation ?? 0);
+      return {
+        ...policy,
+        provider: "zhipu" as const,
+        expiresAt: Number.isFinite(policy.expiresAt.getTime())
+          ? policy.expiresAt.toISOString()
+          : null,
+        configured: this.configured(),
+        accountedTokens,
+        todayTokens,
+        remainingLocalBudget: Math.max(0, policy.tokenLimit - accountedTokens),
+        available:
+          this.configured() &&
+          policy.expiresAt > new Date() &&
+          accountedTokens < policy.tokenLimit &&
+          todayTokens < policy.dailyTokenLimit,
+        note: "本系统统计，不代表智谱账号实时余额；账号其他调用会共用资源包。",
+      };
+    }
+
+    const policy = megaseekResourcePolicy();
+    const today = await this.prisma.aiRun.aggregate({
+      where: { quotaGroup: policy.group, startedAt: { gte: day } },
+      _sum: { quotaReservation: true },
+    });
     const todayTokens = Number(today._sum.quotaReservation ?? 0);
-    return { ...policy, expiresAt: Number.isFinite(policy.expiresAt.getTime()) ? policy.expiresAt.toISOString() : null,
-      configured: this.configured(), accountedTokens, todayTokens,
-      remainingLocalBudget: Math.max(0, policy.tokenLimit - accountedTokens),
-      available: this.configured() && policy.expiresAt > new Date() && accountedTokens < policy.tokenLimit && todayTokens < policy.dailyTokenLimit,
-      note: "本系统统计，不代表智谱账号实时余额；账号其他调用会共用资源包。",
+    const remainingDailyBudget = Math.max(
+      0,
+      policy.dailyTokenLimit - todayTokens,
+    );
+    const dailyUsageRatio =
+      policy.dailyTokenLimit > 0 ? todayTokens / policy.dailyTokenLimit : 1;
+    const backgroundDegraded =
+      dailyUsageRatio >= policy.backgroundDegradeThresholdRatio;
+    return {
+      ...policy,
+      expiresAt: null,
+      resetAt: nextUtcDay().toISOString(),
+      configured: this.configured(),
+      accountedTokens: todayTokens,
+      todayTokens,
+      remainingLocalBudget: remainingDailyBudget,
+      remainingDailyBudget,
+      dailyUsageRatio,
+      backgroundDegraded,
+      available: this.configured() && todayTokens < policy.dailyTokenLimit,
+      note: "MegaSeek 每日 1 亿 token 免费额度（UTC 0 点重置）；达到 80% 时后台低优先级任务自动降级。",
     };
   }
 
@@ -463,6 +661,7 @@ export class AiGatewayService implements OnApplicationBootstrap {
         message: "AI 服务尚未配置，请添加至少一个模型服务凭证",
       });
 
+    const priority = resolveRequestPriority(request);
     const privacyEligible = configuredProviders.filter((provider) =>
       provider.allowsDataClass(dataClass),
     );
@@ -471,6 +670,7 @@ export class AiGatewayService implements OnApplicationBootstrap {
         code: "AI_GATEWAY_DATA_POLICY_BLOCKED",
         message:
           "现有模型凭据不允许处理这类数据，请调整数据授权或改用公开商品信息",
+        deferred: true,
         retryable: false,
         dataClass,
         costPolicy,
@@ -574,18 +774,56 @@ export class AiGatewayService implements OnApplicationBootstrap {
     for (const [provider, models] of catalogues) {
       if (models) availableModels.set(provider, models);
     }
-    const candidates = candidatesForTask(
-      request.task,
-      providers.map((provider) => provider.id),
-      {
+    const providerIds = providers.map((provider) => provider.id);
+    const hasImages = Boolean(request.imageUrls?.length);
+    let candidates = candidatesForTask(request.task, providerIds, {
+      costPolicy,
+      requiresVision: hasImages,
+      rotationSeed: inputHash,
+      availableModels,
+      costTierFor: (provider, model) =>
+        providerById.get(provider)?.costTierFor(model) ?? "unknown",
+    });
+
+    if (request.task === "image_analysis") {
+      // Pure vision task: if no vision-capable provider is available, soft-fail
+      // with deferred so callers/workers do not crash.
+      if (!candidates.length) {
+        throw new ServiceUnavailableException({
+          code: "AI_VISION_DEFERRED",
+          deferred: true,
+          reason: "no_vision_provider",
+          message: "当前可用模型不支持图片视觉分析，任务已降级延后",
+          retryable: false,
+          dataClass,
+          costPolicy,
+        });
+      }
+    } else if (hasImages) {
+      // Text + optional image tasks (e.g. product_identification / complex_analysis):
+      // MegaSeek is text-only, so degrade to text-only path when no vision
+      // provider is available, or keep text-only candidates as fallback if the
+      // vision provider fails.
+      const textCandidates = candidatesForTask(request.task, providerIds, {
         costPolicy,
-        requiresVision: Boolean(request.imageUrls?.length),
+        requiresVision: false,
         rotationSeed: inputHash,
         availableModels,
         costTierFor: (provider, model) =>
           providerById.get(provider)?.costTierFor(model) ?? "unknown",
-      },
-    );
+      });
+      const existingKeys = new Set(
+        candidates.map((entry) => modelStateKey(entry.provider, entry.model)),
+      );
+      candidates = [
+        ...candidates,
+        ...textCandidates.filter(
+          (entry) =>
+            !existingKeys.has(modelStateKey(entry.provider, entry.model)),
+        ),
+      ];
+    }
+
     if (!candidates.length) {
       throw new ServiceUnavailableException({
         code:
@@ -762,25 +1000,40 @@ export class AiGatewayService implements OnApplicationBootstrap {
       });
       const startedAt = Date.now();
       let providerBudgetReservation = 0;
+      const candidateRequest: AiGatewayRequest<T> =
+        request.imageUrls?.length &&
+        !modelAcceptsImages(provider.id, candidate.model)
+          ? { ...request, imageUrls: undefined }
+          : request;
       try {
         providerBudgetReservation = await this.reserveProviderBudget(
           provider,
           candidate.model,
-          request,
+          candidateRequest,
           run.id,
+          priority,
         );
         const response = await this.callModel(
           provider,
           candidate.model,
-          request,
+          candidateRequest,
+          priority,
           candidateDeadlineAt,
           deadlineAt,
         );
-        if (provider.id === "zhipu") {
+        if (providerBudgetReservation > 0) {
           const inputTokens = finiteNonnegative(response.usage?.prompt_tokens);
-          const outputTokens = finiteNonnegative(response.usage?.completion_tokens);
-          const usage = inputTokens !== undefined && outputTokens !== undefined ? Math.ceil(inputTokens + outputTokens) : providerBudgetReservation;
-          await this.prisma.aiRun.update({ where: { id: run.id }, data: { quotaReservation: usage, inputTokens, outputTokens } });
+          const outputTokens = finiteNonnegative(
+            response.usage?.completion_tokens,
+          );
+          const usage =
+            inputTokens !== undefined && outputTokens !== undefined
+              ? Math.ceil(inputTokens + outputTokens)
+              : providerBudgetReservation;
+          await this.prisma.aiRun.update({
+            where: { id: run.id },
+            data: { quotaReservation: usage, inputTokens, outputTokens },
+          });
         }
         const content = responseContent(response);
         if (!content)
@@ -902,6 +1155,8 @@ export class AiGatewayService implements OnApplicationBootstrap {
           normalized.code === "MODEL_CAPABILITY"
         )
           this.catalogues.delete(provider.id);
+        const backgroundDegraded =
+          normalized.code === "QUOTA_BACKGROUND_DEGRADED";
         await Promise.all([
           this.prisma.aiRun.update({
             where: { id: run.id },
@@ -913,13 +1168,15 @@ export class AiGatewayService implements OnApplicationBootstrap {
               completedAt: new Date(),
             },
           }),
-          this.updateModelFailure(
-            provider.id,
-            candidate.model,
-            request.task,
-            normalized,
-          ),
-          normalized.providerWide
+          backgroundDegraded
+            ? Promise.resolve()
+            : this.updateModelFailure(
+                provider.id,
+                candidate.model,
+                request.task,
+                normalized,
+              ),
+          !backgroundDegraded && normalized.providerWide
             ? this.updateProviderFailure(provider.id, normalized)
             : Promise.resolve(),
         ]);
@@ -935,6 +1192,9 @@ export class AiGatewayService implements OnApplicationBootstrap {
       Date.now() >= deadlineAt ||
       errors.some((error) => error.code === "GATEWAY_DEADLINE");
     const errorCodes = new Set(errors.map((error) => error.code));
+    const backgroundQuotaDegraded =
+      errors.length > 0 &&
+      [...errorCodes].every((code) => code === "QUOTA_BACKGROUND_DEGRADED");
     const catalogueUnavailable =
       errors.length > 0 &&
       [...errorCodes].every((code) => code === "CATALOGUE_UNAVAILABLE");
@@ -951,21 +1211,26 @@ export class AiGatewayService implements OnApplicationBootstrap {
       );
     const terminalCode = deadlineExceeded
       ? "AI_GATEWAY_DEADLINE_EXCEEDED"
-      : catalogueUnavailable
-        ? "AI_GATEWAY_CATALOGUE_UNAVAILABLE"
-        : quotaOrCooldown
-          ? "AI_GATEWAY_CAPACITY_COOLDOWN"
-          : "AI_GATEWAY_UNAVAILABLE";
+      : backgroundQuotaDegraded
+        ? "AI_BACKGROUND_QUOTA_DEGRADED"
+        : catalogueUnavailable
+          ? "AI_GATEWAY_CATALOGUE_UNAVAILABLE"
+          : quotaOrCooldown
+            ? "AI_GATEWAY_CAPACITY_COOLDOWN"
+            : "AI_GATEWAY_UNAVAILABLE";
     const terminalMessage = deadlineExceeded
       ? "AI 模型池已达到本轮时间上限，请重试"
-      : catalogueUnavailable
-        ? "模型目录暂时无法验证，系统已停止向未知模型发送请求"
-        : quotaOrCooldown
-          ? "免费额度或请求频率正在恢复，系统会在冷却结束后自动继续"
-          : "当前 AI 模型池均不可用，请稍后重试";
+      : backgroundQuotaDegraded
+        ? "每日额度已使用超过 80%，后台低优先级任务已降级延后，仅保留实时与高优先级任务"
+        : catalogueUnavailable
+          ? "模型目录暂时无法验证，系统已停止向未知模型发送请求"
+          : quotaOrCooldown
+            ? "免费额度或请求频率正在恢复，系统会在冷却结束后自动继续"
+            : "当前 AI 模型池均不可用，请稍后重试";
     throw new ServiceUnavailableException({
       code: terminalCode,
       message: terminalMessage,
+      ...(backgroundQuotaDegraded ? { deferred: true } : {}),
       retryable: true,
       deadlineMs: gatewayDeadlineMs,
       dataClass,
@@ -1267,15 +1532,46 @@ export class AiGatewayService implements OnApplicationBootstrap {
     return undefined;
   }
 
+  private retryPolicyFor(provider: ProviderRuntime) {
+    if (provider.id === "zhipu") {
+      return { maxRateLimitRetries: 0, maxTransientRetries: 0 };
+    }
+    const configured = process.env.AI_HTTP_RETRIES;
+    const parsed = configured !== undefined ? Number(configured) : 2;
+    const maxTransientRetries = Number.isFinite(parsed)
+      ? Math.max(0, Math.min(2, Math.floor(parsed)))
+      : 2;
+    return {
+      maxRateLimitRetries: 1,
+      maxTransientRetries,
+    };
+  }
+
+  private rateLimitRetryDelayMs(headers?: Headers) {
+    const configured = Number(process.env.AI_429_RETRY_DELAY_MS);
+    if (Number.isFinite(configured) && configured >= 0) {
+      return Math.min(Math.floor(configured), 120_000);
+    }
+    const retryAfterMs = headers
+      ? durationMilliseconds(headers.get("retry-after"))
+      : undefined;
+    if (retryAfterMs !== undefined && retryAfterMs >= 1_000) {
+      return Math.min(Math.floor(retryAfterMs), 120_000);
+    }
+    return DEFAULT_RATE_LIMIT_RETRY_DELAY_MS;
+  }
+
   private async callModel(
     provider: ProviderRuntime,
     model: string,
     request: AiGatewayRequest,
+    priority: AiRequestPriority,
     candidateDeadlineAt: number,
     gatewayDeadlineAt: number,
   ) {
     const release = await this.acquireProviderSlot(
       provider.id,
+      priority,
       Math.min(candidateDeadlineAt, gatewayDeadlineAt),
     );
     try {
@@ -1283,6 +1579,7 @@ export class AiGatewayService implements OnApplicationBootstrap {
         provider,
         model,
         request,
+        priority,
         candidateDeadlineAt,
         gatewayDeadlineAt,
       );
@@ -1295,13 +1592,14 @@ export class AiGatewayService implements OnApplicationBootstrap {
     provider: ProviderRuntime,
     model: string,
     request: AiGatewayRequest,
+    priority: AiRequestPriority,
     candidateDeadlineAt: number,
     gatewayDeadlineAt: number,
   ) {
     const messages: Array<Record<string, unknown>> = request.messages.map(
       (message) => ({ ...message }),
     );
-    if (request.imageUrls?.length) {
+    if (request.imageUrls?.length && modelAcceptsImages(provider.id, model)) {
       const lastUser = [...messages]
         .reverse()
         .find((message) => message.role === "user");
@@ -1317,10 +1615,7 @@ export class AiGatewayService implements OnApplicationBootstrap {
       }
     }
 
-    const maxAttempts = provider.id === "zhipu" ? 1 : Math.max(
-      1,
-      Math.min(Number(process.env.AI_HTTP_RETRIES ?? 1), 2),
-    );
+    const retryPolicy = this.retryPolicyFor(provider);
     const allCredentialIds = provider.credentialIds(request.task);
     const credentialIds = allCredentialIds.filter((credentialId) =>
       this.credentialReady(provider.id, credentialId),
@@ -1332,18 +1627,21 @@ export class AiGatewayService implements OnApplicationBootstrap {
       // whole account/project group represented by this alias.
       if (!this.credentialReady(provider.id, credentialId)) continue;
       let moveToNextCredential = false;
-      for (let httpAttempt = 1; httpAttempt <= maxAttempts; httpAttempt += 1) {
+      let rateLimitRetries = 0;
+      let transientRetries = 0;
+      for (;;) {
         const deadlineAt = Math.min(candidateDeadlineAt, gatewayDeadlineAt);
-        await this.waitForProviderRateSlot(provider.id, deadlineAt);
+        await this.waitForProviderRateSlot(provider.id, priority, deadlineAt);
         const remainingMs = deadlineAt - Date.now();
         if (remainingMs <= 0)
           throw gatewayDeadlineAt <= Date.now()
             ? this.deadlineError()
             : new ModelCallError("模型请求超时", "TIMEOUT", true);
-        const timeoutMs = Math.max(
-          1,
-          Math.min(modelTimeoutForTask(request.task), remainingMs),
-        );
+        const perAttemptTimeoutMs = modelTimeoutForTask(request.task);
+        const timeoutMs = Math.max(1, Math.min(perAttemptTimeoutMs, remainingMs));
+        const limitedByGatewayDeadline =
+          candidateDeadlineAt >= gatewayDeadlineAt &&
+          remainingMs <= perAttemptTimeoutMs;
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), timeoutMs);
         try {
@@ -1385,15 +1683,27 @@ export class AiGatewayService implements OnApplicationBootstrap {
               moveToNextCredential = true;
               break;
             }
+            if (normalized.code === "RATE_LIMIT") {
+              if (rateLimitRetries < retryPolicy.maxRateLimitRetries) {
+                rateLimitRetries += 1;
+                lastError = normalized;
+                const delayMs = this.rateLimitRetryDelayMs(response.headers);
+                if (Date.now() + delayMs >= deadlineAt) throw normalized;
+                await sleep(delayMs);
+                continue;
+              }
+              throw normalized;
+            }
+            const isTransient5xx = normalized.code === "PROVIDER_ERROR";
             if (
-              normalized.providerWide ||
               !normalized.retryable ||
-              normalized.code === "RATE_LIMIT" ||
-              httpAttempt === maxAttempts
+              (!isTransient5xx && normalized.providerWide) ||
+              transientRetries >= retryPolicy.maxTransientRetries
             )
               throw normalized;
+            transientRetries += 1;
             lastError = normalized;
-            const delayMs = httpRetryDelayMs(httpAttempt);
+            const delayMs = httpRetryDelayMs(transientRetries);
             if (Date.now() + delayMs >= deadlineAt)
               throw deadlineAt >= gatewayDeadlineAt
                 ? this.deadlineError()
@@ -1422,7 +1732,7 @@ export class AiGatewayService implements OnApplicationBootstrap {
           const abortedAtGatewayBoundary =
             error instanceof Error &&
             (error.name === "AbortError" || error.name === "TimeoutError") &&
-            candidateDeadlineAt >= gatewayDeadlineAt;
+            limitedByGatewayDeadline;
           const normalized =
             Date.now() >= gatewayDeadlineAt || abortedAtGatewayBoundary
               ? this.deadlineError()
@@ -1457,15 +1767,27 @@ export class AiGatewayService implements OnApplicationBootstrap {
             moveToNextCredential = true;
             break;
           }
+          if (normalized.code === "RATE_LIMIT") {
+            if (rateLimitRetries < retryPolicy.maxRateLimitRetries) {
+              rateLimitRetries += 1;
+              lastError = normalized;
+              const delayMs = this.rateLimitRetryDelayMs();
+              if (Date.now() + delayMs >= deadlineAt) throw normalized;
+              await sleep(delayMs);
+              continue;
+            }
+            throw normalized;
+          }
+          const isTransient5xx = normalized.code === "PROVIDER_ERROR";
           if (
-            normalized.providerWide ||
             !normalized.retryable ||
-            normalized.code === "RATE_LIMIT" ||
-            httpAttempt === maxAttempts
+            (!isTransient5xx && normalized.providerWide) ||
+            transientRetries >= retryPolicy.maxTransientRetries
           )
             throw normalized;
+          transientRetries += 1;
           lastError = normalized;
-          const delayMs = httpRetryDelayMs(httpAttempt);
+          const delayMs = httpRetryDelayMs(transientRetries);
           if (Date.now() + delayMs >= candidateDeadlineAt)
             throw candidateDeadlineAt >= gatewayDeadlineAt
               ? this.deadlineError()
@@ -1761,7 +2083,7 @@ export class AiGatewayService implements OnApplicationBootstrap {
   private fairCandidateDeadline(
     deadlineAt: number,
     untriedProviders: number,
-    task: AiTask,
+    _task: AiTask,
   ) {
     const now = Date.now();
     const remaining = Math.max(1, deadlineAt - now);
@@ -1769,35 +2091,51 @@ export class AiGatewayService implements OnApplicationBootstrap {
       1,
       Math.floor(remaining / (untriedProviders + 1)),
     );
-    return now + Math.min(modelTimeoutForTask(task), fairShare);
+    return now + fairShare;
   }
 
   private async waitForProviderRateSlot(
     provider: AiProvider,
+    priority: AiRequestPriority,
     deadlineAt: number,
   ) {
-    const spacingMs = PROVIDER_REQUEST_SPACING_MS;
-    const now = Date.now();
-    const scheduledAt = Math.max(
-      now,
-      this.providerNextRequestAt.get(provider) ?? now,
-    );
-    if (scheduledAt >= deadlineAt) throw this.deadlineError();
-    this.providerNextRequestAt.set(provider, scheduledAt + spacingMs);
-    const delay = scheduledAt - now;
-    if (delay > 0) await sleep(delay);
+    for (;;) {
+      const now = Date.now();
+      if (now >= deadlineAt) throw this.deadlineError();
+      const attempt = this.tokenBucket.tryAcquire(priority, now);
+      if (attempt.acquired) break;
+      if (now + attempt.waitMs >= deadlineAt) throw this.deadlineError();
+      await sleep(attempt.waitMs);
+    }
+
+    if (provider === "zhipu") {
+      const now = Date.now();
+      const scheduledAt = Math.max(
+        now,
+        this.providerNextRequestAt.get(provider) ?? now,
+      );
+      if (scheduledAt >= deadlineAt) throw this.deadlineError();
+      this.providerNextRequestAt.set(
+        provider,
+        scheduledAt + ZHIPU_REQUEST_SPACING_MS,
+      );
+      const delay = scheduledAt - now;
+      if (delay > 0) await sleep(delay);
+    }
   }
 
   private acquireProviderSlot(
     provider: AiProvider,
+    priority: AiRequestPriority,
     deadlineAt: number,
   ): Promise<() => void> {
+    const limit = concurrencyLimitForProvider(provider);
     let gate = this.providerConcurrencyGates.get(provider);
     if (!gate) {
       gate = { active: 0, waiters: [] };
       this.providerConcurrencyGates.set(provider, gate);
     }
-    if (gate.active < PROVIDER_CONCURRENCY_LIMIT) {
+    if (gate.active < limit) {
       gate.active += 1;
       return Promise.resolve(this.providerSlotRelease(provider, gate));
     }
@@ -1805,6 +2143,7 @@ export class AiGatewayService implements OnApplicationBootstrap {
     if (remainingMs <= 0) return Promise.reject(this.deadlineError());
     return new Promise<() => void>((resolve, reject) => {
       const waiter: ProviderSlotWaiter = {
+        priority,
         resolve,
         reject,
         timer: setTimeout(() => {
@@ -1815,7 +2154,16 @@ export class AiGatewayService implements OnApplicationBootstrap {
           reject(this.deadlineError());
         }, remainingMs),
       };
-      gate!.waiters.push(waiter);
+      if (priority === "realtime") {
+        const firstNonRealtime = gate!.waiters.findIndex(
+          (entry) => entry.priority !== "realtime",
+        );
+        if (firstNonRealtime >= 0)
+          gate!.waiters.splice(firstNonRealtime, 0, waiter);
+        else gate!.waiters.push(waiter);
+      } else {
+        gate!.waiters.push(waiter);
+      }
     });
   }
 
@@ -1864,24 +2212,137 @@ export class AiGatewayService implements OnApplicationBootstrap {
 
   private async reserveProviderBudget(
     provider: ProviderRuntime,
-    model: string,
+    _model: string,
     request: AiGatewayRequest,
     runId?: string,
+    priority: AiRequestPriority = resolveRequestPriority(request),
   ) {
+    if (provider.id === "megaseek") {
+      const policy = megaseekResourcePolicy();
+      if (!policy.dailyTokenLimit)
+        throw new ModelCallError(
+          "MegaSeek 每日额度规则无效，AI 调用已暂停",
+          "FREE_QUOTA_BUDGET",
+          false,
+          true,
+        );
+      if (!runId)
+        throw new ModelCallError(
+          "缺少额度预留记录",
+          "FREE_QUOTA_BUDGET",
+          false,
+          true,
+        );
+      const estimated = conservativeTextTokenReservation(
+        request.messages,
+        request.maxTokens,
+      );
+      return this.prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(610092001)`;
+        const day = new Date();
+        day.setUTCHours(0, 0, 0, 0);
+        const today = await tx.aiRun.aggregate({
+          where: { quotaGroup: policy.group, startedAt: { gte: day } },
+          _sum: { quotaReservation: true },
+        });
+        const todayUsed = Number(today._sum.quotaReservation ?? 0);
+        const remaining = policy.dailyTokenLimit - todayUsed;
+        const resetAt = nextUtcDay(new Date());
+        if (
+          priority === "background" &&
+          todayUsed >=
+            policy.dailyTokenLimit * policy.backgroundDegradeThresholdRatio
+        ) {
+          throw new ModelCallError(
+            "MegaSeek 当日额度已使用 80%，后台低优先级任务已降级延后",
+            "QUOTA_BACKGROUND_DEGRADED",
+            false,
+            false,
+            {
+              cooldownUntil: resetAt,
+              quotaResetAt: resetAt,
+              remainingTokens: Math.max(0, remaining),
+            },
+          );
+        }
+        if (estimated > remaining) {
+          throw new ModelCallError(
+            "MegaSeek 当日免费额度已用尽，UTC 0 点重置后恢复",
+            "FREE_QUOTA_BUDGET",
+            false,
+            true,
+            {
+              cooldownUntil: resetAt,
+              quotaResetAt: resetAt,
+              remainingTokens: Math.max(0, remaining),
+            },
+          );
+        }
+        await tx.aiRun.update({
+          where: { id: runId },
+          data: { quotaReservation: estimated, quotaGroup: policy.group },
+        });
+        return estimated;
+      });
+    }
     if (provider.id === "zhipu") {
       const policy = zhipuResourcePolicy();
-      if (!Number.isFinite(policy.expiresAt.getTime()) || policy.expiresAt <= new Date() || !policy.tokenLimit || !policy.dailyTokenLimit)
-        throw new ModelCallError("赠送资源已到期或额度规则无效，AI 调用已停止", "FREE_RESOURCE_EXPIRED", false, true);
-      if (!runId) throw new ModelCallError("缺少额度预留记录", "FREE_QUOTA_BUDGET", false, true);
-      const estimated = conservativeTokenReservation(request.messages, request.maxTokens, request.imageUrls?.length ?? 0);
-      return this.prisma.$transaction(async tx => {
+      if (
+        !Number.isFinite(policy.expiresAt.getTime()) ||
+        policy.expiresAt <= new Date() ||
+        !policy.tokenLimit ||
+        !policy.dailyTokenLimit
+      )
+        throw new ModelCallError(
+          "赠送资源已到期或额度规则无效，AI 调用已停止",
+          "FREE_RESOURCE_EXPIRED",
+          false,
+          true,
+        );
+      if (!runId)
+        throw new ModelCallError(
+          "缺少额度预留记录",
+          "FREE_QUOTA_BUDGET",
+          false,
+          true,
+        );
+      const estimated = conservativeTokenReservation(
+        request.messages,
+        request.maxTokens,
+        request.imageUrls?.length ?? 0,
+      );
+      return this.prisma.$transaction(async (tx) => {
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(610092000)`;
-        const day = new Date(); day.setUTCHours(0, 0, 0, 0);
-        const total = await tx.aiRun.aggregate({ where: { quotaGroup: policy.group }, _sum: { quotaReservation: true } });
-        const today = await tx.aiRun.aggregate({ where: { quotaGroup: policy.group, startedAt: { gte: day } }, _sum: { quotaReservation: true } });
-        const remaining = Math.min(policy.tokenLimit - Number(total._sum.quotaReservation ?? 0), policy.dailyTokenLimit - Number(today._sum.quotaReservation ?? 0));
-        if (estimated > remaining) throw new ModelCallError("赠送资源的本地预算已用尽，暂停调用", "FREE_QUOTA_BUDGET", false, true, { cooldownUntil: nextUtcDay(new Date()), quotaResetAt: nextUtcDay(new Date()), remainingTokens: Math.max(0, remaining) });
-        await tx.aiRun.update({ where: { id: runId }, data: { quotaReservation: estimated, quotaGroup: policy.group } });
+        const day = new Date();
+        day.setUTCHours(0, 0, 0, 0);
+        const total = await tx.aiRun.aggregate({
+          where: { quotaGroup: policy.group },
+          _sum: { quotaReservation: true },
+        });
+        const today = await tx.aiRun.aggregate({
+          where: { quotaGroup: policy.group, startedAt: { gte: day } },
+          _sum: { quotaReservation: true },
+        });
+        const remaining = Math.min(
+          policy.tokenLimit - Number(total._sum.quotaReservation ?? 0),
+          policy.dailyTokenLimit - Number(today._sum.quotaReservation ?? 0),
+        );
+        if (estimated > remaining)
+          throw new ModelCallError(
+            "赠送资源的本地预算已用尽，暂停调用",
+            "FREE_QUOTA_BUDGET",
+            false,
+            true,
+            {
+              cooldownUntil: nextUtcDay(new Date()),
+              quotaResetAt: nextUtcDay(new Date()),
+              remainingTokens: Math.max(0, remaining),
+            },
+          );
+        await tx.aiRun.update({
+          where: { id: runId },
+          data: { quotaReservation: estimated, quotaGroup: policy.group },
+        });
         return estimated;
       });
     }

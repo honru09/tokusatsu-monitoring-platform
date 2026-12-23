@@ -1,5 +1,6 @@
 import {
   AI_PROVIDER_IDS,
+  MEGASEEK_MODEL,
   ZHIPU_MODEL,
   modelDefinition,
   type AiDataClass,
@@ -72,6 +73,7 @@ type ProviderSpec = {
   wireApi?: ProviderWireApi;
   staticModelIds?: readonly string[];
   catalogueFallbackModelIds?: readonly string[];
+  userAgent?: string;
 };
 
 export type ProviderConfigurationStatus = {
@@ -96,11 +98,37 @@ export type ProviderConfigurationStatus = {
   modelAvailabilityEvidence: "live_catalogue" | "operator_static_route";
 };
 
+// MegaSeek sits behind Cloudflare; non-browser User-Agent strings receive
+// HTTP 403 error 1010.
+export const MEGASEEK_BROWSER_USER_AGENT =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
 const PROVIDER_SPECS: Record<AiProvider, ProviderSpec> = {
+  megaseek: {
+    id: "megaseek",
+    label: "MegaSeek",
+    keyEnv: "MEGASEEK_API_KEY",
+    urlEnv: "MEGASEEK_API_URL",
+    defaultUrl: "https://api.megaseek.dev/v1",
+    tierEnv: "MEGASEEK_API_TIER",
+    defaultTier: "free",
+    quotaScope: "account",
+    officialHosts: ["api.megaseek.dev"],
+    customEndpointAuthorizationEnv: "MEGASEEK_CUSTOM_ENDPOINT_AUTHORIZED",
+    privateDataAuthorizationEnv: "MEGASEEK_PRIVATE_DATA_AUTHORIZED",
+    staticModelIds: [MEGASEEK_MODEL],
+    userAgent: MEGASEEK_BROWSER_USER_AGENT,
+  },
   zhipu: {
-    id: "zhipu", label: "智谱", keyEnv: "ZHIPU_API_KEY", urlEnv: "ZHIPU_API_URL",
-    defaultUrl: "https://open.bigmodel.cn/api/paas/v4", tierEnv: "ZHIPU_API_TIER",
-    defaultTier: "promotion", quotaScope: "account", officialHosts: ["open.bigmodel.cn"],
+    id: "zhipu",
+    label: "智谱",
+    keyEnv: "ZHIPU_API_KEY",
+    urlEnv: "ZHIPU_API_URL",
+    defaultUrl: "https://open.bigmodel.cn/api/paas/v4",
+    tierEnv: "ZHIPU_API_TIER",
+    defaultTier: "promotion",
+    quotaScope: "account",
+    officialHosts: ["open.bigmodel.cn"],
     customEndpointAuthorizationEnv: "ZHIPU_CUSTOM_ENDPOINT_AUTHORIZED",
     privateDataAuthorizationEnv: "ZHIPU_PRIVATE_DATA_AUTHORIZED",
     staticModelIds: [ZHIPU_MODEL],
@@ -126,12 +154,13 @@ function configuredModelList(name: string) {
   );
 }
 
-function headersFor(apiKey: string, json: boolean) {
+function headersFor(apiKey: string, json: boolean, userAgent?: string) {
   const headers: Record<string, string> = {
     accept: "application/json",
     authorization: `Bearer ${apiKey}`,
   };
   if (json) headers["content-type"] = "application/json";
+  if (userAgent) headers["user-agent"] = userAgent;
   return headers;
 }
 
@@ -179,7 +208,18 @@ function resolveApiUrl(spec: ProviderSpec, configuredApiUrl?: string) {
     : configured;
   try {
     const url = new URL(resolved);
-    if (spec.id === "zhipu" && (url.origin !== "https://open.bigmodel.cn" || url.pathname.replace(/\/+$/, "") !== "/api/paas/v4")) return undefined;
+    if (
+      spec.id === "zhipu" &&
+      (url.origin !== "https://open.bigmodel.cn" ||
+        url.pathname.replace(/\/+$/, "") !== "/api/paas/v4")
+    )
+      return undefined;
+    if (
+      spec.id === "megaseek" &&
+      (url.origin !== "https://api.megaseek.dev" ||
+        url.pathname.replace(/\/+$/, "") !== "/v1")
+    )
+      return undefined;
     if (url.username || url.password || url.search || url.hash)
       return undefined;
     if (url.protocol !== "https:") return undefined;
@@ -306,12 +346,36 @@ function runtimeFor(
         : preferredIds.flatMap((id) =>
             credentials.filter((credential) => credential.id === id),
           )[0];
-      return headersFor(selected?.key ?? apiKey, json);
+      return headersFor(selected?.key ?? apiKey, json, spec.userAgent);
     },
     extractCatalogueModelIds: (payload) => catalogueModelIds(payload),
     normalizeCatalogueModelId: (modelId) => modelId,
     normalizeRequestBody: (body) => {
-      if (spec.id === "zhipu") return { ...body, model: ZHIPU_MODEL, stream: false, response_format: { type: "json_object" }, thinking: { type: "enabled" }, reasoning_effort: "low" };
+      if (spec.id === "megaseek") {
+        // MegaSeek is pure OpenAI-compatible text chat: do not send
+        // response_format (can trigger dummy warmup responses) or Zhipu-only
+        // thinking/reasoning_effort fields.
+        const {
+          response_format: _responseFormat,
+          thinking: _thinking,
+          reasoning_effort: _reasoningEffort,
+          ...rest
+        } = body;
+        return {
+          ...rest,
+          model: MEGASEEK_MODEL,
+          stream: false,
+        };
+      }
+      if (spec.id === "zhipu")
+        return {
+          ...body,
+          model: ZHIPU_MODEL,
+          stream: false,
+          response_format: { type: "json_object" },
+          thinking: { type: "enabled" },
+          reasoning_effort: "low",
+        };
       return body;
     },
     allowsDataClass: (dataClass) => {

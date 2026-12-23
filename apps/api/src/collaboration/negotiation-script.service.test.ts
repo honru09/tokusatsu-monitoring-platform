@@ -65,6 +65,7 @@ function fixture(gateway?: { executeJson: ReturnType<typeof vi.fn> }) {
 
 describe("NegotiationScriptService", () => {
   it("returns the fixed template per seller group without calling the gateway when the flag is off", async () => {
+    vi.stubEnv("AI_EXTENDED_SCOPES_ENABLED", "false");
     const gateway = { executeJson: vi.fn() };
     const { service } = fixture(gateway);
     const result = await service.negotiationScript("round-1");

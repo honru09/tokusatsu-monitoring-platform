@@ -1,6 +1,21 @@
-import { Body, Controller, Get, Param, Post, Query } from "@nestjs/common";
+import { Body, Controller, Get, Headers, Param, Post, Query } from "@nestjs/common";
+import type { AiRequestPriority } from "../ai/ai-gateway.service.js";
 import { AnalysisService } from "./analysis.service.js";
 import { TranslateDto } from "./analysis.dto.js";
+
+function resolvePriority(
+  header: string | undefined,
+  costPolicy: string | undefined,
+): AiRequestPriority | undefined {
+  const normalized = header?.trim().toLowerCase();
+  if (
+    normalized === "realtime" ||
+    normalized === "high" ||
+    normalized === "background"
+  )
+    return normalized;
+  return costPolicy === "free_only" ? "background" : undefined;
+}
 
 @Controller("analysis")
 export class AnalysisController {
@@ -15,10 +30,12 @@ export class AnalysisController {
   translate(
     @Body() body: TranslateDto,
     @Query("costPolicy") costPolicy?: string,
+    @Headers("x-ai-priority") priorityHeader?: string,
   ) {
     return this.analysis.translate(
       body,
       costPolicy === "free_only" ? "free_only" : undefined,
+      resolvePriority(priorityHeader, costPolicy),
     );
   }
 
@@ -27,11 +44,13 @@ export class AnalysisController {
     @Param("id") id: string,
     @Query("refresh") refresh?: string,
     @Query("costPolicy") costPolicy?: string,
+    @Headers("x-ai-priority") priorityHeader?: string,
   ) {
     return this.analysis.itemTranslation(
       id,
       refresh === "true",
       costPolicy === "free_only" ? "free_only" : undefined,
+      resolvePriority(priorityHeader, costPolicy),
     );
   }
 

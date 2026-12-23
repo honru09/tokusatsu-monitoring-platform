@@ -2,7 +2,7 @@ import { Injectable, NotFoundException, Optional } from "@nestjs/common";
 import { PrismaService } from "../prisma.service.js";
 import { AiGatewayService } from "../ai/ai-gateway.service.js";
 import { BUNDLE_NEGOTIATION_SCHEMA } from "../ai/ai-response-contracts.js";
-import { extendedAiScopesEnabled } from "../ai/zhipu.policy.js";
+import { extendedAiScopesEnabled } from "../ai/ai-config.js";
 
 export type NegotiationScriptItem = {
   id: string;

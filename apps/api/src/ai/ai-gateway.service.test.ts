@@ -2,10 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PrismaService } from "../prisma.service.js";
 import {
   AiGatewayService,
+  GatewayTokenBucket,
   httpRetryDelayMs,
   modelTimeoutForTask,
+  resolveRequestPriority,
 } from "./ai-gateway.service.js";
-import { modelStateKey } from "./ai-router.js";
+import { MEGASEEK_BROWSER_USER_AGENT } from "./ai-provider-registry.js";
+import { MEGASEEK_MODEL, ZHIPU_MODEL } from "./ai-config.js";
 import { recordResponseSchema } from "./ai-response-schema.js";
 
 const TEST_RESPONSE_SCHEMA = recordResponseSchema(
@@ -69,7 +72,7 @@ function prismaMock() {
       })),
       update: vi.fn().mockResolvedValue({}),
       updateMany: vi.fn().mockResolvedValue({ count: 0 }),
-      aggregate: vi.fn().mockResolvedValue({ _sum: { providerUsage: 0 } }),
+      aggregate: vi.fn().mockResolvedValue({ _sum: { quotaReservation: 0 } }),
     },
     aiModelState: {
       findUnique: vi.fn().mockResolvedValue(null),
@@ -93,7 +96,7 @@ function prismaMock() {
 }
 
 type ProviderCase = {
-  provider: string;
+  provider: "megaseek" | "zhipu";
   key: string;
   urlKey: string;
   customEndpointAuthorizationKey: string;
@@ -102,57 +105,66 @@ type ProviderCase = {
   tierKey?: string;
 };
 
-const providerCases: readonly ProviderCase[] = [
-  {
-    provider: "zhipu",
-    key: "ZHIPU_API_KEY",
-    urlKey: "ZHIPU_API_URL",
-    customEndpointAuthorizationKey: "ZHIPU_CUSTOM_ENDPOINT_AUTHORIZED",
-    url: "https://open.bigmodel.cn/api/paas/v4",
-    model: "glm-5.3-flash",
-  },
-];
+const megaseekCase: ProviderCase = {
+  provider: "megaseek",
+  key: "MEGASEEK_API_KEY",
+  urlKey: "MEGASEEK_API_URL",
+  customEndpointAuthorizationKey: "MEGASEEK_CUSTOM_ENDPOINT_AUTHORIZED",
+  url: "https://api.megaseek.dev/v1",
+  model: MEGASEEK_MODEL,
+};
+
+const zhipuCase: ProviderCase = {
+  provider: "zhipu",
+  key: "ZHIPU_API_KEY",
+  urlKey: "ZHIPU_API_URL",
+  customEndpointAuthorizationKey: "ZHIPU_CUSTOM_ENDPOINT_AUTHORIZED",
+  url: "https://open.bigmodel.cn/api/paas/v4",
+  model: ZHIPU_MODEL,
+};
+
+const providerCases: readonly ProviderCase[] = [megaseekCase, zhipuCase];
 
 const originalEnvironment = { ...process.env };
 
 function clearProviderEnvironment() {
   for (const name of [
+    "MEGASEEK_API_KEY",
+    "MEGASEEK_API_URL",
+    "MEGASEEK_API_TIER",
+    "MEGASEEK_CUSTOM_ENDPOINT_AUTHORIZED",
+    "MEGASEEK_PRIVATE_DATA_AUTHORIZED",
+    "MEGASEEK_DAILY_TOKEN_LIMIT",
     "ZHIPU_API_KEY",
     "ZHIPU_API_URL",
     "ZHIPU_API_TIER",
     "ZHIPU_CUSTOM_ENDPOINT_AUTHORIZED",
     "ZHIPU_PRIVATE_DATA_AUTHORIZED",
+    "ZHIPU_FREE_RESOURCE_EXPIRES_AT",
     "AI_ALLOW_CUSTOM_PROVIDER_ENDPOINTS",
     "AI_PROVIDER_ORDER",
     "AI_HTTP_RETRIES",
+    "AI_429_RETRY_DELAY_MS",
     "AI_MODEL_TIMEOUT_MS",
     "AI_BACKGROUND_MODEL_TIMEOUT_MS",
     "AI_GATEWAY_DEADLINE_MS",
     "AI_CATALOG_TIMEOUT_MS",
     "AI_ALLOW_PAID_MODELS",
     "AI_COST_POLICY",
-    ...providerCases.map((provider) => provider.customEndpointAuthorizationKey),
+    "AI_PROVIDER_5XX_COOLDOWN_MS",
   ])
     delete process.env[name];
 }
 
 function configure(
   provider: ProviderCase,
-  tier: "free" | "paid" | "unknown" = "unknown",
+  tier: "free" | "promotion" | "paid" | "unknown" = "free",
 ) {
   process.env[provider.key] = `test-${provider.provider}-key`;
   process.env[provider.urlKey] = provider.url;
-  process.env[provider.customEndpointAuthorizationKey] = "true";
   const prefix = provider.provider.toUpperCase();
-  const tierEnv =
-    "tierKey" in provider && provider.tierKey
-      ? provider.tierKey
-      : `${prefix}_API_TIER`;
+  const tierEnv = provider.tierKey ?? `${prefix}_API_TIER`;
   process.env[tierEnv] = tier;
-  if (tier === "free") {
-    process.env[`${prefix}_FREE_MODELS`] = provider.model;
-    process.env[`${prefix}_PRICING_VERIFIED_AT`] = new Date().toISOString();
-  }
 }
 
 function success(model: string, answer = "可用") {
@@ -181,7 +193,7 @@ function request(
     responseSchema: TEST_RESPONSE_SCHEMA,
     bypassCache: true,
     dataClass: "public_market" as const,
-    costPolicy: "paid_allowed" as const,
+    costPolicy: "free_only" as const,
     ...overrides,
   };
 }
@@ -190,12 +202,12 @@ describe("AiGatewayService", () => {
   beforeEach(() => {
     clearProviderEnvironment();
     process.env.NODE_ENV = "test";
-    process.env.AI_HTTP_RETRIES = "1";
+    process.env.AI_HTTP_RETRIES = "0";
     process.env.AI_MODEL_TIMEOUT_MS = "30000";
     process.env.AI_GATEWAY_DEADLINE_MS = "240000";
     process.env.AI_CATALOG_TIMEOUT_MS = "5000";
-    process.env.AI_ALLOW_PAID_MODELS = "true";
-    process.env.AI_COST_POLICY = "paid_allowed";
+    process.env.AI_ALLOW_PAID_MODELS = "false";
+    process.env.AI_COST_POLICY = "free_only";
   });
 
   afterEach(() => {
@@ -233,7 +245,11 @@ describe("AiGatewayService", () => {
   it.each(providerCases)(
     "works when only $provider is configured",
     async (provider) => {
-      configure(provider, "free");
+      if (provider.provider === "zhipu") {
+        vi.useFakeTimers();
+        vi.setSystemTime(new Date("2026-10-15T00:00:00.000Z"));
+      }
+      configure(provider, provider.provider === "megaseek" ? "free" : "promotion");
       vi.stubGlobal(
         "fetch",
         vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
@@ -253,24 +269,284 @@ describe("AiGatewayService", () => {
     },
   );
 
-  it("reports OUTPUT_SCHEMA_INVALID when every called model violates the contract", async () => {
-    const zhipu = providerCases[0];
-    configure(zhipu, "free");
+  it("sends browser UA, omits response_format/thinking, and strips ```json fences for MegaSeek", async () => {
+    configure(megaseekCase, "free");
+    const fetchMock = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+      const headers = init?.headers as Record<string, string>;
+      expect(headers["user-agent"]).toBe(MEGASEEK_BROWSER_USER_AGENT);
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      expect(body.model).toBe(MEGASEEK_MODEL);
+      expect(body.stream).toBe(false);
+      expect(body).not.toHaveProperty("response_format");
+      expect(body).not.toHaveProperty("thinking");
+      expect(body).not.toHaveProperty("reasoning_effort");
+      return Response.json({
+        model: MEGASEEK_MODEL,
+        choices: [
+          {
+            message: {
+              content: '```json\n{"answerZh":"已剥离围栏"}\n```',
+            },
+          },
+        ],
+        usage: { prompt_tokens: 100, completion_tokens: 50 },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const { gateway, prisma } = service();
+
+    const result = await gateway.executeJson(request("fenced json"));
+
+    expect(result.provider).toBe("megaseek");
+    expect(result.data).toEqual({ answerZh: "已剥离围栏" });
+    expect(prisma.aiRun.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          quotaReservation: 150,
+          inputTokens: 100,
+          outputTokens: 50,
+        }),
+      }),
+    );
+  });
+
+  it("degrades product_identification with images to text-only on MegaSeek without sending image_url", async () => {
+    configure(megaseekCase, "free");
+    const fetchMock = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as {
+        messages: Array<{ content: unknown }>;
+      };
+      expect(JSON.stringify(body)).not.toContain("image_url");
+      expect(typeof body.messages[0]?.content).toBe("string");
+      return success(MEGASEEK_MODEL, "纯文本识别完成");
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const { gateway } = service();
+
+    const result = await gateway.executeJson(
+      request("带图商品识别", {
+        task: "complex_analysis",
+        purpose: "product_reading",
+        imageUrls: ["https://images.example.test/item-1.jpg"],
+      }),
+    );
+
+    expect(result.provider).toBe("megaseek");
+    expect(result.data).toEqual({ answerZh: "纯文本识别完成" });
+  });
+
+  it("soft-fails image_analysis with AI_VISION_DEFERRED when only text-only MegaSeek is configured", async () => {
+    configure(megaseekCase, "free");
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const { gateway } = service();
+
+    const error = await gateway
+      .executeJson(
+        request("必须看图", {
+          task: "image_analysis",
+          purpose: "product_reading",
+          imageUrls: ["https://images.example.test/item-1.jpg"],
+        }),
+      )
+      .catch((value: unknown) => value);
+
+    expect(
+      (error as { getResponse(): Record<string, unknown> }).getResponse(),
+    ).toMatchObject({
+      code: "AI_VISION_DEFERRED",
+      deferred: true,
+      reason: "no_vision_provider",
+      retryable: false,
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("blocks user_private data on MegaSeek by default and allows fallback or explicit authorization", async () => {
+    configure(megaseekCase, "free");
+    const fetchMock = vi.fn(async () => success(MEGASEEK_MODEL, "已授权"));
+    vi.stubGlobal("fetch", fetchMock);
+    const { gateway } = service();
+
+    const blocked = await gateway
+      .executeJson(request("私密数据", { dataClass: "user_private" }))
+      .catch((value: unknown) => value);
+    expect(
+      (blocked as { getResponse(): Record<string, unknown> }).getResponse(),
+    ).toMatchObject({
+      code: "AI_GATEWAY_DATA_POLICY_BLOCKED",
+      deferred: true,
+      retryable: false,
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    process.env.MEGASEEK_PRIVATE_DATA_AUTHORIZED = "true";
+    const allowed = await gateway.executeJson(
+      request("私密数据", { dataClass: "user_private" }),
+    );
+    expect(allowed.provider).toBe("megaseek");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("retries HTTP 429 once after backoff on MegaSeek and succeeds on recovery", async () => {
+    configure(megaseekCase, "free");
+    process.env.AI_429_RETRY_DELAY_MS = "10";
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response("rate limited", {
+          status: 429,
+          headers: { "retry-after": "60" },
+        }),
+      )
+      .mockResolvedValueOnce(success(MEGASEEK_MODEL, "429重试成功"));
+    vi.stubGlobal("fetch", fetchMock);
+    const { gateway } = service();
+
+    const result = await gateway.executeJson(request("retry-429"));
+
+    expect(result.data).toEqual({ answerZh: "429重试成功" });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("retries 5xx up to 2 times (3 attempts total) on MegaSeek before soft-failing", async () => {
+    configure(megaseekCase, "free");
+    delete process.env.AI_HTTP_RETRIES; // default 2 retries
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(
+        Response.json({ error: "bad gateway" }, { status: 502 }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+    const { gateway } = service();
+
+    const error = await gateway
+      .executeJson(request("retry-5xx"))
+      .catch((value: unknown) => value);
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(
+      (error as { getResponse(): { code: string } }).getResponse().code,
+    ).toBe("AI_GATEWAY_UNAVAILABLE");
+  });
+
+  it("degrades low-priority background tasks at 80% daily quota while keeping realtime and high-priority tasks running", async () => {
+    configure(megaseekCase, "free");
+    const prisma = prismaMock();
+    // 80,000,000 / 100,000,000 = 80% used today
+    prisma.aiRun.aggregate.mockResolvedValue({
+      _sum: { quotaReservation: 80_000_000 },
+    });
+    const fetchMock = vi.fn(async () => success(MEGASEEK_MODEL, "正常响应"));
+    vi.stubGlobal("fetch", fetchMock);
+    const { gateway } = service(prisma);
+
+    const bgError = await gateway
+      .executeJson(
+        request("background bulk", {
+          task: "translation",
+          priority: "background",
+        }),
+      )
+      .catch((value: unknown) => value);
+
+    expect(
+      (bgError as { getResponse(): Record<string, unknown> }).getResponse(),
+    ).toMatchObject({
+      code: "AI_BACKGROUND_QUOTA_DEGRADED",
+      deferred: true,
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+    // Provider must NOT be placed in cooldown by background degradation.
+    expect(prisma.aiProviderState.updateMany).not.toHaveBeenCalled();
+
+    // Realtime chat and high-priority seller analysis still run cleanly!
+    const chatResult = await gateway.executeJson(
+      request("realtime chat", { task: "assistant_chat" }),
+    );
+    expect(chatResult.provider).toBe("megaseek");
+    const sellerResult = await gateway.executeJson(
+      request("high priority seller", { task: "seller_analysis" }),
+    );
+    expect(sellerResult.provider).toBe("megaseek");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("reports MegaSeek UTC daily status without expiry in resourceStatus()", async () => {
+    configure(megaseekCase, "free");
+    const prisma = prismaMock();
+    prisma.aiRun.aggregate.mockResolvedValue({
+      _sum: { quotaReservation: 25_000_000 },
+    });
+    const { gateway } = service(prisma);
+
+    const status = await gateway.resourceStatus();
+    expect(status).toMatchObject({
+      provider: "megaseek",
+      group: "megaseek-daily",
+      dailyTokenLimit: 100_000_000,
+      todayTokens: 25_000_000,
+      remainingDailyBudget: 75_000_000,
+      expiresAt: null,
+      backgroundDegraded: false,
+      available: true,
+    });
+  });
+
+  it("allows up to 3 concurrent requests on MegaSeek", async () => {
+    configure(megaseekCase, "free");
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const resolvers: Array<() => void> = [];
     vi.stubGlobal(
       "fetch",
-      vi.fn(async (input: string | URL | Request) =>
-        String(input).endsWith("/models")
-          ? Response.json({ data: [{ id: zhipu.model }] })
-          : Response.json({
-              model: zhipu.model,
-              choices: [
-                {
-                  message: {
-                    content: JSON.stringify({ answerZh: "invalid" }),
-                  },
-                },
-              ],
-            }),
+      vi.fn(
+        () =>
+          new Promise<Response>((resolve) => {
+            inFlight += 1;
+            maxInFlight = Math.max(maxInFlight, inFlight);
+            resolvers.push(() => {
+              inFlight -= 1;
+              resolve(success(MEGASEEK_MODEL, "并发完成"));
+            });
+          }),
+      ),
+    );
+    const { gateway } = service();
+
+    const p1 = gateway.executeJson(request("c1"));
+    const p2 = gateway.executeJson(request("c2"));
+    const p3 = gateway.executeJson(request("c3"));
+    const p4 = gateway.executeJson(request("c4"));
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(maxInFlight).toBe(3);
+    expect(resolvers).toHaveLength(3);
+
+    while (resolvers.length) {
+      resolvers.shift()?.();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const results = await Promise.all([p1, p2, p3, p4]);
+    expect(results).toHaveLength(4);
+    expect(maxInFlight).toBe(3);
+  });
+
+  it("reports OUTPUT_SCHEMA_INVALID when every called model violates the contract", async () => {
+    configure(megaseekCase, "free");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        Response.json({
+          model: MEGASEEK_MODEL,
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({ answerZh: "invalid" }),
+              },
+            },
+          ],
+        }),
       ),
     );
     const { gateway, prisma } = service();
@@ -279,7 +555,6 @@ describe("AiGatewayService", () => {
       .executeJson(
         request("all schema invalid", {
           responseSchema: canonicalAnswerSchema("assistant.all-invalid", 1),
-          costPolicy: "paid_allowed",
           bypassCache: false,
         }),
       )
@@ -299,24 +574,21 @@ describe("AiGatewayService", () => {
   });
 
   it("stops on a validator fault without persisting provider output", async () => {
-    const zhipu = providerCases[0];
     const providerOutputMarker = "provider-output-must-not-leak";
-    configure(zhipu, "free");
+    configure(megaseekCase, "free");
     vi.stubGlobal(
       "fetch",
-      vi.fn(async (input: string | URL | Request) =>
-        String(input).endsWith("/models")
-          ? Response.json({ data: [{ id: zhipu.model }] })
-          : Response.json({
-              model: zhipu.model,
-              choices: [
-                {
-                  message: {
-                    content: JSON.stringify({ answerZh: providerOutputMarker }),
-                  },
-                },
-              ],
-            }),
+      vi.fn(async () =>
+        Response.json({
+          model: MEGASEEK_MODEL,
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({ answerZh: providerOutputMarker }),
+              },
+            },
+          ],
+        }),
       ),
     );
     const throwingSchema = recordResponseSchema(
@@ -332,7 +604,6 @@ describe("AiGatewayService", () => {
       .executeJson(
         request("validator fault", {
           responseSchema: throwingSchema,
-          costPolicy: "paid_allowed",
           bypassCache: false,
         }),
       )
@@ -361,8 +632,7 @@ describe("AiGatewayService", () => {
   });
 
   it("serves a valid public cache while its provider is cooling down", async () => {
-    const zhipu = providerCases[0];
-    configure(zhipu, "free");
+    configure(megaseekCase, "free");
     const rows = new Map<string, Record<string, unknown>>();
     const prisma = prismaMock();
     prisma.aiCache.findUnique.mockImplementation(
@@ -387,12 +657,10 @@ describe("AiGatewayService", () => {
     let chatCalls = 0;
     vi.stubGlobal(
       "fetch",
-      vi.fn(async (input: string | URL | Request) => {
-        if (String(input).endsWith("/models"))
-          return Response.json({ data: [{ id: zhipu.model }] });
+      vi.fn(async () => {
         chatCalls += 1;
         return Response.json({
-          model: zhipu.model,
+          model: MEGASEEK_MODEL,
           choices: [
             {
               message: {
@@ -409,7 +677,6 @@ describe("AiGatewayService", () => {
     const gateway = new AiGatewayService(prisma as unknown as PrismaService);
     const input = request("cached provider cooldown", {
       responseSchema: canonicalAnswerSchema("assistant.cooldown-cache", 1),
-      costPolicy: "paid_allowed",
       bypassCache: false,
     });
 
@@ -425,14 +692,11 @@ describe("AiGatewayService", () => {
   });
 
   it("classifies ordinary network failures without persisting their message", async () => {
-    const zhipu = providerCases[0];
     const sensitiveText = "synthetic-secret-must-never-be-persisted";
-    configure(zhipu, "paid");
+    configure(megaseekCase, "free");
     vi.stubGlobal(
       "fetch",
-      vi.fn(async (input: string | URL | Request) => {
-        if (String(input).endsWith("/models"))
-          return Response.json({ data: [{ id: zhipu.model }] });
+      vi.fn(async () => {
         throw new Error(`socket failed with ${sensitiveText}`);
       }),
     );
@@ -461,15 +725,12 @@ describe("AiGatewayService", () => {
   });
 
   it("puts a 503 provider outage into a long circuit cooldown", async () => {
-    const zhipu = providerCases[0];
-    configure(zhipu);
+    configure(megaseekCase, "free");
     process.env.AI_PROVIDER_5XX_COOLDOWN_MS = "900000";
     vi.stubGlobal(
       "fetch",
-      vi.fn(async (input: string | URL | Request) =>
-        String(input).endsWith("/models")
-          ? Response.json({ data: [{ id: zhipu.model }] })
-          : Response.json({ error: "service unavailable" }, { status: 503 }),
+      vi.fn(async () =>
+        Response.json({ error: "service unavailable" }, { status: 503 }),
       ),
     );
     const { gateway, prisma } = service();
@@ -487,14 +748,11 @@ describe("AiGatewayService", () => {
   });
 
   it("retains both failures when another request creates each health-state row first", async () => {
-    const zhipu = providerCases[0];
-    configure(zhipu, "free");
+    configure(megaseekCase, "free");
     vi.stubGlobal(
       "fetch",
-      vi.fn(async (input: string | URL | Request) =>
-        String(input).endsWith("/models")
-          ? Response.json({ data: [{ id: zhipu.model }] })
-          : Response.json({ error: "service unavailable" }, { status: 503 }),
+      vi.fn(async () =>
+        Response.json({ error: "service unavailable" }, { status: 503 }),
       ),
     );
     type FailureState = Record<string, unknown> & {
@@ -524,8 +782,6 @@ describe("AiGatewayService", () => {
       return { count: 1 };
     });
     prisma.aiProviderState.create.mockImplementation(async (input) => {
-      // Simulate the winner of a concurrent insert becoming visible before
-      // this request receives PostgreSQL's unique-conflict response.
       providerState = input.data as FailureState;
       throw { code: "P2002" };
     });
@@ -575,7 +831,52 @@ describe("AiGatewayService", () => {
       ).gatewayDeadlineMs(),
     ).toBe(240_000);
   });
+});
 
+describe("GatewayTokenBucket", () => {
+  it("caps total traffic at 9/min, background at 7/min, and reserves 2/min for realtime", () => {
+    const start = 1_000_000;
+    const bucket = new GatewayTokenBucket(9, 7, 60_000, start);
+
+    // Background can burst 7 requests, then must wait.
+    for (let i = 0; i < 7; i += 1) {
+      expect(bucket.tryAcquire("background", start)).toEqual({
+        acquired: true,
+      });
+    }
+    const bg8 = bucket.tryAcquire("background", start);
+    expect(bg8.acquired).toBe(false);
+
+    // Realtime still has 2 reserved tokens immediately available!
+    expect(bucket.tryAcquire("realtime", start)).toEqual({ acquired: true });
+    expect(bucket.tryAcquire("realtime", start)).toEqual({ acquired: true });
+    const rt3 = bucket.tryAcquire("realtime", start);
+    expect(rt3.acquired).toBe(false);
+
+    // After 60 seconds, full capacity refills.
+    const later = start + 60_000;
+    expect(bucket.snapshot(later)).toMatchObject({
+      totalTokens: 9,
+      backgroundTokens: 7,
+    });
+  });
+
+  it("maps realtime, high, and background request priorities correctly", () => {
+    expect(resolveRequestPriority({ task: "assistant_chat" })).toBe("realtime");
+    expect(resolveRequestPriority({ task: "complex_analysis" })).toBe(
+      "realtime",
+    );
+    expect(resolveRequestPriority({ task: "translation" })).toBe("realtime");
+    expect(
+      resolveRequestPriority({ task: "translation", priority: "background" }),
+    ).toBe("background");
+    expect(resolveRequestPriority({ task: "seller_analysis" })).toBe("high");
+    expect(resolveRequestPriority({ task: "bundle_negotiation" })).toBe("high");
+    expect(resolveRequestPriority({ task: "bulk_filter" })).toBe("background");
+    expect(resolveRequestPriority({ task: "classification" })).toBe(
+      "background",
+    );
+  });
 });
 
 describe("AI task timeout budgets", () => {
