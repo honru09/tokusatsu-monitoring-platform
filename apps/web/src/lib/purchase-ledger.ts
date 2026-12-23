@@ -9,6 +9,24 @@
  */
 
 export type LedgerCategory = "goods" | "transport" | "shipping" | "other-cost";
+export type PurchasePayer = "wang" | "long";
+export type PayerFilter = "all" | PurchasePayer;
+
+export const PURCHASE_PAYERS: readonly PurchasePayer[] = [
+  "wang",
+  "long",
+] as const;
+
+export const PAYER_LABELS: Record<PurchasePayer, string> = {
+  wang: "王",
+  long: "龙",
+};
+
+export function normalizePurchasePayer(
+  value: string | null | undefined,
+): PurchasePayer {
+  return value === "long" ? "long" : "wang";
+}
 
 export const LEDGER_CATEGORIES: readonly LedgerCategory[] = [
   "goods",
@@ -19,13 +37,6 @@ export const LEDGER_CATEGORIES: readonly LedgerCategory[] = [
 
 export const LEDGER_CATEGORY_LABELS: Record<LedgerCategory, string> = {
   goods: "商品",
-  transport: "路费",
-  shipping: "邮费",
-  "other-cost": "其他成本",
-};
-
-export const LEDGER_CATEGORY_SUMMARY_LABELS: Record<LedgerCategory, string> = {
-  goods: "商品成本",
   transport: "路费",
   shipping: "邮费",
   "other-cost": "其他成本",
@@ -60,6 +71,7 @@ export type LedgerPurchaseLike = {
 export type LedgerBundleLike = {
   id: string;
   totalPurchaseAmount: number;
+  payer?: string | null;
   purchasedAt: string;
   note?: string | null;
   inventoryOrder?: { platform?: string | null } | null;
@@ -74,19 +86,26 @@ export type LedgerCostBreakdown = {
   totalCostYen: number;
 };
 
-export type LedgerCostShare = {
-  category: LedgerCategory;
-  label: string;
-  amountYen: number;
-  sharePct: number;
-  shareLabel: string;
+export type LedgerPayerBreakdown = {
+  goods: number;
+  transport: number;
+  postage: number;
+  other: number;
+  total: number;
+};
+
+export type LedgerFinanceSummary = LedgerCostBreakdown & {
+  wangCostYen: number;
+  longCostYen: number;
+  wang: LedgerPayerBreakdown;
+  long: LedgerPayerBreakdown;
 };
 
 const TRANSPORT_PATTERN =
   /路费|交通|车费|电车|地铁|公交|打车|出租车|油费|过路费|停车费|通行费|交通費|電車|運賃|移動費|駐車|transport|transit|commute|travel[\s_-]*fee|fare|taxi|parking/i;
 
 const SHIPPING_PATTERN =
-  /邮费|运费|快递|寄送|返送|转运|物流|送料|郵送|宅配|postage|shipping|freight|delivery|courier|\bems\b|\bdhl\b|\bfedex\b|\bups\b|yamato|sagawa|jp[\s_-]*post/i;
+  /邮费|运费|快递|寄送|返送|转运|托运|物流|送料|郵送|宅配|postage|shipping|freight|delivery|courier|\bems\b|\bdhl\b|\bfedex\b|\bups\b|yamato|sagawa|jp[\s_-]*post/i;
 
 const EXPLICIT_OTHER_COST_PATTERN =
   /其他成本|其它成本|其他费用|其它费用|成本费|杂费|包装|耗材|纸箱|手续费|代购费|服务费|平台费|税费|关税|仓储|维护费|その他|手数料|梱包|資材|関税|諸経費|経費|^(?:其他|其它|成本)$|other[\s_-]*cost|other[\s_-]*fee|\bmisc\b|packaging|packing|customs|handling|commission|expense|^other$/i;
@@ -107,6 +126,13 @@ function matchExplicitCostCategory(
   if (SHIPPING_PATTERN.test(normalized)) return "shipping";
   if (EXPLICIT_OTHER_COST_PATTERN.test(normalized)) return "other-cost";
   return null;
+}
+
+/** True only when `platform` explicitly names an operating cost (路费/邮费/其他成本). */
+export function isExplicitCostPlatform(
+  platform: string | null | undefined,
+): boolean {
+  return matchExplicitCostCategory(normalizePlatformText(platform)) !== null;
 }
 
 /**
@@ -227,37 +253,63 @@ export function bundlePrimaryCategory(bundle: LedgerBundleLike): LedgerCategory 
   return categories[0] ?? "other-cost";
 }
 
-/** Split bundles into goods bundles (including mixed checkouts) vs pure cost bundles. */
-export function splitBundlesByKind<T extends LedgerBundleLike>(
-  bundles: readonly T[],
-): { goodsBundles: T[]; costBundles: T[] } {
-  const goodsBundles: T[] = [];
-  const costBundles: T[] = [];
-  for (const bundle of bundles) {
-    if (isPureCostBundle(bundle)) {
-      costBundles.push(bundle);
-    } else {
-      goodsBundles.push(bundle);
+function accumulateBundleCosts(
+  bundle: LedgerBundleLike,
+  totals: Record<LedgerCategory, number>,
+) {
+  const bundleTotal = bundle.totalPurchaseAmount;
+  const bundlePlatform = bundle.inventoryOrder?.platform ?? null;
+
+  if (bundle.purchases.length === 0) {
+    totals[classifyPlatform(bundlePlatform)] += bundleTotal;
+    return;
+  }
+
+  const memberEntries = bundle.purchases.map((purchase) => ({
+    category: ledgerCategory(purchase, bundlePlatform),
+    amount: purchase.amountAllocated === false ? 0 : purchase.purchaseAmount,
+    allocated: purchase.amountAllocated !== false,
+  }));
+  const allAllocated = memberEntries.every((entry) => entry.allocated);
+  const allocatedSum = memberEntries.reduce(
+    (sum, entry) => sum + entry.amount,
+    0,
+  );
+
+  if (allAllocated && (allocatedSum > 0 || bundleTotal === 0)) {
+    for (const entry of memberEntries) {
+      totals[entry.category] += entry.amount;
+    }
+    const delta = bundleTotal - allocatedSum;
+    if (delta !== 0) {
+      const primary =
+        memberEntries.find((entry) => entry.category === "goods")?.category ??
+        memberEntries[0]!.category;
+      totals[primary] += delta;
+    }
+    return;
+  }
+
+  // Unallocated bundle_total: if all members share one category, assign the
+  // full total to it; otherwise split evenly by member count with rounding
+  // remainder on the first member so totals reconcile exactly.
+  const uniqueCategories = new Set(memberEntries.map((entry) => entry.category));
+  if (uniqueCategories.size === 1) {
+    totals[memberEntries[0]!.category] += bundleTotal;
+  } else {
+    const base = Math.trunc(bundleTotal / memberEntries.length);
+    let remainder = bundleTotal - base * memberEntries.length;
+    for (const entry of memberEntries) {
+      const extra = remainder !== 0 ? Math.sign(remainder) : 0;
+      remainder -= extra;
+      totals[entry.category] += base + extra;
     }
   }
-  return { goodsBundles, costBundles };
-}
-
-function addCategoryAmount(
-  totals: Record<LedgerCategory, number>,
-  category: LedgerCategory,
-  amount: number,
-) {
-  totals[category] += amount;
 }
 
 /**
  * Compute authoritative 4-category cost totals across bundles so that:
  * goodsCostYen + transportCostYen + postageCostYen + otherCostYen === totalCostYen.
- *
- * Handles both per-item allocated bundles and unallocated bundle-total
- * checkouts (where individual purchaseAmount is 0 and totalPurchaseAmount
- * holds the paid total).
  */
 export function summarizeLedgerCosts(
   bundles: readonly LedgerBundleLike[],
@@ -271,55 +323,8 @@ export function summarizeLedgerCosts(
   let totalCostYen = 0;
 
   for (const bundle of bundles) {
-    const bundleTotal = bundle.totalPurchaseAmount;
-    totalCostYen += bundleTotal;
-    const bundlePlatform = bundle.inventoryOrder?.platform ?? null;
-
-    if (bundle.purchases.length === 0) {
-      addCategoryAmount(totals, classifyPlatform(bundlePlatform), bundleTotal);
-      continue;
-    }
-
-    const memberEntries = bundle.purchases.map((purchase) => ({
-      category: ledgerCategory(purchase, bundlePlatform),
-      amount: purchase.amountAllocated === false ? 0 : purchase.purchaseAmount,
-      allocated: purchase.amountAllocated !== false,
-    }));
-    const allAllocated = memberEntries.every((entry) => entry.allocated);
-    const allocatedSum = memberEntries.reduce(
-      (sum, entry) => sum + entry.amount,
-      0,
-    );
-
-    if (allAllocated && (allocatedSum > 0 || bundleTotal === 0)) {
-      for (const entry of memberEntries) {
-        addCategoryAmount(totals, entry.category, entry.amount);
-      }
-      const delta = bundleTotal - allocatedSum;
-      if (delta !== 0) {
-        const primary =
-          memberEntries.find((entry) => entry.category === "goods")?.category ??
-          memberEntries[0]!.category;
-        addCategoryAmount(totals, primary, delta);
-      }
-      continue;
-    }
-
-    // Unallocated bundle_total: if all members share one category, assign the
-    // full total to it; otherwise split evenly by member count with rounding
-    // remainder on the first member so totals reconcile exactly.
-    const uniqueCategories = new Set(memberEntries.map((entry) => entry.category));
-    if (uniqueCategories.size === 1) {
-      addCategoryAmount(totals, memberEntries[0]!.category, bundleTotal);
-    } else {
-      const base = Math.trunc(bundleTotal / memberEntries.length);
-      let remainder = bundleTotal - base * memberEntries.length;
-      for (const entry of memberEntries) {
-        const extra = remainder !== 0 ? Math.sign(remainder) : 0;
-        remainder -= extra;
-        addCategoryAmount(totals, entry.category, base + extra);
-      }
-    }
+    totalCostYen += bundle.totalPurchaseAmount;
+    accumulateBundleCosts(bundle, totals);
   }
 
   return {
@@ -331,39 +336,51 @@ export function summarizeLedgerCosts(
   };
 }
 
-const pctFormat = new Intl.NumberFormat("zh-CN", {
-  maximumFractionDigits: 1,
-});
-
-/** Build the 4 ordered category rows with exact Yen amounts and share percentages. */
-export function ledgerCostShares(
-  breakdown: LedgerCostBreakdown,
-): LedgerCostShare[] {
-  const byCategory: Record<LedgerCategory, number> = {
-    goods: breakdown.goodsCostYen,
-    transport: breakdown.transportCostYen,
-    shipping: breakdown.postageCostYen,
-    "other-cost": breakdown.otherCostYen,
+/**
+ * Compute authoritative 4-category totals split by payer (王 vs 龙).
+ * wangCostYen + longCostYen === totalCostYen.
+ */
+export function summarizeLedgerCostsByPayer(
+  bundles: readonly LedgerBundleLike[],
+): LedgerFinanceSummary {
+  const byPayer: Record<PurchasePayer, Record<LedgerCategory, number>> = {
+    wang: { goods: 0, transport: 0, shipping: 0, "other-cost": 0 },
+    long: { goods: 0, transport: 0, shipping: 0, "other-cost": 0 },
   };
-  const denominator = breakdown.totalCostYen;
-  return LEDGER_CATEGORIES.map((category) => {
-    const amountYen = byCategory[category];
-    const sharePct =
-      denominator > 0 ? Math.max(0, (amountYen * 100) / denominator) : 0;
-    const shareLabel =
-      amountYen <= 0 || denominator <= 0
-        ? "0%"
-        : sharePct < 0.1
-          ? "<0.1%"
-          : `${pctFormat.format(sharePct)}%`;
-    return {
-      category,
-      label: LEDGER_CATEGORY_SUMMARY_LABELS[category],
-      amountYen,
-      sharePct,
-      shareLabel,
-    };
-  });
+  const payerTotals: Record<PurchasePayer, number> = { wang: 0, long: 0 };
+
+  for (const bundle of bundles) {
+    const payer = normalizePurchasePayer(bundle.payer);
+    payerTotals[payer] += bundle.totalPurchaseAmount;
+    accumulateBundleCosts(bundle, byPayer[payer]);
+  }
+
+  const wang: LedgerPayerBreakdown = {
+    goods: byPayer.wang.goods,
+    transport: byPayer.wang.transport,
+    postage: byPayer.wang.shipping,
+    other: byPayer.wang["other-cost"],
+    total: payerTotals.wang,
+  };
+  const long: LedgerPayerBreakdown = {
+    goods: byPayer.long.goods,
+    transport: byPayer.long.transport,
+    postage: byPayer.long.shipping,
+    other: byPayer.long["other-cost"],
+    total: payerTotals.long,
+  };
+
+  return {
+    goodsCostYen: wang.goods + long.goods,
+    transportCostYen: wang.transport + long.transport,
+    postageCostYen: wang.postage + long.postage,
+    otherCostYen: wang.other + long.other,
+    totalCostYen: wang.total + long.total,
+    wangCostYen: wang.total,
+    longCostYen: long.total,
+    wang,
+    long,
+  };
 }
 
 const ANOMALY_NOTE_PATTERN = /待确认|清零|重复登记|误登记|对不上|存疑/;
@@ -402,6 +419,14 @@ export function bundleMatchesFilter(
   return categories.includes(filter);
 }
 
+export function bundleMatchesPayer(
+  bundle: LedgerBundleLike,
+  payerFilter: PayerFilter,
+): boolean {
+  if (payerFilter === "all") return true;
+  return normalizePurchasePayer(bundle.payer) === payerFilter;
+}
+
 export function bundleMatchesQuery(
   bundle: LedgerBundleLike,
   query: string,
@@ -409,9 +434,12 @@ export function bundleMatchesQuery(
   const needle = query.trim().toLowerCase();
   if (!needle) return true;
   const bundlePlatform = bundle.inventoryOrder?.platform ?? null;
+  const payer = normalizePurchasePayer(bundle.payer);
   const haystack = [
     bundle.note ?? "",
     bundlePlatform ?? "",
+    payer,
+    PAYER_LABELS[payer],
     ...bundle.purchases.flatMap((purchase) => [
       purchase.item.titleRaw ?? "",
       purchase.item.titleZh ?? "",
@@ -424,26 +452,6 @@ export function bundleMatchesQuery(
     .join(" ")
     .toLowerCase();
   return haystack.includes(needle);
-}
-
-/** Per-category subtotals over the loaded bundles (row amounts). */
-export function categorySubtotals(
-  bundles: readonly LedgerBundleLike[],
-): { category: LedgerCategory; total: number; count: number }[] {
-  const totals = new Map<LedgerCategory, { total: number; count: number }>();
-  for (const bundle of bundles) {
-    const bundlePlatform = bundle.inventoryOrder?.platform ?? null;
-    for (const purchase of bundle.purchases) {
-      const category = ledgerCategory(purchase, bundlePlatform);
-      const entry = totals.get(category) ?? { total: 0, count: 0 };
-      entry.total += purchase.purchaseAmount;
-      entry.count += 1;
-      totals.set(category, entry);
-    }
-  }
-  return LEDGER_CATEGORIES.filter((category) => totals.has(category)).map(
-    (category) => ({ category, ...totals.get(category)! }),
-  );
 }
 
 const monthKeyFormat = new Intl.DateTimeFormat("en-CA", {

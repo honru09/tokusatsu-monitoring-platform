@@ -399,6 +399,27 @@ html[data-floating-yield="true"] .floating-control {
   .workspace-collaboration .collaboration-feed {
     padding-bottom: 128px;
   }
+  /* Purchases workspace (ledger & inventory orders): park the floating history
+     orb neatly at the bottom-left above the bottom nav pill so it never covers
+     right-aligned subtotals, Yen amounts, or action buttons, and shrink its
+     resting visual footprint while preserving the 44px touch target. */
+  .workspace-purchases
+    .floating-control.workspace-history-orb:not(.is-dragging) {
+    transform: translate3d(
+        8px,
+        calc(var(--visible-height) - var(--app-nav-clearance) - 50px),
+        0
+      )
+      !important;
+  }
+  .workspace-purchases .workspace-history-orb:not(.is-open):not(.is-dragging) .workspace-history-trigger {
+    opacity: 0.76;
+    transform: scale(0.84);
+  }
+  .workspace-purchases .purchases-workspace,
+  .workspace-purchases .inventory-orders-page {
+    padding-bottom: 112px;
+  }
 }
 @media (max-width: 359px) {
   .header-tools .exchange-rate-chip {

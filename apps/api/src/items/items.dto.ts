@@ -170,6 +170,9 @@ export class AnalyzeUrlDto {
   urls?: string[];
 }
 
+export const purchasePayers = ["wang", "long"] as const;
+export type PurchasePayer = (typeof purchasePayers)[number];
+
 export class PurchaseDto {
   @Type(() => Number)
   @IsInt()
@@ -197,6 +200,7 @@ export class PurchaseDto {
 
   @IsOptional() @IsString() @Length(1, 120) actor?: string;
   @IsOptional() @IsString() @Length(1, 1000) reason?: string;
+  @IsOptional() @IsIn(purchasePayers) payer?: PurchasePayer;
 }
 
 export const purchasePricingModes = ["per_item", "bundle_total"] as const;
@@ -266,6 +270,7 @@ export class CreatePurchaseBundleDto {
 
   @IsOptional() @IsString() purchasedAt?: string;
   @IsOptional() @IsString() @MaxLength(1000) note?: string;
+  @IsOptional() @IsIn(purchasePayers) payer?: PurchasePayer;
   // Source/platform label for the whole registration (mainly off-catalog
   // buys); catalog members keep the platform of their own listing source.
   @IsOptional() @IsString() @MaxLength(80) platform?: string;
@@ -298,6 +303,7 @@ export class UpdatePurchaseBundleDto {
 
   @IsOptional() @IsString() purchasedAt?: string;
   @IsOptional() @IsString() @MaxLength(1000) note?: string | null;
+  @IsOptional() @IsIn(purchasePayers) payer?: PurchasePayer;
   @IsString() @Length(1, 120) actor!: string;
   @IsString() @Length(1, 1000) reason!: string;
 }

@@ -14,6 +14,11 @@ import {
 import { randomUUID } from "node:crypto";
 import { PrismaService } from "../prisma.service.js";
 import {
+  isExplicitCostPlatform,
+  isPureCostMembers,
+  type FinanceLedgerMember,
+} from "../finance/ledger-category.js";
+import {
   ensureInventoryOrderFromBundle,
   type BundleMemberForInventory,
 } from "./inventory-order-from-bundle.js";
@@ -48,9 +53,26 @@ type OrderRow = {
   imageUrl: string | null;
   note: string | null;
   sourceBundleId: string | null;
+  sourceBundle?: {
+    purchases?: FinanceLedgerMember[];
+  } | null;
   createdAt: Date;
   updatedAt: Date;
 };
+
+/**
+ * Operating-cost entries (路费 / 邮费 / 其他成本) belong strictly in the
+ * purchase ledger and must never appear as sellable stock in inventory orders.
+ */
+export function isOperatingCostInventoryOrder(
+  order: Pick<OrderRow, "platform" | "sourceBundle">,
+): boolean {
+  const bundlePurchases = order.sourceBundle?.purchases;
+  if (bundlePurchases && bundlePurchases.length > 0) {
+    return isPureCostMembers(bundlePurchases, order.platform);
+  }
+  return isExplicitCostPlatform(order.platform);
+}
 
 class InventoryOrderWriteConflict extends Error {}
 
@@ -156,36 +178,54 @@ export class InventoryOrdersService {
         : {}),
     };
 
-    const [orders, total, aggregates] = await this.prisma.$transaction([
-      this.prisma.inventoryOrder.findMany({
-        where,
-        orderBy: [{ purchasedAt: "desc" }, { createdAt: "desc" }],
-        skip: (page - 1) * limit,
-        take: limit,
-      }),
-      this.prisma.inventoryOrder.count({ where }),
-      this.prisma.inventoryOrder.aggregate({
-        where,
-        _sum: {
-          purchaseCost: true,
-          totalSales: true,
-          remainingQuantity: true,
-          soldQuantity: true,
+    const rows = await this.prisma.inventoryOrder.findMany({
+      where,
+      include: {
+        sourceBundle: {
+          select: {
+            purchases: {
+              select: {
+                purchaseAmount: true,
+                amountAllocated: true,
+                item: {
+                  select: {
+                    sourceData: true,
+                    source: { select: { key: true, displayName: true } },
+                  },
+                },
+              },
+            },
+          },
         },
-      }),
-    ]);
+      },
+      orderBy: [{ purchasedAt: "desc" }, { createdAt: "desc" }],
+    });
+
+    const goodsRows = rows.filter((row) => !isOperatingCostInventoryOrder(row));
+    const total = goodsRows.length;
+    const pagedRows = goodsRows.slice((page - 1) * limit, page * limit);
+    const totals = goodsRows.reduce(
+      (acc, order) => {
+        acc.purchaseCostYen += order.purchaseCost;
+        acc.totalSalesYen += order.totalSales;
+        acc.remainingQuantity += order.remainingQuantity;
+        acc.soldQuantity += order.soldQuantity;
+        return acc;
+      },
+      {
+        purchaseCostYen: 0,
+        totalSalesYen: 0,
+        remainingQuantity: 0,
+        soldQuantity: 0,
+      },
+    );
 
     return {
-      orders: orders.map(serializeOrder),
+      orders: pagedRows.map(serializeOrder),
       total,
       page,
       limit,
-      totals: {
-        purchaseCostYen: aggregates._sum.purchaseCost ?? 0,
-        totalSalesYen: aggregates._sum.totalSales ?? 0,
-        remainingQuantity: aggregates._sum.remainingQuantity ?? 0,
-        soldQuantity: aggregates._sum.soldQuantity ?? 0,
-      },
+      totals,
       serverTime: new Date().toISOString(),
     };
   }

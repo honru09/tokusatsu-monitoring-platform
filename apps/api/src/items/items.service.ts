@@ -36,6 +36,10 @@ import {
   syncInventoryOrderFromBundle,
   type BundleMemberForInventory,
 } from "../inventory-orders/inventory-order-from-bundle.js";
+import {
+  isPureCostMembers,
+  normalizePurchasePayer,
+} from "../finance/ledger-category.js";
 import type {
   CreatePurchaseBundleDto,
   ListItemsQuery,
@@ -325,6 +329,7 @@ function purchaseBundleSnapshot(bundle: PurchaseBundleSnapshotRow) {
     pricingMode: bundle.pricingMode,
     totalPurchaseAmountYen: bundle.totalPurchaseAmount,
     currency: bundle.currency,
+    payer: normalizePurchasePayer(bundle.payer),
     purchasedAt: bundle.purchasedAt.toISOString(),
     note: bundle.note,
     archivedAt: bundle.archivedAt?.toISOString() ?? null,
@@ -1821,8 +1826,8 @@ export class ItemsService {
   private async loadBundleMembersForInventory(
     tx: Prisma.TransactionClient,
     purchases: Array<{ itemId: string; quantityOverride?: number | null }>,
-  ): Promise<BundleMemberForInventory[]> {
-    if (purchases.length === 0) return [];
+  ): Promise<{ members: BundleMemberForInventory[]; isPureCost: boolean }> {
+    if (purchases.length === 0) return { members: [], isPureCost: false };
     const itemIds = purchases.map((purchase) => purchase.itemId);
     const items = await tx.item.findMany({
       where: { id: { in: itemIds } },
@@ -1831,7 +1836,8 @@ export class ItemsService {
         quantityEst: true,
         titleRaw: true,
         titleZh: true,
-        source: { select: { displayName: true } },
+        sourceData: true,
+        source: { select: { key: true, displayName: true } },
         images: {
           orderBy: { position: "asc" as const },
           take: 1,
@@ -1843,17 +1849,36 @@ export class ItemsService {
     const overrideByItemId = new Map(
       purchases.map((purchase) => [purchase.itemId, purchase.quantityOverride ?? null]),
     );
-    return itemIds.map((itemId) => {
+    const members = itemIds.map((itemId) => {
       const item = byId.get(itemId);
+      const sourceDataPlatform =
+        item?.sourceData &&
+        typeof item.sourceData === "object" &&
+        typeof (item.sourceData as { platform?: unknown }).platform === "string"
+          ? (item.sourceData as { platform: string }).platform.trim() || null
+          : null;
       return {
         quantityEst: item?.quantityEst ?? 1,
         quantityOverride: overrideByItemId.get(itemId) ?? null,
         titleZh: item?.titleZh ?? null,
         titleRaw: item?.titleRaw ?? itemId,
-        platform: item?.source.displayName ?? null,
+        platform: sourceDataPlatform ?? item?.source.displayName ?? null,
         imageUrl: item?.images[0]?.url ?? null,
       };
     });
+    const ledgerMembers = itemIds
+      .map((itemId) => byId.get(itemId))
+      .filter((item): item is NonNullable<typeof item> => Boolean(item))
+      .map((item) => ({
+        purchaseAmount: 0,
+        item: {
+          sourceData: item.sourceData,
+          source: item.source,
+        },
+      }));
+    const isPureCost =
+      ledgerMembers.length > 0 && isPureCostMembers(ledgerMembers);
+    return { members, isPureCost };
   }
 
   /**
@@ -1923,10 +1948,16 @@ export class ItemsService {
       purchases: Array<{ itemId: string; quantityOverride?: number | null }>;
     },
   ) {
-    const members = await this.loadBundleMembersForInventory(
+    const { members, isPureCost } = await this.loadBundleMembersForInventory(
       tx,
       bundle.purchases,
     );
+    if (isPureCost) {
+      const existing = await tx.inventoryOrder.findUnique({
+        where: { sourceBundleId: bundle.id },
+      });
+      if (!existing) return null;
+    }
     return syncInventoryOrderFromBundle(tx, {
       bundleId: bundle.id,
       purchaseCost: bundle.totalPurchaseAmount,
@@ -2044,7 +2075,8 @@ export class ItemsService {
             quantityEst: true,
             titleRaw: true,
             titleZh: true,
-            source: { select: { displayName: true } },
+            sourceData: true,
+            source: { select: { key: true, displayName: true } },
             images: {
               orderBy: { position: "asc" as const },
               take: 1,
@@ -2071,10 +2103,12 @@ export class ItemsService {
             );
         }
 
+        const payer = normalizePurchasePayer(body.payer);
         const created = await tx.purchaseBundle.create({
           data: {
             pricingMode: body.pricingMode,
             totalPurchaseAmount: normalized.totalPurchaseAmountYen,
+            payer,
             purchasedAt,
             note: body.note,
           },
@@ -2151,23 +2185,36 @@ export class ItemsService {
           normalized.itemIds,
         );
         await this.markItemsBoughtDecision(tx, normalized.itemIds, actor);
-        await ensureInventoryOrderFromBundle(tx, {
-          bundleId: created.id,
-          purchaseCost: normalized.totalPurchaseAmountYen,
-          purchasedAt,
-          note: body.note,
-          members: items.map((item) => ({
-            quantityEst: item.quantityEst,
-            quantityOverride:
-              normalized.quantityByItemId.get(item.id) ?? null,
-            titleZh: item.titleZh,
-            titleRaw: item.titleRaw,
-            platform:
-              offCatalogByItemId.get(item.id)?.platform ??
-              item.source.displayName,
-            imageUrl: item.images[0]?.url ?? null,
+        const pureCostBundle = isPureCostMembers(
+          items.map((item) => ({
+            purchaseAmount: normalized.amountByItemId.get(item.id) ?? 0,
+            platform: offCatalogByItemId.get(item.id)?.platform ?? null,
+            item: {
+              sourceData: item.sourceData,
+              source: item.source,
+            },
           })),
-        });
+          body.platform?.trim() || null,
+        );
+        if (!pureCostBundle) {
+          await ensureInventoryOrderFromBundle(tx, {
+            bundleId: created.id,
+            purchaseCost: normalized.totalPurchaseAmountYen,
+            purchasedAt,
+            note: body.note,
+            members: items.map((item) => ({
+              quantityEst: item.quantityEst,
+              quantityOverride:
+                normalized.quantityByItemId.get(item.id) ?? null,
+              titleZh: item.titleZh,
+              titleRaw: item.titleRaw,
+              platform:
+                offCatalogByItemId.get(item.id)?.platform ??
+                item.source.displayName,
+              imageUrl: item.images[0]?.url ?? null,
+            })),
+          });
+        }
         return tx.purchaseBundle.findUniqueOrThrow({
           where: { id: created.id },
           include: {
@@ -2258,6 +2305,7 @@ export class ItemsService {
             data: {
               pricingMode: "per_item",
               totalPurchaseAmount: purchase.purchaseAmount,
+              payer: normalizePurchasePayer(before.row.payer),
               purchasedAt: purchase.purchasedAt,
               note: purchase.note,
             },
@@ -2412,6 +2460,7 @@ export class ItemsService {
           totalPurchaseAmount,
           purchasedAt,
           ...(body.note === undefined ? {} : { note: body.note }),
+          ...(body.payer === undefined ? {} : { payer: body.payer }),
           version: { increment: 1 },
         },
       });
@@ -2514,6 +2563,7 @@ export class ItemsService {
       totalPurchaseAmountYen: body.purchaseAmount,
       purchasedAt: body.purchasedAt,
       note: body.note,
+      ...(body.payer ? { payer: body.payer } : {}),
       actor: body.actor?.trim() || "shared-user",
       reason:
         body.reason?.trim() || "通过单商品购买接口记录或更新购买信息",

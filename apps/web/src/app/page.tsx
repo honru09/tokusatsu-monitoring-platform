@@ -186,7 +186,8 @@ import {
 import { mergePurchaseBundlePage } from "../lib/purchase-history";
 import type {
   LedgerCategory,
-  LedgerCostBreakdown,
+  LedgerFinanceSummary,
+  PurchasePayer,
 } from "../lib/purchase-ledger";
 import {
   dedupeJobsByUrl,
@@ -485,6 +486,7 @@ type PurchaseBundle = {
   pricingMode: "per_item" | "bundle_total";
   totalPurchaseAmount: number;
   currency: string;
+  payer?: PurchasePayer | string | null;
   purchasedAt: string;
   note?: string | null;
   archivedAt?: string | null;
@@ -2803,6 +2805,8 @@ function PurchaseBundleHistoryDialog({
   };
   const snapshotMembers = (value?: Record<string, unknown> | null) =>
     Array.isArray(value?.members) ? value.members.length : null;
+  const snapshotPayer = (value?: Record<string, unknown> | null) =>
+    value?.payer === "long" ? "龙" : value?.payer === "wang" ? "王" : null;
   return createPortal(
     <div
       className="modal-backdrop absolute inset-0 z-[89] grid place-items-center overflow-y-auto bg-ink/50 p-3 sm:p-6"
@@ -2844,6 +2848,8 @@ function PurchaseBundleHistoryDialog({
               const afterAmount = snapshotAmount(audit.afterData);
               const beforeMembers = snapshotMembers(audit.beforeData);
               const afterMembers = snapshotMembers(audit.afterData);
+              const beforePayer = snapshotPayer(audit.beforeData);
+              const afterPayer = snapshotPayer(audit.afterData);
               return (
                 <article
                   key={audit.id}
@@ -2857,12 +2863,17 @@ function PurchaseBundleHistoryDialog({
                       {fmtDate(audit.createdAt)}
                     </time>
                   </div>
-                  {beforeAmount != null && afterAmount != null && (
+                  {beforeAmount != null && afterAmount != null && beforeAmount !== afterAmount && (
                     <p className="mt-2 font-mono text-xs font-semibold text-rust">
                       {fmtYen(beforeAmount)} → {fmtYen(afterAmount)}
                     </p>
                   )}
-                  {beforeMembers != null && afterMembers != null && (
+                  {beforePayer && afterPayer && beforePayer !== afterPayer && (
+                    <p className="mt-1 text-xs font-semibold text-[#115e59]">
+                      支出人：{beforePayer} → {afterPayer}
+                    </p>
+                  )}
+                  {beforeMembers != null && afterMembers != null && beforeMembers !== afterMembers && (
                     <p className="mt-1 text-xs text-ink/55">
                       商品 {beforeMembers} 件 → {afterMembers} 件
                     </p>
@@ -3309,7 +3320,7 @@ export default function Dashboard() {
   const [purchaseBundlesTotal, setPurchaseBundlesTotal] = useState(0);
   const [purchaseGrandTotal, setPurchaseGrandTotal] = useState(0);
   const [purchaseFinanceSummary, setPurchaseFinanceSummary] =
-    useState<LedgerCostBreakdown | null>(null);
+    useState<LedgerFinanceSummary | null>(null);
   const [purchaseBundlesPage, setPurchaseBundlesPage] = useState(1);
   const [purchaseBundlesPageCount, setPurchaseBundlesPageCount] = useState(1);
   const [purchaseBundlesLoading, setPurchaseBundlesLoading] = useState(true);
@@ -4387,7 +4398,7 @@ export default function Dashboard() {
       if (summaryResponse?.ok) {
         const summaryPayload = (await summaryResponse
           .json()
-          .catch(() => null)) as Partial<LedgerCostBreakdown> | null;
+          .catch(() => null)) as Partial<LedgerFinanceSummary> | null;
         if (
           summaryPayload &&
           typeof summaryPayload.totalCostYen === "number" &&
@@ -4402,6 +4413,28 @@ export default function Dashboard() {
             transportCostYen: summaryPayload.transportCostYen,
             postageCostYen: summaryPayload.postageCostYen,
             otherCostYen: summaryPayload.otherCostYen,
+            wangCostYen:
+              typeof summaryPayload.wangCostYen === "number"
+                ? summaryPayload.wangCostYen
+                : summaryPayload.totalCostYen,
+            longCostYen:
+              typeof summaryPayload.longCostYen === "number"
+                ? summaryPayload.longCostYen
+                : 0,
+            wang: summaryPayload.wang ?? {
+              goods: summaryPayload.goodsCostYen,
+              transport: summaryPayload.transportCostYen,
+              postage: summaryPayload.postageCostYen,
+              other: summaryPayload.otherCostYen,
+              total: summaryPayload.totalCostYen,
+            },
+            long: summaryPayload.long ?? {
+              goods: 0,
+              transport: 0,
+              postage: 0,
+              other: 0,
+              total: 0,
+            },
           });
         }
       }

@@ -46,13 +46,18 @@ function makeBundle(
   total: number,
   purchasedAt: string,
   purchases: PurchaseRecordLike[],
-  extra?: { note?: string; inventoryOrderPlatform?: string },
+  extra?: {
+    note?: string;
+    inventoryOrderPlatform?: string;
+    payer?: "wang" | "long";
+  },
 ): PurchaseBundleLike {
   return {
     id,
     pricingMode: "per_item",
     totalPurchaseAmount: total,
     currency: "JPY",
+    payer: extra?.payer ?? "wang",
     purchasedAt,
     note: extra?.note ?? null,
     version: 1,
@@ -113,7 +118,7 @@ describe("PurchaseRecordsPanel", () => {
     });
   }
 
-  it("renders all 5 summary numbers (total + 4 categories with share) and profit basis note", () => {
+  it("renders compact black brick with total, 王/龙 payer split, linked 4-category strip, and concise rule", () => {
     const bundles = [
       makeBundle("g1", 10_000, "2026-12-20T05:00:00Z", [
         makeRecord("r1", 10_000, "mercari", "Mercari", "真骨雕 假面骑士空我"),
@@ -125,118 +130,147 @@ describe("PurchaseRecordsPanel", () => {
       ]),
       makeBundle(
         "p1",
-        1_000,
+        14_160,
         "2026-12-19T06:00:00Z",
-        [makeRecord("r3", 1_000, "manual_purchase", "站外购买", "国际邮费")],
-        { inventoryOrderPlatform: "邮费" },
+        [makeRecord("r3", 14_160, "manual_purchase", "站外购买", "行李箱托运1")],
+        { inventoryOrderPlatform: "邮费", payer: "long" },
       ),
-      makeBundle("o1", 400, "2026-12-18T06:00:00Z", [
-        makeRecord("r4", 400, "unknown_platform", "未知杂项", "打包纸箱"),
-      ]),
+      makeBundle(
+        "o1",
+        400,
+        "2026-12-18T06:00:00Z",
+        [makeRecord("r4", 400, "unknown_platform", "未知杂项", "打包纸箱")],
+        { payer: "wang" },
+      ),
     ];
 
     renderPanel(bundles);
 
     const brick = host.querySelector('[data-testid="ledger-summary-brick"]')!;
     expect(brick.textContent).toContain("总投入");
-    expect(brick.textContent).toContain("¥12,000");
-    expect(brick.textContent).toContain("总收入 − 总投入");
+    expect(brick.textContent).toContain("¥25,160");
+    expect(
+      host.querySelector('[data-testid="ledger-payer-wang"]')?.textContent,
+    ).toContain("¥11,000");
+    expect(
+      host.querySelector('[data-testid="ledger-payer-long"]')?.textContent,
+    ).toContain("¥14,160");
 
     expect(
       host.querySelector('[data-testid="ledger-summary-goods"]')?.textContent,
-    ).toContain("商品成本");
+    ).toContain("商品 ¥10,000");
+    expect(
+      host.querySelector('[data-testid="ledger-summary-transport"]')?.textContent,
+    ).toContain("路费 ¥600");
+    expect(
+      host.querySelector('[data-testid="ledger-summary-shipping"]')?.textContent,
+    ).toContain("邮费 ¥14,160");
+    expect(
+      host.querySelector('[data-testid="ledger-summary-other-cost"]')?.textContent,
+    ).toContain("其他 ¥400");
+
+    // Clicking 龙支出 filters rows to Long AND updates category strip to Long's subtotals
+    const longTile = host.querySelector<HTMLButtonElement>(
+      '[data-testid="ledger-payer-long"]',
+    )!;
+    act(() => longTile.click());
+    expect(longTile.getAttribute("aria-pressed")).toBe("true");
     expect(
       host.querySelector('[data-testid="ledger-summary-goods"]')?.textContent,
-    ).toContain("¥10,000");
+    ).toContain("商品 ¥0");
     expect(
-      host.querySelector('[data-testid="ledger-summary-goods"]')?.textContent,
-    ).toContain("83.3%");
-
-    expect(
-      host.querySelector('[data-testid="ledger-summary-transport"]')
-        ?.textContent,
-    ).toContain("路费");
-    expect(
-      host.querySelector('[data-testid="ledger-summary-transport"]')
-        ?.textContent,
-    ).toContain("¥600");
-    expect(
-      host.querySelector('[data-testid="ledger-summary-transport"]')
-        ?.textContent,
-    ).toContain("5%");
-
-    expect(
-      host.querySelector('[data-testid="ledger-summary-shipping"]')
-        ?.textContent,
-    ).toContain("邮费");
-    expect(
-      host.querySelector('[data-testid="ledger-summary-shipping"]')
-        ?.textContent,
-    ).toContain("¥1,000");
-
-    expect(
-      host.querySelector('[data-testid="ledger-summary-other-cost"]')
-        ?.textContent,
-    ).toContain("其他成本");
-    expect(
-      host.querySelector('[data-testid="ledger-summary-other-cost"]')
-        ?.textContent,
-    ).toContain("¥400");
+      host.querySelector('[data-testid="ledger-summary-shipping"]')?.textContent,
+    ).toContain("邮费 ¥14,160");
+    expect(host.querySelectorAll('[data-testid="ledger-row"]')).toHaveLength(1);
+    expect(host.textContent).toContain("行李箱托运1");
+    expect(host.textContent).not.toContain("真骨雕 假面骑士空我");
   });
 
-  it("splits goods and operating costs into separate default sections with distinct cost visuals", () => {
+  it("renders compact bill-stream rows without redundant '单件购买', distinguishes Long visually, and expands details on click", () => {
+    const onEditBundle = vi.fn();
     const bundles = [
       makeBundle("g1", 8_000, "2026-12-20T05:00:00Z", [
         makeRecord("r1", 8_000, "jimoty", "ジモティー", "DX腰带套装"),
       ]),
-      makeBundle("t1", 628, "2026-12-20T06:00:00Z", [
-        makeRecord("r2", 628, "manual_purchase", "站外购买", "面交电车费", {
-          sourceData: { platform: "交通费" },
-        }),
-      ]),
+      makeBundle(
+        "p1",
+        17_700,
+        "2026-12-20T06:00:00Z",
+        [
+          makeRecord("r2", 17_700, "manual_purchase", "站外购买", "行李箱托运750元", {
+            sourceData: { platform: "邮费" },
+          }),
+        ],
+        { note: "机场托运", payer: "long" },
+      ),
     ];
 
-    renderPanel(bundles);
+    renderPanel(bundles, { onEditBundle });
 
-    const goodsSection = host.querySelector('[data-ledger-section="goods"]');
-    const costSection = host.querySelector('[data-ledger-section="cost"]');
-    expect(goodsSection).not.toBeNull();
-    expect(costSection).not.toBeNull();
+    // No repetitive "单件购买" filler heading on rows
+    expect(host.textContent).not.toContain("单件购买");
+    // No confusing "分段全部" chip copy
+    expect(host.textContent).not.toContain("分段全部");
 
-    expect(goodsSection!.textContent).toContain("商品采购 · 1 笔");
-    expect(goodsSection!.textContent).toContain("DX腰带套装");
-    expect(goodsSection!.textContent).not.toContain("面交电车费");
-
-    expect(costSection!.textContent).toContain("路费与运营成本 · 1 笔");
-    expect(costSection!.textContent).toContain("路费支出");
-    expect(costSection!.textContent).toContain("面交电车费");
-    // Cost entry must never render a product image / image button placeholder
-    expect(costSection!.querySelector("img")).toBeNull();
-    expect(costSection!.querySelector('button[aria-label*="图片"]')).toBeNull();
+    const rows = [...host.querySelectorAll('[data-testid="ledger-row"]')];
+    expect(rows).toHaveLength(2);
+    const longRow = rows.find((el) => el.getAttribute("data-payer") === "long")!;
+    const wangRow = rows.find((el) => el.getAttribute("data-payer") === "wang")!;
+    expect(longRow.className).toContain("border-l-[#0d9488]");
     expect(
-      costSection!.querySelector('[data-entry-kind="cost"][data-cost-category="transport"]'),
-    ).not.toBeNull();
+      longRow.querySelector('[data-testid="ledger-row-payer-badge"]')?.textContent,
+    ).toBe("龙");
+    expect(
+      wangRow.querySelector('[data-testid="ledger-row-payer-badge"]')?.textContent,
+    ).toBe("王");
+    // Cost entry never renders product image
+    expect(longRow.querySelector("img")).toBeNull();
+
+    // Details are collapsed until clicked
+    expect(host.querySelector('[data-testid="ledger-row-detail-p1"]')).toBeNull();
+    const toggle = host.querySelector<HTMLButtonElement>(
+      '[data-testid="ledger-row-toggle-p1"]',
+    )!;
+    act(() => toggle.click());
+    const detail = host.querySelector('[data-testid="ledger-row-detail-p1"]')!;
+    expect(detail).not.toBeNull();
+    expect(detail.textContent).toContain("机场托运");
+    expect(detail.textContent).toContain("支出人：龙");
+
+    const editBtn = [...detail.querySelectorAll("button")].find((btn) =>
+      btn.textContent?.includes("编辑"),
+    )!;
+    act(() => editBtn.click());
+    expect(onEditBundle).toHaveBeenCalledWith(bundles[1]);
   });
 
-  it("filters to a single category when clicking a summary breakdown tile", () => {
+  it("combines plain type filter (全部/商品/成本/待核对) with payer filter (全员/王/龙) without conflict", () => {
     const bundles = [
       makeBundle("g1", 8_000, "2026-12-20T05:00:00Z", [
-        makeRecord("r1", 8_000, "mercari", "Mercari", "DX腰带"),
-      ]),
+        makeRecord("r1", 8_000, "mercari", "Mercari", "王的商品"),
+      ], { payer: "wang" }),
       makeBundle("t1", 628, "2026-12-20T06:00:00Z", [
-        makeRecord("r2", 628, "交通费", "交通费", "取货路费"),
-      ]),
+        makeRecord("r2", 628, "交通费", "交通费", "王的路费"),
+      ], { payer: "wang" }),
+      makeBundle("p1", 14_160, "2026-12-20T07:00:00Z", [
+        makeRecord("r3", 14_160, "邮费", "邮费", "龙的托运"),
+      ], { payer: "long" }),
     ];
 
     renderPanel(bundles);
-    const transportBtn = host.querySelector<HTMLButtonElement>(
-      '[data-testid="ledger-summary-transport"]',
-    )!;
-    act(() => transportBtn.click());
+    const costBtn = [...host.querySelectorAll('[aria-label="购买记录筛选"] button')].find(
+      (b) => b.textContent === "成本",
+    ) as HTMLButtonElement;
+    act(() => costBtn.click());
+    expect(host.querySelectorAll('[data-testid="ledger-row"]')).toHaveLength(2);
 
-    expect(transportBtn.getAttribute("aria-pressed")).toBe("true");
-    expect(host.textContent).toContain("取货路费");
-    expect(host.textContent).not.toContain("DX腰带");
+    const longFilterBtn = host.querySelector<HTMLButtonElement>(
+      '[data-testid="ledger-filter-payer-long"]',
+    )!;
+    act(() => longFilterBtn.click());
+    expect(host.querySelectorAll('[data-testid="ledger-row"]')).toHaveLength(1);
+    expect(host.textContent).toContain("龙的托运");
+    expect(host.textContent).not.toContain("王的路费");
   });
 
   it("handles extreme 8-digit amounts and long unbreakable titles cleanly", () => {
@@ -254,11 +288,7 @@ describe("PurchaseRecordsPanel", () => {
     renderPanel(bundles);
     const totalEl = host.querySelector('[data-testid="ledger-total-cost"]');
     expect(totalEl?.textContent).toBe("¥99,999,999");
-    expect(totalEl?.className).toContain("text-[20px]");
-    const goodsTileAmount = host.querySelector(
-      '[data-testid="ledger-summary-goods"] strong',
-    );
-    expect(goodsTileAmount?.className).toContain("text-[12px]");
+    expect(totalEl?.className).toContain("text-[18px]");
   });
 
   it("enforces 390px layout contracts: >=44px tap targets, single-line labels, min-w-0, no bare outline-none", () => {
@@ -270,7 +300,7 @@ describe("PurchaseRecordsPanel", () => {
         makeRecord("r2", 628, "manual_purchase", "站外购买", "取货电车费", {
           sourceData: { platform: "交通费" },
         }),
-      ]),
+      ], { payer: "long" }),
       makeBundle("z1", 0, "2026-12-19T06:00:00Z", [
         makeRecord("r3", 0, "mercari", "Mercari", "重复登记"),
       ], { note: "来源待确认" }),
@@ -278,37 +308,23 @@ describe("PurchaseRecordsPanel", () => {
 
     renderPanel(bundles, { onOpenManualRegistration: vi.fn() });
 
-    // Every button except full-width multi-line title links must declare >=44px height (min-h-11 / min-h-12 / h-12)
     const buttons = [...host.querySelectorAll("button")];
-    const controlButtons = buttons.filter(
-      (btn) => !btn.className.includes("line-clamp-2"),
-    );
-    expect(controlButtons.length).toBeGreaterThanOrEqual(10);
-    for (const btn of controlButtons) {
-      expect(btn.className).toMatch(/\b(min-h-11|min-h-12|h-11|h-12)\b/);
+    expect(buttons.length).toBeGreaterThanOrEqual(10);
+    for (const btn of buttons) {
+      expect(btn.className).toMatch(
+        /(?:^|\s)(min-h-11|min-h-12|min-h-\[60px\]|h-11|h-12)(?:\s|$)/,
+      );
       expect(btn.className).not.toContain("outline-none");
     }
 
-    // 4-category summary grid uses 2 columns on 390px mobile and single-line labels
-    const summaryGrid = host.querySelector('[aria-label="成本分类汇总"]')!;
-    expect(summaryGrid.className).toContain("grid-cols-2");
-    for (const id of [
-      "ledger-summary-goods",
-      "ledger-summary-transport",
-      "ledger-summary-shipping",
-      "ledger-summary-other-cost",
-    ]) {
-      const tile = host.querySelector(`[data-testid="${id}"]`)!;
-      expect(tile.className).toContain("min-w-0");
-      expect(tile.className).toContain("min-h-11");
-      const nowrapNodes = [...tile.querySelectorAll(".whitespace-nowrap")];
-      expect(nowrapNodes.length).toBeGreaterThanOrEqual(3);
-    }
-
-    // Filter row handles narrow viewports with overflow-x-auto + whitespace-nowrap chips
     const filterBar = host.querySelector('[aria-label="购买记录筛选"]')!;
     expect(filterBar.className).toContain("overflow-x-auto");
     for (const chip of [...filterBar.querySelectorAll("button")]) {
+      expect(chip.className).toContain("whitespace-nowrap");
+      expect(chip.className).toContain("min-h-11");
+    }
+    const payerBar = host.querySelector('[aria-label="按支出人筛选"]')!;
+    for (const chip of [...payerBar.querySelectorAll("button")]) {
       expect(chip.className).toContain("whitespace-nowrap");
       expect(chip.className).toContain("min-h-11");
     }

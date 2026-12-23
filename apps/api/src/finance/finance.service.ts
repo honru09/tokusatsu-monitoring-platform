@@ -1,6 +1,6 @@
 import { Injectable } from "@nestjs/common";
 import { PrismaService } from "../prisma.service.js";
-import { summarizeFinanceCosts } from "./ledger-category.js";
+import { summarizeFinanceCostsByPayer } from "./ledger-category.js";
 
 @Injectable()
 export class FinanceService {
@@ -19,6 +19,7 @@ export class FinanceService {
         where: { archivedAt: null },
         select: {
           totalPurchaseAmount: true,
+          payer: true,
           inventoryOrder: { select: { platform: true } },
           purchases: {
             select: {
@@ -42,7 +43,7 @@ export class FinanceService {
       }),
     ]);
 
-    const breakdown = summarizeFinanceCosts(bundles);
+    const breakdown = summarizeFinanceCostsByPayer(bundles);
     const totalIncomeYen = salesAggregate._sum.salePrice ?? 0;
 
     return {
@@ -51,6 +52,10 @@ export class FinanceService {
       transportCostYen: breakdown.transportCostYen,
       postageCostYen: breakdown.postageCostYen,
       otherCostYen: breakdown.otherCostYen,
+      wangCostYen: breakdown.wangCostYen,
+      longCostYen: breakdown.longCostYen,
+      wang: breakdown.wang,
+      long: breakdown.long,
       totalIncomeYen,
       netProfitYen: totalIncomeYen - breakdown.totalCostYen,
       serverTime: new Date().toISOString(),

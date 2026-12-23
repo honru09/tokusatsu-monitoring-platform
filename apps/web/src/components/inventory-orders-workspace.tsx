@@ -13,6 +13,7 @@ import { motion, useReducedMotion } from "motion/react";
 import { springs } from "../lib/motion-tokens";
 import styles from "./operations-editorial.module.css";
 import { useDialogFocus } from "../lib/use-dialog-focus";
+import { isExplicitCostPlatform } from "../lib/purchase-ledger";
 import { PurchaseRegistrationForm } from "./purchase-registration-form";
 import { EmptyState } from "./empty-state";
 
@@ -144,6 +145,30 @@ const STATUS_FILTERS: Array<{
   { value: "partially_sold", label: "部分售出" },
   { value: "sold_out", label: "已售完" },
 ];
+
+function BoxPlaceholderIcon() {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.75"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      className="h-5 w-5 text-[#52525b]"
+    >
+      <path d="M6 8h12l1 12H5L6 8Z" />
+      <path d="M9 8V6a3 3 0 0 1 6 0v2" />
+    </svg>
+  );
+}
+
+const STATUS_BADGE_CLASS: Record<InventoryOrderStatus, string> = {
+  in_stock: "bg-[#f4f4f5] text-[#3f3f46]",
+  partially_sold: "bg-[#e0f2fe] text-[#075985]",
+  sold_out: "bg-[#dcfce7] text-[#166534]",
+};
 
 function ProgressTrack({
   percent,
@@ -356,17 +381,38 @@ export function InventoryOrdersWorkspace({ apiBaseUrl, exchangeRate }: Props) {
         totals?: { purchaseCostYen?: number; totalSalesYen?: number };
       };
       if (sequence !== requestSequence.current) return;
-      const lastPage = Math.max(1, Math.ceil((payload.total ?? 0) / pageSize));
+      const goodsOrders = (payload.orders ?? []).filter(
+        (order) => !isExplicitCostPlatform(order.platform),
+      );
+      const removedCostCount = (payload.orders ?? []).length - goodsOrders.length;
+      const adjustedTotal = Math.max(
+        goodsOrders.length,
+        (payload.total ?? 0) - removedCostCount,
+      );
+      const lastPage = Math.max(1, Math.ceil(adjustedTotal / pageSize));
       if (page > lastPage) {
         setPage(lastPage);
         return;
       }
-      setOrders(payload.orders ?? []);
-      setTotal(payload.total ?? 0);
-      setTotals({
-        purchaseCostYen: payload.totals?.purchaseCostYen ?? 0,
-        totalSalesYen: payload.totals?.totalSalesYen ?? 0,
-      });
+      setOrders(goodsOrders);
+      setTotal(adjustedTotal);
+      if (removedCostCount > 0) {
+        setTotals({
+          purchaseCostYen: goodsOrders.reduce(
+            (sum, item) => sum + item.purchaseCost,
+            0,
+          ),
+          totalSalesYen: goodsOrders.reduce(
+            (sum, item) => sum + item.totalSales,
+            0,
+          ),
+        });
+      } else {
+        setTotals({
+          purchaseCostYen: payload.totals?.purchaseCostYen ?? 0,
+          totalSalesYen: payload.totals?.totalSalesYen ?? 0,
+        });
+      }
     } catch (reason) {
       if (sequence !== requestSequence.current) return;
       setError(reason instanceof Error ? reason.message : "加载库存订单失败");
@@ -671,143 +717,189 @@ export function InventoryOrdersWorkspace({ apiBaseUrl, exchangeRate }: Props) {
             <span>采购成本</span>
             <span>库存进度</span>
             <span>销售回款</span>
-            <span>已实现利润</span>
-            <span>操作</span>
+            <span>利润与操作</span>
           </div>
-          {orders.map((order, index) => (
-            <motion.article
-              key={order.id}
-              className="inventory-order-card"
-              initial={
-                instantMotion ||
-                index >= 4 ||
-                animatedItems.current.has(order.id)
-                  ? false
-                  : { opacity: 0.65, transform: "translateY(12px)" }
-              }
-              animate={{ opacity: 1, transform: "translateY(0)" }}
-              transition={
-                instantMotion
-                  ? { duration: 0 }
-                  : {
-                      ...springs.appleSpatial,
-                      delay: Math.min(index, 3) * 0.035,
-                    }
-              }
-            >
-              <button
-                type="button"
-                onClick={() => void openDetail(order)}
-                className={`grid min-w-0 grid-cols-[4.25rem_minmax(0,1fr)] gap-3 text-left ${styles.orderIdentity}`}
+          {orders.map((order, index) => {
+            const soldPercent =
+              order.initialQuantity > 0
+                ? (order.soldQuantity / order.initialQuantity) * 100
+                : 0;
+            const recoveryCapped =
+              order.recoveryPercent == null
+                ? 0
+                : Math.max(0, Math.min(100, order.recoveryPercent));
+            const profitTone =
+              order.realizedProfit > 0
+                ? "text-[#15803d]"
+                : order.realizedProfit < 0
+                  ? "text-[#b91c1c]"
+                  : "text-[#1d1d1f]";
+            return (
+              <motion.article
+                key={order.id}
+                className="inventory-order-card"
+                initial={
+                  instantMotion ||
+                  index >= 4 ||
+                  animatedItems.current.has(order.id)
+                    ? false
+                    : { opacity: 0.65, transform: "translateY(12px)" }
+                }
+                animate={{ opacity: 1, transform: "translateY(0)" }}
+                transition={
+                  instantMotion
+                    ? { duration: 0 }
+                    : {
+                        ...springs.appleSpatial,
+                        delay: Math.min(index, 3) * 0.035,
+                      }
+                }
               >
-                <span className="inventory-order-card-thumb">
-                  {order.imageUrl ? (
-                    // eslint-disable-next-line @next/next/no-img-element
-                    <img
-                      src={order.imageUrl}
-                      alt=""
-                      className="h-full w-full object-cover"
-                    />
-                  ) : (
-                    <span
-                      className="grid h-full place-items-center text-[10px]"
-                      style={{ color: "var(--glass-ink-tertiary)" }}
-                    >
-                      无图
-                    </span>
-                  )}
-                </span>
-                <span className="min-w-0">
-                  <span
-                    className="inventory-order-card-name"
-                    data-testid="inventory-order-card-name"
-                  >
-                    {order.name || "未命名订单"}
-                  </span>
-                  <span className="inventory-order-card-ord">
-                    {order.orderNumber}
-                    {order.platform ? ` · ${order.platform}` : ""}
-                  </span>
-                  <span className="inventory-order-card-cost-label">
-                    {order.statusLabel}
-                  </span>
-                </span>
-              </button>
-
-              <div className={styles.orderCost}>
-                <span className={styles.mobileLabel}>采购成本</span>
-                <strong>{yen(order.purchaseCost)}</strong>
-                <small>{cny(order.purchaseCost, exchangeRate)}</small>
-              </div>
-              <div className={styles.orderStock}>
-                <StockBar
-                  remaining={order.remainingQuantity}
-                  sold={order.soldQuantity}
-                  initial={order.initialQuantity}
-                />
-              </div>
-
-              <div className={styles.orderRecovery}>
-                <RecoveryBar
-                  percent={order.recoveryPercent}
-                  recoveredYen={order.totalSales}
-                />
-              </div>
-
-              <div className="inventory-order-card-footer">
-                <div className="min-w-0">
-                  <span className="inventory-order-profit-label">
-                    已实现利润
-                  </span>
-                  <span
-                    className={`inventory-order-profit-value ${
-                      order.realizedProfit >= 0 ? "text-moss" : "text-rust"
-                    }`}
-                  >
-                    {yenSigned(order.realizedProfit)}
-                  </span>
-                  {order.status === "sold_out" &&
-                    order.finalOrderProfit != null && (
-                      <span
-                        className="mt-0.5 block text-[10px] font-semibold"
-                        style={{ color: "var(--glass-ink-secondary)" }}
-                        data-testid="card-final-profit"
-                      >
-                        清仓利润{" "}
-                        <span
-                          className={`font-mono tabular-nums ${
-                            order.finalOrderProfit >= 0
-                              ? "text-moss"
-                              : "text-rust"
-                          }`}
-                        >
-                          {yenSigned(order.finalOrderProfit)}
-                        </span>
-                        {(() => {
-                          const margin = clearanceMarginPercent(order);
-                          return margin != null ? (
-                            <span
-                              className="ml-1 font-mono tabular-nums"
-                              style={{ color: "var(--glass-ink-tertiary)" }}
-                            >
-                              · {margin.toFixed(0)}%
-                            </span>
-                          ) : null;
-                        })()}
+                <button
+                  type="button"
+                  onClick={() => void openDetail(order)}
+                  className={styles.orderRowMain}
+                >
+                  <span className="inventory-order-card-thumb">
+                    {order.imageUrl ? (
+                      // eslint-disable-next-line @next/next/no-img-element
+                      <img
+                        src={order.imageUrl}
+                        alt=""
+                        className="h-full w-full object-cover"
+                      />
+                    ) : (
+                      <span className="grid h-full place-items-center">
+                        <BoxPlaceholderIcon />
                       </span>
                     )}
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span
+                      className="inventory-order-card-name"
+                      data-testid="inventory-order-card-name"
+                    >
+                      {order.name || "未命名订单"}
+                    </span>
+                    <span className={styles.orderMetaLine}>
+                      <span
+                        className={`inventory-order-card-cost-label inline-flex shrink-0 whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] font-bold leading-none ${STATUS_BADGE_CLASS[order.status]}`}
+                      >
+                        {order.statusLabel}
+                      </span>
+                      <span className="inventory-order-card-ord">
+                        {fmtDay(order.purchasedAt)}
+                        {order.platform ? ` · ${order.platform}` : ""}
+                      </span>
+                      <span className="sr-only">{order.orderNumber}</span>
+                    </span>
+                  </span>
+                  <span className={styles.orderCostInline}>
+                    <strong>{yen(order.purchaseCost)}</strong>
+                    {exchangeRate != null && (
+                      <small>{cny(order.purchaseCost, exchangeRate)}</small>
+                    )}
+                  </span>
+                </button>
+
+                <div className={styles.orderCost}>
+                  <strong>{yen(order.purchaseCost)}</strong>
+                  {exchangeRate != null && (
+                    <small>{cny(order.purchaseCost, exchangeRate)}</small>
+                  )}
                 </div>
-              </div>
-              <button
-                type="button"
-                disabled={order.remainingQuantity <= 0}
-                onClick={() => openSell(order)}
-                className="io-btn-sell"
-              >
-                卖出
-              </button>
-            </motion.article>
-          ))}
+
+                <div className={styles.orderStock}>
+                  <StockBar
+                    remaining={order.remainingQuantity}
+                    sold={order.soldQuantity}
+                    initial={order.initialQuantity}
+                  />
+                </div>
+
+                <div className={styles.orderRecovery}>
+                  <RecoveryBar
+                    percent={order.recoveryPercent}
+                    recoveredYen={order.totalSales}
+                  />
+                </div>
+
+                <div className={`inventory-order-card-footer ${styles.orderCompactFooter}`}>
+                  <div className={styles.orderCompactStats}>
+                    <div className={styles.orderCompactNumbers}>
+                      <span>
+                        剩余 <b className="io-num">{order.remainingQuantity}/{order.initialQuantity}</b>
+                      </span>
+                      <span>
+                        已售 <b className="io-num">{order.soldQuantity}/{order.initialQuantity}</b>
+                      </span>
+                      <span>
+                        已回款 <b className="io-num">{yen(order.totalSales)}</b>
+                        {order.recoveryPercent != null
+                          ? ` ${order.recoveryPercent.toFixed(0)}%`
+                          : ""}
+                      </span>
+                    </div>
+                    <div className={styles.orderCompactProfitRow}>
+                      <span className="inventory-order-profit-label">
+                        已实现利润{" "}
+                      </span>
+                      <span
+                        className={`inventory-order-profit-value ${profitTone}`}
+                      >
+                        {yenSigned(order.realizedProfit)}
+                      </span>
+                      {order.status === "sold_out" &&
+                        order.finalOrderProfit != null && (
+                          <span
+                            className="ml-2 text-[11px] font-semibold text-[#52525b]"
+                            data-testid="card-final-profit"
+                          >
+                            清仓利润{" "}
+                            <span
+                              className={`font-mono tabular-nums ${
+                                order.finalOrderProfit >= 0
+                                  ? "text-[#15803d]"
+                                  : "text-[#b91c1c]"
+                              }`}
+                            >
+                              {yenSigned(order.finalOrderProfit)}
+                            </span>
+                            {(() => {
+                              const margin = clearanceMarginPercent(order);
+                              return margin != null ? (
+                                <span className="ml-1 font-mono tabular-nums text-[#52525b]">
+                                  · {margin.toFixed(0)}%
+                                </span>
+                              ) : null;
+                            })()}
+                          </span>
+                        )}
+                    </div>
+                    <div className={styles.orderCompactTracks}>
+                      <ProgressTrack
+                        percent={soldPercent}
+                        label="已售进度"
+                        tone="ink"
+                      />
+                      <ProgressTrack
+                        percent={recoveryCapped}
+                        label="已回款进度"
+                      />
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={order.remainingQuantity <= 0}
+                    onClick={() => openSell(order)}
+                    className="io-btn-sell"
+                  >
+                    卖出
+                  </button>
+                </div>
+              </motion.article>
+            );
+          })}
         </section>
       )}
 

@@ -2,7 +2,11 @@ import { describe, expect, it } from "vitest";
 import {
   classifyPlatform,
   classifyPurchaseMember,
+  isExplicitCostPlatform,
+  isPureCostMembers,
+  normalizePurchasePayer,
   summarizeFinanceCosts,
+  summarizeFinanceCostsByPayer,
 } from "./ledger-category.js";
 
 describe("API ledger-category classifier parity", () => {
@@ -115,6 +119,85 @@ describe("API ledger-category classifier parity", () => {
       postageCostYen: 1_280,
       otherCostYen: 500,
       totalCostYen: 12_400,
+    });
+  });
+
+  it("classifies luggage shipping and distinguishes explicit cost platforms from goods", () => {
+    expect(classifyPlatform("行李托运")).toBe("shipping");
+    expect(isExplicitCostPlatform("交通费")).toBe(true);
+    expect(isExplicitCostPlatform("邮费")).toBe(true);
+    expect(isExplicitCostPlatform("其他成本")).toBe(true);
+    expect(isExplicitCostPlatform("Mercari")).toBe(false);
+    expect(isExplicitCostPlatform(null)).toBe(false);
+    expect(
+      isPureCostMembers([
+        {
+          purchaseAmount: 628,
+          item: {
+            sourceData: { platform: "交通费" },
+            source: { key: "manual_purchase", displayName: "站外购买" },
+          },
+        },
+      ]),
+    ).toBe(true);
+    expect(
+      isPureCostMembers([
+        {
+          purchaseAmount: 5000,
+          item: {
+            source: { key: "mercari", displayName: "Mercari" },
+          },
+        },
+      ]),
+    ).toBe(false);
+  });
+
+  it("normalizes payer values and breaks down costs by wang vs long", () => {
+    expect(normalizePurchasePayer("long")).toBe("long");
+    expect(normalizePurchasePayer("wang")).toBe("wang");
+    expect(normalizePurchasePayer(null)).toBe("wang");
+    expect(normalizePurchasePayer("unknown")).toBe("wang");
+
+    const summary = summarizeFinanceCostsByPayer([
+      {
+        totalPurchaseAmount: 10_000,
+        payer: "wang",
+        purchases: [
+          {
+            purchaseAmount: 10_000,
+            item: { source: { key: "mercari", displayName: "Mercari" } },
+          },
+        ],
+      },
+      {
+        totalPurchaseAmount: 14_160,
+        payer: "long",
+        purchases: [
+          {
+            purchaseAmount: 14_160,
+            item: {
+              sourceData: { platform: "邮费" },
+              source: { key: "manual_purchase", displayName: "站外购买" },
+            },
+          },
+        ],
+      },
+    ]);
+    expect(summary.wangCostYen).toBe(10_000);
+    expect(summary.longCostYen).toBe(14_160);
+    expect(summary.wang).toEqual({
+      goods: 10_000,
+      transport: 0,
+      postage: 0,
+      other: 0,
+      total: 10_000,
+    });
+    expect(summary.long).toEqual({
+      goods: 0,
+      transport: 0,
+      postage: 14_160,
+      other: 0,
+      total: 14_160,
     });
   });
 });
