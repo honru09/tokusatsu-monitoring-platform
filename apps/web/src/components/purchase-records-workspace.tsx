@@ -86,11 +86,11 @@ export function PurchaseRecordsWorkspace({
 
   return (
     <div className="purchases-workspace">
-      <section className="ios-surface workspace-surface mb-4 rounded-[28px] border border-black/[0.06] bg-white p-5 shadow-[0_10px_30px_rgba(0,0,0,0.06)]">
-        <div className="mb-4 border-b border-ink/8 pb-4">
-            <div className="flex items-center justify-between gap-3">
+      <section className="ios-surface workspace-surface mb-2.5 rounded-[20px] border border-black/[0.06] bg-white px-3.5 py-2.5 shadow-[0_4px_16px_rgba(0,0,0,0.04)] sm:p-4">
+        <div className="min-w-0">
+            <div className="flex items-center justify-between gap-2">
               <div className="flex min-w-0 items-center gap-1">
-                <h2 className="text-[15px] font-semibold text-ink">
+                <h2 className="text-[14px] font-semibold text-ink">
                   链接登记购买
                 </h2>
                 <ContextInfo
@@ -113,7 +113,7 @@ export function PurchaseRecordsWorkspace({
                 <button
                   type="button"
                   onClick={onRegisterSelected}
-                  className="min-h-11 rounded-full bg-moss px-5 text-xs font-semibold text-white shadow-sm hover:bg-blue-700"
+                  className="min-h-11 rounded-full bg-moss px-4 text-xs font-semibold text-white shadow-sm hover:bg-blue-700"
                 >
                   {selectedPurchaseJobIds.length > 1
                     ? `打包登记 · ${selectedPurchaseJobIds.length}`
@@ -121,7 +121,7 @@ export function PurchaseRecordsWorkspace({
                 </button>
               )}
             </div>
-            <div className="mt-2 grid gap-2 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
+            <div className="mt-1.5 grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2">
               <textarea
                 value={purchaseLinkInput}
                 onChange={(event) =>
@@ -136,12 +136,10 @@ export function PurchaseRecordsWorkspace({
                     void onSubmitPurchaseLinks();
                   }
                 }}
-                rows={3}
-                placeholder={
-                  "每行一个商品链接，可在链接后空格加实付金额，如 12800\n一次最多 20 个"
-                }
+                rows={1}
+                placeholder="粘贴链接（可空格加实付金额）"
                 aria-label="购买商品链接"
-                className="resize-y rounded-xl border border-ink/10 bg-fog/55 px-3 py-2 text-sm leading-6 text-ink placeholder:text-ink/35"
+                className="min-h-11 resize-y rounded-xl border border-ink/10 bg-fog/55 px-3 py-2.5 text-sm leading-5 text-ink placeholder:text-[#52525b]"
               />
               <button
                 type="button"
@@ -149,7 +147,7 @@ export function PurchaseRecordsWorkspace({
                   purchaseLinkSubmitting || purchaseLinkUrlCount === 0
                 }
                 onClick={() => void onSubmitPurchaseLinks()}
-                className="min-h-11 rounded-xl bg-ink px-4 text-xs font-bold text-white disabled:opacity-40"
+                className="min-h-11 shrink-0 whitespace-nowrap rounded-xl bg-ink px-3.5 text-xs font-bold text-white disabled:opacity-40"
               >
                 {purchaseLinkSubmitting ? "分析中…" : "分析链接"}
               </button>
@@ -236,7 +234,7 @@ export function PurchaseRecordsWorkspace({
             )}
           </div>
       </section>
-      <div className="purchases-next-step"><span>登记完成后，继续跟踪到货与库存。</span><button type="button" onClick={onOpenOrdersTab}>查看{TERMS.orders} <span aria-hidden="true">↗</span></button></div>
+      <div className="purchases-next-step !my-2 !py-1.5 text-xs"><span>登记完成后，继续跟踪到货与库存。</span><button type="button" onClick={onOpenOrdersTab}>查看{TERMS.orders} <span aria-hidden="true">↗</span></button></div>
       {purchasesError && (
         <LoadError
           message={purchasesError}

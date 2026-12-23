@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
-import { InventoryOrdersService } from "./inventory-orders.service.js";
+import {
+  InventoryOrdersService,
+  isOperatingCostInventoryOrder,
+} from "./inventory-orders.service.js";
 
 function concurrentMutationHarness(remainingQuantity = 10) {
   const now = new Date("2026-09-01T00:00:00.000Z");
@@ -420,5 +423,95 @@ describe("InventoryOrdersService", () => {
     expect(result.order.remainingQuantity).toBe(4);
     expect(result.order.totalSales).toBe(0);
     expect(result.adjustment.reason).toBe("破损");
+  });
+
+  it("excludes transport, postage, and other operating-cost entries from inventory orders list and totals", async () => {
+    const base = {
+      initialQuantity: 1,
+      remainingQuantity: 1,
+      soldQuantity: 0,
+      totalSales: 0,
+      status: "in_stock",
+      purchasedAt: new Date("2026-12-20T00:00:00.000Z"),
+      imageUrl: null,
+      note: null,
+      createdAt: new Date("2026-12-20T00:00:00.000Z"),
+      updatedAt: new Date("2026-12-20T00:00:00.000Z"),
+    };
+    const goodsRow = {
+      ...base,
+      id: "ord-goods",
+      orderNumber: "ORD-GOODS001",
+      name: "真骨雕空我",
+      platform: "Mercari",
+      purchaseCost: 12_000,
+      sourceBundleId: "bundle-goods",
+      sourceBundle: {
+        purchases: [
+          {
+            purchaseAmount: 12_000,
+            amountAllocated: true,
+            item: {
+              sourceData: null,
+              source: { key: "mercari", displayName: "Mercari" },
+            },
+          },
+        ],
+      },
+    };
+    const transportRow = {
+      ...base,
+      id: "ord-transport",
+      orderNumber: "ORD-TRANS001",
+      name: "秋叶原往返电车费",
+      platform: "交通费",
+      purchaseCost: 628,
+      sourceBundleId: "bundle-transport",
+      sourceBundle: {
+        purchases: [
+          {
+            purchaseAmount: 628,
+            amountAllocated: true,
+            item: {
+              sourceData: { platform: "交通费" },
+              source: { key: "manual_purchase", displayName: "站外购买" },
+            },
+          },
+        ],
+      },
+    };
+    const postageRow = {
+      ...base,
+      id: "ord-postage",
+      orderNumber: "ORD-POST0001",
+      name: "行李箱托运",
+      platform: "邮费",
+      purchaseCost: 14_160,
+      sourceBundleId: null,
+      sourceBundle: null,
+    };
+
+    expect(isOperatingCostInventoryOrder(goodsRow)).toBe(false);
+    expect(isOperatingCostInventoryOrder(transportRow)).toBe(true);
+    expect(isOperatingCostInventoryOrder(postageRow)).toBe(true);
+
+    const prisma = {
+      inventoryOrder: {
+        findMany: vi
+          .fn()
+          .mockResolvedValue([goodsRow, transportRow, postageRow]),
+      },
+    };
+    const service = new InventoryOrdersService(prisma as never);
+    const result = await service.list({ page: 1, limit: 30 });
+
+    expect(result.total).toBe(1);
+    expect(result.orders.map((order) => order.id)).toEqual(["ord-goods"]);
+    expect(result.totals).toEqual({
+      purchaseCostYen: 12_000,
+      totalSalesYen: 0,
+      remainingQuantity: 1,
+      soldQuantity: 0,
+    });
   });
 });

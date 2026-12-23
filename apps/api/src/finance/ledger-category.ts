@@ -11,6 +11,7 @@
  */
 
 export type LedgerCategory = "goods" | "transport" | "shipping" | "other-cost";
+export type PurchasePayer = "wang" | "long";
 
 export type FinanceLedgerMember = {
   purchaseAmount: number;
@@ -24,6 +25,7 @@ export type FinanceLedgerMember = {
 
 export type FinanceLedgerBundle = {
   totalPurchaseAmount: number;
+  payer?: string | null;
   inventoryOrder?: { platform?: string | null } | null;
   purchases: FinanceLedgerMember[];
 };
@@ -36,11 +38,32 @@ export type FinanceCostBreakdown = {
   totalCostYen: number;
 };
 
+export type FinancePayerBreakdown = {
+  goods: number;
+  transport: number;
+  postage: number;
+  other: number;
+  total: number;
+};
+
+export type FinanceSummaryBreakdown = FinanceCostBreakdown & {
+  wangCostYen: number;
+  longCostYen: number;
+  wang: FinancePayerBreakdown;
+  long: FinancePayerBreakdown;
+};
+
+export function normalizePurchasePayer(
+  value: string | null | undefined,
+): PurchasePayer {
+  return value === "long" ? "long" : "wang";
+}
+
 const TRANSPORT_PATTERN =
   /路费|交通|车费|电车|地铁|公交|打车|出租车|油费|过路费|停车费|通行费|交通費|電車|運賃|移動費|駐車|transport|transit|commute|travel[\s_-]*fee|fare|taxi|parking/i;
 
 const SHIPPING_PATTERN =
-  /邮费|运费|快递|寄送|返送|转运|物流|送料|郵送|宅配|postage|shipping|freight|delivery|courier|\bems\b|\bdhl\b|\bfedex\b|\bups\b|yamato|sagawa|jp[\s_-]*post/i;
+  /邮费|运费|快递|寄送|返送|转运|托运|物流|送料|郵送|宅配|postage|shipping|freight|delivery|courier|\bems\b|\bdhl\b|\bfedex\b|\bups\b|yamato|sagawa|jp[\s_-]*post/i;
 
 const EXPLICIT_OTHER_COST_PATTERN =
   /其他成本|其它成本|其他费用|其它费用|成本费|杂费|包装|耗材|纸箱|手续费|代购费|服务费|平台费|税费|关税|仓储|维护费|その他|手数料|梱包|資材|関税|諸経費|経費|^(?:其他|其它|成本)$|other[\s_-]*cost|other[\s_-]*fee|\bmisc\b|packaging|packing|customs|handling|commission|expense|^other$/i;
@@ -61,6 +84,24 @@ function matchExplicitCostCategory(
   if (SHIPPING_PATTERN.test(normalized)) return "shipping";
   if (EXPLICIT_OTHER_COST_PATTERN.test(normalized)) return "other-cost";
   return null;
+}
+
+export function isExplicitCostPlatform(
+  platform: string | null | undefined,
+): boolean {
+  return matchExplicitCostCategory(normalizePlatformText(platform)) !== null;
+}
+
+export function isPureCostMembers(
+  members: readonly FinanceLedgerMember[],
+  bundlePlatform?: string | null,
+): boolean {
+  if (members.length === 0) {
+    return isExplicitCostPlatform(bundlePlatform);
+  }
+  return members.every(
+    (member) => classifyPurchaseMember(member, bundlePlatform) !== "goods",
+  );
 }
 
 export function classifyPlatform(
@@ -119,6 +160,57 @@ export function classifyPurchaseMember(
   return "other-cost";
 }
 
+function accumulateBundleCosts(
+  bundle: FinanceLedgerBundle,
+  totals: Record<LedgerCategory, number>,
+) {
+  const bundleTotal = bundle.totalPurchaseAmount;
+  const bundlePlatform = bundle.inventoryOrder?.platform ?? null;
+
+  if (bundle.purchases.length === 0) {
+    totals[classifyPlatform(bundlePlatform)] += bundleTotal;
+    return;
+  }
+
+  const memberEntries = bundle.purchases.map((member) => ({
+    category: classifyPurchaseMember(member, bundlePlatform),
+    amount: member.amountAllocated === false ? 0 : member.purchaseAmount,
+    allocated: member.amountAllocated !== false,
+  }));
+  const allAllocated = memberEntries.every((entry) => entry.allocated);
+  const allocatedSum = memberEntries.reduce(
+    (sum, entry) => sum + entry.amount,
+    0,
+  );
+
+  if (allAllocated && (allocatedSum > 0 || bundleTotal === 0)) {
+    for (const entry of memberEntries) {
+      totals[entry.category] += entry.amount;
+    }
+    const delta = bundleTotal - allocatedSum;
+    if (delta !== 0) {
+      const primary =
+        memberEntries.find((entry) => entry.category === "goods")?.category ??
+        memberEntries[0]!.category;
+      totals[primary] += delta;
+    }
+    return;
+  }
+
+  const uniqueCategories = new Set(memberEntries.map((entry) => entry.category));
+  if (uniqueCategories.size === 1) {
+    totals[memberEntries[0]!.category] += bundleTotal;
+  } else {
+    const base = Math.trunc(bundleTotal / memberEntries.length);
+    let remainder = bundleTotal - base * memberEntries.length;
+    for (const entry of memberEntries) {
+      const extra = remainder !== 0 ? Math.sign(remainder) : 0;
+      remainder -= extra;
+      totals[entry.category] += base + extra;
+    }
+  }
+}
+
 export function summarizeFinanceCosts(
   bundles: readonly FinanceLedgerBundle[],
 ): FinanceCostBreakdown {
@@ -131,52 +223,8 @@ export function summarizeFinanceCosts(
   let totalCostYen = 0;
 
   for (const bundle of bundles) {
-    const bundleTotal = bundle.totalPurchaseAmount;
-    totalCostYen += bundleTotal;
-    const bundlePlatform = bundle.inventoryOrder?.platform ?? null;
-
-    if (bundle.purchases.length === 0) {
-      totals[classifyPlatform(bundlePlatform)] += bundleTotal;
-      continue;
-    }
-
-    const memberEntries = bundle.purchases.map((member) => ({
-      category: classifyPurchaseMember(member, bundlePlatform),
-      amount: member.amountAllocated === false ? 0 : member.purchaseAmount,
-      allocated: member.amountAllocated !== false,
-    }));
-    const allAllocated = memberEntries.every((entry) => entry.allocated);
-    const allocatedSum = memberEntries.reduce(
-      (sum, entry) => sum + entry.amount,
-      0,
-    );
-
-    if (allAllocated && (allocatedSum > 0 || bundleTotal === 0)) {
-      for (const entry of memberEntries) {
-        totals[entry.category] += entry.amount;
-      }
-      const delta = bundleTotal - allocatedSum;
-      if (delta !== 0) {
-        const primary =
-          memberEntries.find((entry) => entry.category === "goods")?.category ??
-          memberEntries[0]!.category;
-        totals[primary] += delta;
-      }
-      continue;
-    }
-
-    const uniqueCategories = new Set(memberEntries.map((entry) => entry.category));
-    if (uniqueCategories.size === 1) {
-      totals[memberEntries[0]!.category] += bundleTotal;
-    } else {
-      const base = Math.trunc(bundleTotal / memberEntries.length);
-      let remainder = bundleTotal - base * memberEntries.length;
-      for (const entry of memberEntries) {
-        const extra = remainder !== 0 ? Math.sign(remainder) : 0;
-        remainder -= extra;
-        totals[entry.category] += base + extra;
-      }
-    }
+    totalCostYen += bundle.totalPurchaseAmount;
+    accumulateBundleCosts(bundle, totals);
   }
 
   return {
@@ -185,5 +233,48 @@ export function summarizeFinanceCosts(
     postageCostYen: totals.shipping,
     otherCostYen: totals["other-cost"],
     totalCostYen,
+  };
+}
+
+export function summarizeFinanceCostsByPayer(
+  bundles: readonly FinanceLedgerBundle[],
+): FinanceSummaryBreakdown {
+  const byPayer: Record<PurchasePayer, Record<LedgerCategory, number>> = {
+    wang: { goods: 0, transport: 0, shipping: 0, "other-cost": 0 },
+    long: { goods: 0, transport: 0, shipping: 0, "other-cost": 0 },
+  };
+  const payerTotals: Record<PurchasePayer, number> = { wang: 0, long: 0 };
+
+  for (const bundle of bundles) {
+    const payer = normalizePurchasePayer(bundle.payer);
+    payerTotals[payer] += bundle.totalPurchaseAmount;
+    accumulateBundleCosts(bundle, byPayer[payer]);
+  }
+
+  const wang: FinancePayerBreakdown = {
+    goods: byPayer.wang.goods,
+    transport: byPayer.wang.transport,
+    postage: byPayer.wang.shipping,
+    other: byPayer.wang["other-cost"],
+    total: payerTotals.wang,
+  };
+  const long: FinancePayerBreakdown = {
+    goods: byPayer.long.goods,
+    transport: byPayer.long.transport,
+    postage: byPayer.long.shipping,
+    other: byPayer.long["other-cost"],
+    total: payerTotals.long,
+  };
+
+  return {
+    goodsCostYen: wang.goods + long.goods,
+    transportCostYen: wang.transport + long.transport,
+    postageCostYen: wang.postage + long.postage,
+    otherCostYen: wang.other + long.other,
+    totalCostYen: wang.total + long.total,
+    wangCostYen: wang.total,
+    longCostYen: long.total,
+    wang,
+    long,
   };
 }

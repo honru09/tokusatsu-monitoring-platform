@@ -12,6 +12,7 @@ type MemberRow = {
 
 type BundleRow = {
   totalPurchaseAmount: number;
+  payer?: string | null;
   archivedAt: Date | null;
   inventoryOrder?: { platform?: string | null } | null;
   purchases: MemberRow[];
@@ -61,9 +62,11 @@ function unarchived(
   totalPurchaseAmount: number,
   purchases: MemberRow[] = [member(totalPurchaseAmount, "mercari", "Mercari")],
   inventoryOrderPlatform?: string | null,
+  payer?: string | null,
 ): BundleRow {
   return {
     totalPurchaseAmount,
+    ...(payer !== undefined ? { payer } : {}),
     archivedAt: null,
     inventoryOrder:
       inventoryOrderPlatform !== undefined
@@ -109,6 +112,22 @@ describe("FinanceService.summary", () => {
     expect(result.transportCostYen).toBe(0);
     expect(result.postageCostYen).toBe(0);
     expect(result.otherCostYen).toBe(0);
+    expect(result.wangCostYen).toBe(120_000);
+    expect(result.longCostYen).toBe(0);
+    expect(result.wang).toEqual({
+      goods: 120_000,
+      transport: 0,
+      postage: 0,
+      other: 0,
+      total: 120_000,
+    });
+    expect(result.long).toEqual({
+      goods: 0,
+      transport: 0,
+      postage: 0,
+      other: 0,
+      total: 0,
+    });
     expect(result.totalIncomeYen).toBe(150_000);
     expect(result.netProfitYen).toBe(30_000);
     expect(typeof result.serverTime).toBe("string");
@@ -216,5 +235,70 @@ describe("FinanceService.summary", () => {
       totalCostYen: 12_000,
       goodsCostYen: 12_000,
     });
+  });
+
+  it("splits wang and long costs with per-payer category subtotals and defaults missing payer to wang", async () => {
+    const { service } = harness({
+      bundles: [
+        // Legacy bundle without payer -> defaults to wang
+        unarchived(20_000, [member(20_000, "mercari", "Mercari")]),
+        // Wang transport
+        unarchived(
+          628,
+          [
+            member(628, "manual_purchase", "站外购买", {
+              sourceData: { platform: "交通费" },
+            }),
+          ],
+          null,
+          "wang",
+        ),
+        // Long luggage shipping 1 (600 CNY -> 14,160 JPY)
+        unarchived(
+          14_160,
+          [
+            member(14_160, "manual_purchase", "站外购买", {
+              sourceData: { platform: "邮费" },
+            }),
+          ],
+          "邮费",
+          "long",
+        ),
+        // Long luggage shipping 2 (750 CNY -> 17,700 JPY)
+        unarchived(
+          17_700,
+          [
+            member(17_700, "manual_purchase", "站外购买", {
+              sourceData: { platform: "行李托运" },
+            }),
+          ],
+          null,
+          "long",
+        ),
+      ],
+      salePrice: 60_000,
+    });
+
+    const result = await service.summary();
+
+    expect(result.wangCostYen).toBe(20_628);
+    expect(result.longCostYen).toBe(31_860);
+    expect(result.wang).toEqual({
+      goods: 20_000,
+      transport: 628,
+      postage: 0,
+      other: 0,
+      total: 20_628,
+    });
+    expect(result.long).toEqual({
+      goods: 0,
+      transport: 0,
+      postage: 31_860,
+      other: 0,
+      total: 31_860,
+    });
+    expect(result.totalCostYen).toBe(52_488);
+    expect(result.wangCostYen + result.longCostYen).toBe(result.totalCostYen);
+    expect(result.netProfitYen).toBe(7_512);
   });
 });

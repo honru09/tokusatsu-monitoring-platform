@@ -6,12 +6,24 @@ import { TERMS } from "../lib/terms";
 import { readFetchError } from "../lib/fetch-error";
 import styles from "./finance-panel.module.css";
 
+export type FinancePayerBreakdown = {
+  goods: number;
+  transport: number;
+  postage: number;
+  other: number;
+  total: number;
+};
+
 export type FinanceSummary = {
   totalCostYen: number;
   goodsCostYen?: number;
   transportCostYen?: number;
   postageCostYen?: number;
   otherCostYen?: number;
+  wangCostYen?: number;
+  longCostYen?: number;
+  wang?: FinancePayerBreakdown;
+  long?: FinancePayerBreakdown;
   totalIncomeYen: number;
   netProfitYen: number;
 };
@@ -115,6 +127,10 @@ export function FinancePanel({
           transportCostYen: payload.transportCostYen,
           postageCostYen: payload.postageCostYen,
           otherCostYen: payload.otherCostYen,
+          wangCostYen: payload.wangCostYen,
+          longCostYen: payload.longCostYen,
+          wang: payload.wang,
+          long: payload.long,
           totalIncomeYen: payload.totalIncomeYen ?? 0,
           netProfitYen: payload.netProfitYen ?? 0,
         });
@@ -132,6 +148,9 @@ export function FinancePanel({
       summary.transportCostYen !== undefined ||
       summary.postageCostYen !== undefined ||
       summary.otherCostYen !== undefined);
+  const hasPayerSplit =
+    summary !== null &&
+    (summary.wangCostYen !== undefined || summary.longCostYen !== undefined);
 
   return (
     <section className={styles.wrapper} aria-label="财务汇总">
@@ -165,16 +184,28 @@ export function FinancePanel({
           </button>
         )}
       </div>
-      {hasBreakdown && (
+      {(hasBreakdown || hasPayerSplit) && (
         <div
-          className={styles.breakdown}
+          className={styles.breakdownCard}
           data-testid="finance-cost-breakdown"
-          aria-label="总投入分类明细"
+          aria-label="总投入分类与支出人明细"
         >
-          <span>商品 {yen(summary.goodsCostYen ?? 0)}</span>
-          <span>路费 {yen(summary.transportCostYen ?? 0)}</span>
-          <span>邮费 {yen(summary.postageCostYen ?? 0)}</span>
-          <span>其他 {yen(summary.otherCostYen ?? 0)}</span>
+          {hasPayerSplit && (
+            <div className={styles.payerRow} data-testid="finance-payer-split">
+              <span>王支出 {yen(summary.wangCostYen ?? 0)}</span>
+              <span className={styles.payerLong}>
+                龙支出 {yen(summary.longCostYen ?? 0)}
+              </span>
+            </div>
+          )}
+          {hasBreakdown && (
+            <div className={styles.breakdown}>
+              <span>商品 {yen(summary.goodsCostYen ?? 0)}</span>
+              <span>路费 {yen(summary.transportCostYen ?? 0)}</span>
+              <span>邮费 {yen(summary.postageCostYen ?? 0)}</span>
+              <span>其他 {yen(summary.otherCostYen ?? 0)}</span>
+            </div>
+          )}
         </div>
       )}
     </section>

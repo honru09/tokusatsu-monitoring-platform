@@ -1,6 +1,6 @@
 .workspace {
   --operations-line: rgba(0, 0, 0, 0.06);
-  --operations-muted: var(--color-label-muted, #8e8e93);
+  --operations-muted: #52525b;
   --operations-surface: #ffffff;
   min-width: 0;
   width: 100%;
@@ -246,84 +246,174 @@
   gap: 0;
   border-top: 0;
   background: var(--operations-surface);
-  border: 1px solid rgba(0, 0, 0, 0.06);
-  border-radius: 28px;
-  box-shadow: var(--operations-shadow);
+  border: 1px solid rgba(0, 0, 0, 0.07);
+  border-radius: 20px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.05);
   overflow: hidden;
 }
 .inventoryColumns {
   display: none;
 }
 .inventory :global(.inventory-order-card) {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  align-items: center;
-  gap: 16px 24px;
-  padding: 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
   border: 0;
   border-bottom: 1px solid var(--operations-line);
   border-radius: 0 !important;
   box-shadow: none !important;
-  background: transparent;
+  background: #ffffff;
   min-width: 0;
   animation: none !important;
 }
-.orderIdentity {
-  grid-column: 1 / -1;
+.inventory :global(.inventory-order-card:last-child) {
+  border-bottom: 0;
+}
+.inventory :global(.inventory-order-card)::before,
+.inventory :global(.inventory-order-card)::after {
+  content: none !important;
+}
+.orderRowMain {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  padding: 0;
   border: 0;
   background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+.orderMetaLine {
+  display: flex;
   align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin-top: 3px;
+}
+.orderCostInline {
+  display: grid;
+  justify-items: end;
+  flex-shrink: 0;
+  text-align: right;
+  padding-left: 4px;
+}
+.orderCostInline strong {
+  font-family: var(--font-mono);
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.25;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: #1d1d1f;
+}
+.orderCostInline small {
+  margin-top: 2px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: var(--operations-muted);
 }
 .inventory :global(.inventory-order-card-thumb) {
-  width: 68px;
-  height: 68px;
-  border-radius: 14px;
-  background: var(--color-paper, #f5f5f7);
-  box-shadow: inset 0 0 0 1px rgb(0 0 0 / 4%);
-}
-.inventory :global(.inventory-order-card-name) {
-  font-size: 15px;
-  font-weight: 600;
-  line-height: 1.6;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
+  width: 48px;
+  height: 48px;
+  flex: 0 0 48px;
+  border-radius: 12px;
+  background: #f4f4f5;
+  box-shadow: inset 0 0 0 1px rgb(0 0 0 / 5%);
   overflow: hidden;
 }
+.inventory :global(.inventory-order-card-name) {
+  display: block;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: #1d1d1f;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .inventory :global(.inventory-order-card-ord) {
-  margin-top: 4px;
-  font-size: 12px;
+  display: block;
+  min-width: 0;
+  margin-top: 0;
+  font-size: 11px;
+  line-height: 1.3;
   color: var(--operations-muted);
-  overflow-wrap: anywhere;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .inventory :global(.inventory-order-card-cost-label) {
-  display: inline-block;
-  margin-top: 4px;
-  font-size: 12px;
-  color: var(--operations-muted);
+  margin-top: 0;
 }
-.orderCost {
+.orderCost,
+.orderStock,
+.orderRecovery {
+  display: none;
   min-width: 0;
-  display: grid;
-  align-content: start;
-  gap: 4px;
 }
 .orderCost strong {
-  font-size: 16px;
-  font-weight: 600;
-  overflow-wrap: anywhere;
+  font-family: var(--font-mono);
+  font-size: 15px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: #1d1d1f;
 }
 .orderCost small {
   color: var(--operations-muted);
-  font-size: 12px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
-.mobileLabel {
-  color: var(--operations-muted);
-  font-size: 12px;
+.orderCompactFooter {
+  display: flex !important;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 8px !important;
+  border-top: 1px solid rgba(0, 0, 0, 0.05) !important;
 }
-.orderStock,
-.orderRecovery {
+.orderCompactStats {
+  display: grid;
+  gap: 4px;
   min-width: 0;
+  flex: 1;
+}
+.orderCompactNumbers {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 10px;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--operations-muted);
+  font-variant-numeric: tabular-nums;
+}
+.orderCompactNumbers b {
+  font-family: var(--font-mono);
+  font-weight: 600;
+  color: #1d1d1f;
+}
+.orderCompactProfitRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px;
+  font-size: 11px;
+  line-height: 1.35;
+}
+.orderCompactTracks {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  max-width: 220px;
 }
 .inventory :global(.inventory-order-metric) {
   margin: 0;
@@ -331,49 +421,58 @@
   min-width: 0;
 }
 .inventory :global(.inventory-order-metric-row) {
-  font-size: 12px;
-  gap: 8px;
+  font-size: 11px;
+  gap: 6px;
   flex-wrap: wrap;
+  color: var(--operations-muted);
 }
 .inventory :global(.inventory-order-track) {
-  height: 5px;
-  margin-top: 8px;
-  background: var(--color-fog, #e8e8ed);
-  border-radius: 8px;
+  height: 3px;
+  margin-top: 2px;
+  background: #e4e4e7;
+  border-radius: 999px;
 }
 .inventory :global(.inventory-order-track-fill-ink),
 .inventory :global(.inventory-order-track-fill-moss) {
-  border-radius: 8px;
+  border-radius: 999px;
 }
 .inventory :global(.inventory-order-card-footer) {
-  display: block;
   margin: 0;
   padding: 0;
   border: 0;
   min-width: 0;
 }
 .inventory :global(.inventory-order-profit-label) {
-  font-size: 12px;
+  display: inline;
+  font-size: 11px;
   color: var(--operations-muted);
 }
 .inventory :global(.inventory-order-profit-value) {
-  display: block;
-  margin-top: 4px;
-  font-size: 16px;
-  font-weight: 550;
-  white-space: normal;
-  overflow-wrap: anywhere;
+  display: inline;
+  margin-top: 0;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 .inventory :global(.io-btn-sell) {
-  justify-self: end;
-  padding: 8px 16px;
-  background: rgb(0 113 227 / 8%);
-  border: 1px solid rgb(0 113 227 / 12%);
-  border-radius: var(--ui-control-radius, 14px);
-  color: var(--color-primary, #0071e3);
-  min-width: 72px;
-  box-shadow: inset 0 1px 0 rgb(255 255 255 / 90%);
+  flex-shrink: 0;
+  min-height: 44px;
+  min-width: 64px;
+  padding: 0 14px;
+  background: #005bb5;
+  border: 0;
+  border-radius: 12px;
+  color: #ffffff;
+  font-size: 13px;
   font-weight: 600;
+  box-shadow: none;
+  white-space: nowrap;
+}
+.inventory :global(.io-btn-sell:disabled) {
+  background: #e4e4e7;
+  color: #52525b;
 }
 .inventory :global(.io-btn-primary) {
   border-radius: var(--ui-control-radius, 14px);
@@ -1053,34 +1152,47 @@
     display: grid;
     grid-template-columns:
       minmax(220px, 2fr) minmax(100px, 0.8fr) minmax(135px, 1fr)
-      minmax(135px, 1fr) minmax(100px, 0.8fr) 72px;
-    gap: 24px;
-    padding: 16px 24px;
+      minmax(135px, 1fr) minmax(180px, 1fr);
+    gap: 20px;
+    padding: 12px 18px;
     font-size: 12px;
     color: var(--operations-muted);
     border-bottom: 1px solid var(--operations-line);
   }
   .inventoryColumns > span:nth-child(2),
-  .inventoryColumns > span:nth-child(5),
   .inventoryColumns > span:last-child {
     text-align: right;
   }
   .inventory :global(.inventory-order-card) {
+    display: grid;
     grid-template-columns:
       minmax(220px, 2fr) minmax(100px, 0.8fr) minmax(135px, 1fr)
-      minmax(135px, 1fr) minmax(100px, 0.8fr) 72px;
+      minmax(135px, 1fr) minmax(180px, 1fr);
+    align-items: center;
+    gap: 20px;
+    padding: 12px 18px;
   }
-  .orderIdentity {
-    grid-column: auto;
-  }
-  .mobileLabel {
+  .orderCostInline {
     display: none;
   }
   .orderCost {
+    display: grid;
     text-align: right;
+    justify-items: end;
+    gap: 2px;
   }
-  .inventory :global(.inventory-order-card-footer) {
-    text-align: right;
+  .orderStock,
+  .orderRecovery {
+    display: block;
+  }
+  .orderCompactFooter {
+    padding-top: 0 !important;
+    border-top: 0 !important;
+    justify-content: flex-end;
+  }
+  .orderCompactNumbers,
+  .orderCompactTracks {
+    display: none;
   }
   .inventory :global(.inventory-order-profit-label) {
     display: none;
@@ -1088,17 +1200,17 @@
 }
 @media (max-width: 759px) {
   .workspace {
-    gap: 24px;
+    gap: 12px;
   }
   .heading {
-    align-items: flex-start;
-    padding-bottom: 20px;
-    gap: 12px;
+    align-items: center;
+    padding: 4px 0;
+    gap: 8px;
   }
   .inventoryTools {
     grid-template-columns: minmax(0, 1fr);
     animation: none !important;
-    gap: 16px;
+    gap: 10px;
   }
   .inventory :global(.inventory-order-status-chips) {
     display: grid;
@@ -1109,19 +1221,21 @@
     font-size: 13px;
   }
   .inventory :global(.inventory-order-list) {
-    gap: 12px;
-    background: transparent;
-    border: 0;
-    box-shadow: none;
-    overflow: visible;
+    gap: 0;
+    background: #ffffff;
+    border: 1px solid rgba(0, 0, 0, 0.07);
+    border-radius: 18px;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.04);
+    overflow: hidden;
   }
   .inventory :global(.inventory-order-card) {
-    border: 1px solid rgb(255 255 255 / 85%);
-    border-radius: 20px !important;
-    background: var(--operations-surface);
-    box-shadow: var(--operations-shadow) !important;
-    padding: 20px 16px;
-    gap: 16px;
+    border: 0;
+    border-bottom: 1px solid var(--operations-line);
+    border-radius: 0 !important;
+    background: #ffffff;
+    box-shadow: none !important;
+    padding: 12px;
+    gap: 8px;
   }
   .monitoring :global(.mcfg-keywords),
   .catalogue,

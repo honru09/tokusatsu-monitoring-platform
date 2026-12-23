@@ -294,6 +294,7 @@ describe("PurchaseRegistrationForm", () => {
     const [, init2] = fetchMock.mock.calls[0] as [string, RequestInit];
     const body2 = JSON.parse(String(init2.body)) as Record<string, unknown>;
     expect(body2.platform).toBe("其他成本");
+    expect(body2.payer).toBe("wang");
     expect(body2.members).toEqual([
       {
         title: "其他成本",
@@ -302,5 +303,94 @@ describe("PurchaseRegistrationForm", () => {
         amountYen: 380,
       },
     ]);
+  });
+
+  it("defaults payer to wang, allows choosing long on create, and submits updated payer on bundle PATCH", async () => {
+    renderForm([], { initialCategory: "shipping" });
+    const wangBtn = overlay.querySelector<HTMLButtonElement>(
+      '[data-testid="registration-payer-wang"]',
+    )!;
+    const longBtn = overlay.querySelector<HTMLButtonElement>(
+      '[data-testid="registration-payer-long"]',
+    )!;
+    expect(wangBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(longBtn.getAttribute("aria-pressed")).toBe("false");
+
+    act(() => longBtn.click());
+    expect(longBtn.getAttribute("aria-pressed")).toBe("true");
+
+    const amount = overlay.querySelector<HTMLInputElement>(
+      '[data-testid="purchase-registration-amount"]',
+    )!;
+    setInputValue(amount, "14160");
+
+    await act(async () => {
+      submitButton().click();
+      await Promise.resolve();
+    });
+
+    const [, createInit] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const createBody = JSON.parse(String(createInit.body)) as Record<
+      string,
+      unknown
+    >;
+    expect(createBody.payer).toBe("long");
+  });
+
+  it("initializes payer from existing bundle and submits updated payer on bundle PATCH", async () => {
+    renderForm(
+      [{ itemId: "item-1", title: "行李箱托运", amountYen: 14160, quantity: 1 }],
+      {
+        bundle: {
+          id: "bundle-edit-1",
+          pricingMode: "per_item",
+          totalPurchaseAmount: 14160,
+          payer: "wang",
+          purchasedAt: "2026-12-20T03:00:00.000Z",
+          note: "600元托运",
+          version: 3,
+          purchases: [
+            {
+              itemId: "item-1",
+              purchaseAmount: 14160,
+              amountAllocated: true,
+              quantityOverride: 1,
+            },
+          ],
+        },
+      },
+    );
+
+    const editLongBtn = overlay.querySelector<HTMLButtonElement>(
+      '[data-testid="registration-payer-long"]',
+    )!;
+    act(() => editLongBtn.click());
+
+    const reasonInput = overlay.querySelector<HTMLInputElement>(
+      'input[placeholder*="更正支出人"]',
+    )!;
+    setInputValue(reasonInput, "600元托运改归龙");
+
+    const saveBtn = Array.from(overlay.querySelectorAll("button")).find(
+      (btn) => btn.textContent === "保存并记录历史",
+    ) as HTMLButtonElement;
+    await act(async () => {
+      saveBtn.click();
+      await Promise.resolve();
+    });
+
+    const [patchUrl, patchInit] = fetchMock.mock.calls[0] as [
+      string,
+      RequestInit,
+    ];
+    expect(patchUrl).toBe(`${API_BASE}/items/purchases/bundles/bundle-edit-1`);
+    expect(patchInit.method).toBe("PATCH");
+    const patchBody = JSON.parse(String(patchInit.body)) as Record<
+      string,
+      unknown
+    >;
+    expect(patchBody.expectedVersion).toBe(3);
+    expect(patchBody.payer).toBe("long");
+    expect(patchBody.reason).toBe("600元托运改归龙");
   });
 });

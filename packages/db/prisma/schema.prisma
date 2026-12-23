@@ -871,6 +871,7 @@ model PurchaseBundle {
   pricingMode         String                @default("per_item") @map("pricing_mode")
   totalPurchaseAmount Int                   @map("total_purchase_amount")
   currency            String                @default("JPY")
+  payer               String                @default("wang")
   purchasedAt         DateTime              @default(now()) @map("purchased_at") @db.Timestamptz
   note                String?
   archivedAt          DateTime?             @map("archived_at") @db.Timestamptz
@@ -883,6 +884,7 @@ model PurchaseBundle {
 
   @@index([archivedAt, purchasedAt])
   @@index([purchasedAt])
+  @@index([payer])
   @@map("purchase_bundles")
 }
 

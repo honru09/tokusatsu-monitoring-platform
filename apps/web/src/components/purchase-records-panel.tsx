@@ -10,8 +10,11 @@ import {
 } from "../lib/purchase-history";
 import {
   LEDGER_CATEGORY_LABELS,
+  PAYER_LABELS,
+  PURCHASE_PAYERS,
   bundleAnomaly,
   bundleMatchesFilter,
+  bundleMatchesPayer,
   bundleMatchesQuery,
   bundlePrimaryCategory,
   effectivePurchasePlatform,
@@ -19,12 +22,14 @@ import {
   isCostCategory,
   isPureCostBundle,
   ledgerCategory,
-  ledgerCostShares,
-  splitBundlesByKind,
-  summarizeLedgerCosts,
+  normalizePurchasePayer,
+  summarizeLedgerCostsByPayer,
   type LedgerCategory,
   type LedgerCostBreakdown,
   type LedgerFilter,
+  type LedgerFinanceSummary,
+  type PayerFilter,
+  type PurchasePayer,
 } from "../lib/purchase-ledger";
 
 export type PurchaseRecordItemLike = {
@@ -58,6 +63,7 @@ export type PurchaseBundleLike<
   pricingMode: "per_item" | "bundle_total";
   totalPurchaseAmount: number;
   currency: string;
+  payer?: PurchasePayer | string | null;
   purchasedAt: string;
   note?: string | null;
   archivedAt?: string | null;
@@ -105,7 +111,25 @@ function HistoryIcon({ className = "h-4 w-4" }: IconProps) {
   );
 }
 
-function PhotoIcon({ className = "h-5 w-5" }: IconProps) {
+function GoodsIcon({ className = "h-4 w-4" }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.75"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      className={className}
+    >
+      <path d="M6 8h12l1 12H5L6 8Z" />
+      <path d="M9 8V6a3 3 0 0 1 6 0v2" />
+    </svg>
+  );
+}
+
+function PhotoIcon({ className = "h-4 w-4" }: IconProps) {
   return (
     <svg
       viewBox="0 0 24 24"
@@ -124,7 +148,7 @@ function PhotoIcon({ className = "h-5 w-5" }: IconProps) {
   );
 }
 
-function TransportCostIcon({ className = "h-5 w-5" }: IconProps) {
+function TransportCostIcon({ className = "h-4 w-4" }: IconProps) {
   return (
     <svg
       viewBox="0 0 24 24"
@@ -144,7 +168,7 @@ function TransportCostIcon({ className = "h-5 w-5" }: IconProps) {
   );
 }
 
-function PostageCostIcon({ className = "h-5 w-5" }: IconProps) {
+function PostageCostIcon({ className = "h-4 w-4" }: IconProps) {
   return (
     <svg
       viewBox="0 0 24 24"
@@ -163,7 +187,7 @@ function PostageCostIcon({ className = "h-5 w-5" }: IconProps) {
   );
 }
 
-function OtherCostIcon({ className = "h-5 w-5" }: IconProps) {
+function OtherCostIcon({ className = "h-4 w-4" }: IconProps) {
   return (
     <svg
       viewBox="0 0 24 24"
@@ -183,7 +207,7 @@ function OtherCostIcon({ className = "h-5 w-5" }: IconProps) {
 
 function CostCategoryIcon({
   category,
-  className = "h-5 w-5",
+  className = "h-4 w-4",
 }: {
   category: Exclude<LedgerCategory, "goods">;
   className?: string;
@@ -197,44 +221,10 @@ function CostCategoryIcon({
   return <OtherCostIcon className={className} />;
 }
 
-const COST_VISUAL: Record<
-  Exclude<LedgerCategory, "goods">,
-  {
-    cardClass: string;
-    rowClass: string;
-    iconBoxClass: string;
-    badgeClass: string;
-    headingLabel: string;
-  }
-> = {
-  transport: {
-    cardClass: "border-l-[3px] border-l-[#0284c7] bg-[#f0f9ff] ring-[#bae6fd]",
-    rowClass: "rounded-xl bg-[#f0f9ff] px-2.5 border-l-[3px] border-l-[#0284c7]",
-    iconBoxClass: "bg-[#e0f2fe] text-[#075985]",
-    badgeClass: "bg-[#e0f2fe] text-[#075985]",
-    headingLabel: "路费支出",
-  },
-  shipping: {
-    cardClass: "border-l-[3px] border-l-[#d97706] bg-[#fffbeb] ring-[#fde68a]",
-    rowClass: "rounded-xl bg-[#fffbeb] px-2.5 border-l-[3px] border-l-[#d97706]",
-    iconBoxClass: "bg-[#fef3c7] text-[#92400e]",
-    badgeClass: "bg-[#fef3c7] text-[#92400e]",
-    headingLabel: "邮费支出",
-  },
-  "other-cost": {
-    cardClass: "border-l-[3px] border-l-[#52525b] bg-[#f4f4f5] ring-[#d4d4d8]",
-    rowClass: "rounded-xl bg-[#f4f4f5] px-2.5 border-l-[3px] border-l-[#52525b]",
-    iconBoxClass: "bg-[#e4e4e7] text-[#3f3f46]",
-    badgeClass: "bg-[#e4e4e7] text-[#3f3f46]",
-    headingLabel: "其他成本",
-  },
-};
-
-const SUMMARY_DOT_COLOR: Record<LedgerCategory, string> = {
-  goods: "bg-[#60a5fa]",
-  transport: "bg-[#38bdf8]",
-  shipping: "bg-[#fbbf24]",
-  "other-cost": "bg-[#a1a1aa]",
+const COST_ICON_STYLE: Record<Exclude<LedgerCategory, "goods">, string> = {
+  transport: "bg-[#e0f2fe] text-[#075985]",
+  shipping: "bg-[#fef3c7] text-[#92400e]",
+  "other-cost": "bg-[#e4e4e7] text-[#3f3f46]",
 };
 
 const fmtDate = (value?: string | null) =>
@@ -247,12 +237,20 @@ const fmtDate = (value?: string | null) =>
       }).format(new Date(value))
     : "平台未提供";
 
+const fmtShortDate = (value?: string | null) =>
+  value
+    ? new Intl.DateTimeFormat("zh-CN", {
+        month: "2-digit",
+        day: "2-digit",
+      }).format(new Date(value))
+    : "—";
+
 function amountSizeClass(formatted: string, hero = false): string {
   const len = formatted.length;
   if (hero) {
-    if (len >= 11) return "text-[20px] leading-7";
-    if (len >= 9) return "text-[23px] leading-8";
-    return "text-[26px] leading-8";
+    if (len >= 11) return "text-[18px] leading-6";
+    if (len >= 9) return "text-[21px] leading-7";
+    return "text-[24px] leading-7";
   }
   if (len >= 11) return "text-[12px] leading-4";
   if (len >= 9) return "text-[13px] leading-5";
@@ -265,14 +263,20 @@ function displayPlatformLabel(
 ): string {
   const effective = effectivePurchasePlatform(purchase, bundlePlatform);
   const sourceKey = purchase.item.source.key;
-  if (sourceKey !== "manual_purchase" && effective === purchase.item.source.displayName) {
+  if (
+    sourceKey !== "manual_purchase" &&
+    effective === purchase.item.source.displayName
+  ) {
     return marketplaceSourceName(
       sourceKey,
       purchase.item.source.displayName,
       purchase.item.sourceUrl,
     );
   }
-  return effective || marketplaceSourceName(sourceKey, purchase.item.source.displayName);
+  return (
+    effective ||
+    marketplaceSourceName(sourceKey, purchase.item.source.displayName)
+  );
 }
 
 export function PurchaseRecordsPanel<
@@ -307,7 +311,7 @@ export function PurchaseRecordsPanel<
   bundlesLoading: boolean;
   bundlesError: string;
   exchangeRate?: number;
-  financeSummary?: LedgerCostBreakdown | null;
+  financeSummary?: Partial<LedgerFinanceSummary> & LedgerCostBreakdown | null;
   onOpenItem: (item: TRecord["item"]) => void;
   onOpenImages: (item: TRecord["item"]) => void;
   onViewReceipt: (purchase: TRecord, receiptId: string) => void;
@@ -324,529 +328,587 @@ export function PurchaseRecordsPanel<
   );
   const [ledgerQuery, setLedgerQuery] = useState("");
   const [ledgerFilter, setLedgerFilter] = useState<LedgerFilter>("all");
+  const [payerFilter, setPayerFilter] = useState<PayerFilter>("all");
   const [expandedBundleId, setExpandedBundleId] = useState<string | null>(null);
 
-  const loadedBreakdown = summarizeLedgerCosts(bundles);
+  const loadedSummary = summarizeLedgerCostsByPayer(bundles);
   const authoritativeTotal = authoritativePurchaseTotal(
     financeSummary?.totalCostYen ?? bundleGrandTotal,
   );
-  const costBreakdown: LedgerCostBreakdown = financeSummary
+
+  const summary: LedgerFinanceSummary = financeSummary
     ? {
         goodsCostYen: financeSummary.goodsCostYen,
         transportCostYen: financeSummary.transportCostYen,
         postageCostYen: financeSummary.postageCostYen,
         otherCostYen: financeSummary.otherCostYen,
         totalCostYen: financeSummary.totalCostYen,
+        wangCostYen: financeSummary.wangCostYen ?? loadedSummary.wangCostYen,
+        longCostYen: financeSummary.longCostYen ?? loadedSummary.longCostYen,
+        wang: financeSummary.wang ?? loadedSummary.wang,
+        long: financeSummary.long ?? loadedSummary.long,
       }
     : {
-        ...loadedBreakdown,
+        ...loadedSummary,
         totalCostYen:
-          loadedBreakdown.totalCostYen > 0
-            ? loadedBreakdown.totalCostYen
+          loadedSummary.totalCostYen > 0
+            ? loadedSummary.totalCostYen
             : authoritativeTotal,
       };
-  const shares = ledgerCostShares(costBreakdown);
+
+  const activeCategoryBreakdown: LedgerCostBreakdown =
+    payerFilter === "wang"
+      ? {
+          goodsCostYen: summary.wang.goods,
+          transportCostYen: summary.wang.transport,
+          postageCostYen: summary.wang.postage,
+          otherCostYen: summary.wang.other,
+          totalCostYen: summary.wang.total,
+        }
+      : payerFilter === "long"
+        ? {
+            goodsCostYen: summary.long.goods,
+            transportCostYen: summary.long.transport,
+            postageCostYen: summary.long.postage,
+            otherCostYen: summary.long.other,
+            totalCostYen: summary.long.total,
+          }
+        : summary;
+
   const anomalyCount = bundles.filter(
     (bundle) => bundleAnomaly(bundle) !== null,
   ).length;
   const visibleBundles = bundles.filter(
     (bundle) =>
       bundleMatchesFilter(bundle, ledgerFilter) &&
+      bundleMatchesPayer(bundle, payerFilter) &&
       bundleMatchesQuery(bundle, ledgerQuery),
   );
-  const filtering = ledgerFilter !== "all" || ledgerQuery.trim() !== "";
-  const { goodsBundles, costBundles } = splitBundlesByKind(visibleBundles);
-  const goodsSubtotal = goodsBundles.reduce(
+  const filtering =
+    ledgerFilter !== "all" ||
+    payerFilter !== "all" ||
+    ledgerQuery.trim() !== "";
+  const visibleTotal = visibleBundles.reduce(
     (sum, bundle) => sum + bundle.totalPurchaseAmount,
     0,
   );
-  const costSubtotal = costBundles.reduce(
-    (sum, bundle) => sum + bundle.totalPurchaseAmount,
-    0,
-  );
-  const heroTotalFormatted = fmtYen(costBreakdown.totalCostYen);
+  const heroTotalFormatted = fmtYen(summary.totalCostYen);
+  const wangFormatted = fmtYen(summary.wangCostYen);
+  const longFormatted = fmtYen(summary.longCostYen);
 
-  const renderPurchaseRow = (
-    purchase: TRecord,
-    options?: {
-      isSingle?: boolean;
-      bundlePlatform?: string | null;
-      inPureCostCard?: boolean;
-    },
-  ) => {
-    const isSingle = Boolean(options?.isSingle);
-    const category = ledgerCategory(purchase, options?.bundlePlatform);
-    const isCost = isCostCategory(category);
-    const item = purchase.item;
-    const title = itemDisplayTitle(item, "zh");
-    const platformLabel = displayPlatformLabel(purchase, options?.bundlePlatform);
+  const renderExpandedMembers = (
+    bundle: TBundle,
+    bundlePlatform: string | null,
+  ) => (
+    <div className="grid gap-1.5">
+      {bundle.purchases.map((purchase) => {
+        const category = ledgerCategory(purchase, bundlePlatform);
+        const isCost = isCostCategory(category);
+        const item = purchase.item;
+        const title = itemDisplayTitle(item, "zh");
+        const platformLabel = displayPlatformLabel(purchase, bundlePlatform);
+        const firstImage = item.images?.[0]?.url;
 
-    if (isCost) {
-      const visual = COST_VISUAL[category as Exclude<LedgerCategory, "goods">];
-      return (
-        <div
-          key={purchase.id}
-          data-entry-kind="cost"
-          data-cost-category={category}
-          className={`grid min-w-0 grid-cols-[40px_minmax(0,1fr)] items-start gap-3 py-2.5 ${
-            options?.inPureCostCard
-              ? "border-t border-black/[0.06] first:border-t-0"
-              : `mt-2 ${visual.rowClass}`
-          }`}
-        >
+        return (
           <div
-            aria-hidden="true"
-            className={`grid h-10 w-10 shrink-0 place-items-center rounded-xl ${visual.iconBoxClass}`}
+            key={purchase.id}
+            data-entry-kind={isCost ? "cost" : "goods"}
+            data-cost-category={isCost ? category : undefined}
+            className="flex min-w-0 items-start justify-between gap-2 rounded-xl bg-white px-2.5 py-2 ring-1 ring-black/[0.06]"
           >
-            <CostCategoryIcon
-              category={category as Exclude<LedgerCategory, "goods">}
-              className="h-5 w-5"
-            />
-          </div>
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span
-                className={`inline-flex whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-bold ${visual.badgeClass}`}
-              >
-                {LEDGER_CATEGORY_LABELS[category]}
-              </span>
-              <p className="min-w-0 break-words text-sm font-semibold leading-5 text-[#1d1d1f]">
-                {title}
+            <div className="min-w-0 flex-1">
+              {isCost ? (
+                <p className="break-words text-xs font-semibold leading-5 text-[#1d1d1f]">
+                  {title}
+                </p>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => onOpenItem(item)}
+                  className="w-full min-w-0 break-words text-left text-xs font-semibold leading-5 text-[#005bb5] hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0071e3]"
+                >
+                  {title}
+                </button>
+              )}
+              <p className="mt-0.5 text-[11px] text-[#52525b]">
+                {isCost
+                  ? platformLabel &&
+                    platformLabel !== LEDGER_CATEGORY_LABELS[category]
+                    ? `${LEDGER_CATEGORY_LABELS[category]} · ${platformLabel}`
+                    : LEDGER_CATEGORY_LABELS[category]
+                  : platformLabel}
+                {purchase.amountAllocated === false
+                  ? " · 计入打包总价"
+                  : bundle.purchases.length > 1
+                    ? ` · ${fmtYen(purchase.purchaseAmount)}`
+                    : ""}
               </p>
-            </div>
-            <div className="mt-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[11px] text-[#52525b]">
-              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                <span className="whitespace-nowrap">{platformLabel}</span>
-                {!isSingle && <time>{fmtDate(purchase.purchasedAt)}</time>}
-                {purchase.amountAllocated === false ? (
-                  <strong className="font-mono font-semibold tabular-nums text-[#3f3f46]">
-                    计入打包总价
-                  </strong>
-                ) : !isSingle ? (
-                  <strong className="font-mono font-semibold tabular-nums text-[#1d1d1f]">
-                    {fmtYen(purchase.purchaseAmount)}
-                  </strong>
-                ) : null}
-              </div>
-              {purchase.receipts.length > 0 && (
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {purchase.receipts.map((receipt, index) => (
-                    <button
-                      key={receipt.id}
-                      type="button"
-                      onClick={() => onViewReceipt(purchase, receipt.id)}
-                      title={receipt.fileName}
-                      className="inline-flex min-h-11 items-center gap-1 whitespace-nowrap rounded-lg bg-white/90 px-3 text-[11px] font-semibold text-[#1d1d1f] ring-1 ring-black/10"
-                    >
-                      <PhotoIcon className="h-3.5 w-3.5" />
-                      凭证{purchase.receipts.length > 1 ? index + 1 : ""}
-                    </button>
-                  ))}
-                </div>
+              {purchase.note && (
+                <p className="mt-1 whitespace-pre-wrap text-[11px] leading-4 text-[#52525b]">
+                  {purchase.note}
+                </p>
               )}
             </div>
-            {purchase.note && (
-              <p className="mt-1 whitespace-pre-wrap text-xs leading-5 text-[#52525b]">
-                {purchase.note}
-              </p>
-            )}
-          </div>
-        </div>
-      );
-    }
-
-    const firstImage = item.images?.[0]?.url;
-    const hasImage = Boolean(firstImage);
-    return (
-      <div
-        key={purchase.id}
-        data-entry-kind="goods"
-        className="grid min-w-0 grid-cols-[48px_minmax(0,1fr)] items-start gap-3 border-t border-ink/8 py-3 first:border-t-0"
-      >
-        <button
-          type="button"
-          onClick={() => (hasImage ? onOpenImages(item) : onOpenItem(item))}
-          aria-label={hasImage ? `查看${title}的图片` : `查看${title}详情`}
-          className="flex h-12 w-12 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-fog ring-1 ring-ink/5"
-        >
-          {hasImage ? (
-            <img
-              src={firstImage}
-              alt=""
-              loading="lazy"
-              className="h-12 w-12 rounded-lg object-cover ring-1 ring-ink/5"
-            />
-          ) : (
-            <PhotoIcon className="h-5 w-5 text-[#52525b]" />
-          )}
-        </button>
-        <div className="min-w-0">
-          <button
-            type="button"
-            onClick={() => onOpenItem(item)}
-            className="line-clamp-2 w-full min-w-0 break-words text-left text-sm font-semibold leading-5 text-[#1d1d1f] transition-colors hover:text-moss"
-          >
-            {title}
-          </button>
-          <div className="mt-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[11px] text-[#52525b]">
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-              <span className="whitespace-nowrap">{platformLabel}</span>
-              {!isSingle && <time>{fmtDate(purchase.purchasedAt)}</time>}
-              {purchase.amountAllocated === false ? (
-                <strong className="font-mono font-semibold tabular-nums text-[#3f3f46]">
-                  计入打包总价
-                </strong>
-              ) : !isSingle ? (
-                <strong className="font-mono font-semibold tabular-nums text-[#1d1d1f]">
-                  {fmtYen(purchase.purchaseAmount)}
-                </strong>
-              ) : null}
+            <div className="flex shrink-0 items-center gap-1">
+              {!isCost && firstImage && (
+                <button
+                  type="button"
+                  onClick={() => onOpenImages(item)}
+                  aria-label={`查看${title}的图片`}
+                  className="inline-flex min-h-11 items-center gap-1 whitespace-nowrap rounded-lg bg-[#f4f4f5] px-2.5 text-[11px] font-semibold text-[#1d1d1f] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0071e3]"
+                >
+                  <PhotoIcon className="h-3.5 w-3.5" />
+                  图集
+                </button>
+              )}
+              {purchase.receipts.map((receipt, index) => (
+                <button
+                  key={receipt.id}
+                  type="button"
+                  onClick={() => onViewReceipt(purchase, receipt.id)}
+                  title={receipt.fileName}
+                  className="inline-flex min-h-11 items-center gap-1 whitespace-nowrap rounded-lg bg-[#f4f4f5] px-2.5 text-[11px] font-semibold text-[#1d1d1f] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0071e3]"
+                >
+                  <PhotoIcon className="h-3.5 w-3.5" />
+                  凭证{purchase.receipts.length > 1 ? index + 1 : ""}
+                </button>
+              ))}
             </div>
-            {purchase.receipts.length > 0 && (
-              <div className="flex flex-wrap items-center gap-1.5">
-                {purchase.receipts.map((receipt, index) => (
-                  <button
-                    key={receipt.id}
-                    type="button"
-                    onClick={() => onViewReceipt(purchase, receipt.id)}
-                    title={receipt.fileName}
-                    className="inline-flex min-h-11 items-center gap-1 whitespace-nowrap rounded-lg bg-fog px-3 text-[11px] font-semibold text-[#1d1d1f]"
-                  >
-                    <PhotoIcon className="h-3.5 w-3.5" />
-                    凭证{purchase.receipts.length > 1 ? index + 1 : ""}
-                  </button>
-                ))}
-              </div>
-            )}
           </div>
-          {purchase.note && (
-            <p className="mt-1 whitespace-pre-wrap text-xs leading-5 text-[#52525b]">
-              {purchase.note}
-            </p>
-          )}
-        </div>
-      </div>
-    );
-  };
+        );
+      })}
+    </div>
+  );
 
-  const renderBundleCard = (bundle: TBundle) => {
-    const isSingle = bundle.purchases.length === 1;
+  const renderLedgerRow = (bundle: TBundle) => {
+    const first = bundle.purchases[0];
+    const multiCount = bundle.purchases.length;
     const anomaly = bundleAnomaly(bundle);
     const expanded = expandedBundleId === bundle.id;
     const pureCost = isPureCostBundle(bundle);
     const primaryCategory = bundlePrimaryCategory(bundle);
     const bundlePlatform = bundle.inventoryOrder?.platform ?? null;
-    const costVisual =
-      pureCost && isCostCategory(primaryCategory)
-        ? COST_VISUAL[primaryCategory as Exclude<LedgerCategory, "goods">]
-        : null;
+    const payer = normalizePurchasePayer(bundle.payer);
+    const isLong = payer === "long";
 
-    // Mixed bundle (goods + attached operating cost): surface split clearly.
-    const bundleSplit =
-      !pureCost && bundle.purchases.length > 1
-        ? summarizeLedgerCosts([bundle])
-        : null;
-    const mixedCostTotal = bundleSplit
-      ? bundleSplit.transportCostYen +
-        bundleSplit.postageCostYen +
-        bundleSplit.otherCostYen
-      : 0;
+    const firstTitle = first
+      ? itemDisplayTitle(first.item, "zh")
+      : bundle.note?.trim() || "未命名记录";
+    const rowTitle =
+      multiCount > 1 ? `${firstTitle} 等 ${multiCount} 件` : firstTitle;
 
-    const cardHeading = pureCost
-      ? isSingle && costVisual
-        ? costVisual.headingLabel
-        : `成本支出 · ${bundle.purchases.length} 项`
-      : bundle.purchases.length > 1
-        ? `打包购买 · ${bundle.purchases.length} 件`
-        : "单件购买";
+    const firstPlatform = first
+      ? displayPlatformLabel(first, bundlePlatform)
+      : bundlePlatform || LEDGER_CATEGORY_LABELS[primaryCategory];
+    const metaLabel = pureCost
+      ? LEDGER_CATEGORY_LABELS[primaryCategory]
+      : firstPlatform;
+    const firstImage = !pureCost ? first?.item.images?.[0]?.url : undefined;
 
     return (
       <article
         key={bundle.id}
+        data-testid="ledger-row"
         data-entry-kind={pureCost ? "cost" : "goods"}
         data-cost-category={pureCost ? primaryCategory : undefined}
-        className={`purchase-history-card min-w-0 w-full rounded-2xl p-3 shadow-sm ring-1 ${
-          anomaly
-            ? "bg-white ring-[#d97706]/60"
-            : costVisual
-              ? costVisual.cardClass
-              : "bg-white ring-ink/5"
+        data-payer={payer}
+        className={`purchase-history-row min-w-0 transition-colors ${
+          isLong
+            ? "border-l-[3px] border-l-[#0d9488] bg-[#f0fdfa]/65"
+            : "bg-white"
         }`}
       >
-        <div className="flex items-start justify-between gap-3">
-          <div className="min-w-0">
-            <h4 className="flex flex-wrap items-center gap-1.5 text-sm font-bold text-[#1d1d1f]">
-              <span className="whitespace-nowrap">{cardHeading}</span>
+        <button
+          type="button"
+          aria-expanded={expanded}
+          data-testid={`ledger-row-toggle-${bundle.id}`}
+          onClick={() => setExpandedBundleId(expanded ? null : bundle.id)}
+          className={`flex min-h-[60px] w-full min-w-0 items-center gap-2.5 px-3 py-2.5 text-left transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#0071e3] ${
+            isLong ? "hover:bg-[#f0fdfa]" : "hover:bg-[#f4f4f5]/60"
+          }`}
+        >
+          {pureCost && isCostCategory(primaryCategory) ? (
+            <span
+              aria-hidden="true"
+              className={`grid h-10 w-10 shrink-0 place-items-center rounded-xl ${COST_ICON_STYLE[primaryCategory as Exclude<LedgerCategory, "goods">]}`}
+            >
+              <CostCategoryIcon
+                category={primaryCategory as Exclude<LedgerCategory, "goods">}
+                className="h-4 w-4"
+              />
+            </span>
+          ) : firstImage ? (
+            <img
+              src={firstImage}
+              alt=""
+              loading="lazy"
+              width={40}
+              height={40}
+              className="h-10 w-10 shrink-0 rounded-xl object-cover ring-1 ring-black/[0.06]"
+            />
+          ) : (
+            <span
+              aria-hidden="true"
+              className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-[#f4f4f5] text-[#52525b]"
+            >
+              <GoodsIcon className="h-4 w-4" />
+            </span>
+          )}
+
+          <span className="min-w-0 flex-1">
+            <span className="flex min-w-0 items-center gap-1.5">
+              <span className="min-w-0 flex-1 truncate text-[14px] font-semibold leading-5 text-[#1d1d1f]">
+                {rowTitle}
+              </span>
               {anomaly && (
-                <span className="whitespace-nowrap rounded-full bg-[#fef3c7] px-2 py-0.5 text-[11px] font-bold text-[#8a5200]">
+                <span className="shrink-0 whitespace-nowrap rounded-full bg-[#fef3c7] px-1.5 py-0.5 text-[10px] font-bold leading-none text-[#8a5200]">
                   {anomaly}
                 </span>
               )}
-              {mixedCostTotal > 0 && bundleSplit && (
-                <span className="whitespace-nowrap rounded-full bg-[#e0f2fe] px-2 py-0.5 text-[11px] font-semibold text-[#075985]">
-                  含成本 {fmtYen(mixedCostTotal)}
-                </span>
-              )}
-            </h4>
-            <p className="mt-1 text-[11px] tabular-nums text-[#52525b]">
-              {fmtDate(bundle.purchasedAt)}
-            </p>
-          </div>
-          <div className="shrink-0 text-right">
+            </span>
+            <span className="mt-1 flex min-w-0 items-center gap-1.5 text-[11px] leading-4 text-[#52525b]">
+              <time className="shrink-0 tabular-nums">
+                {fmtShortDate(bundle.purchasedAt)}
+              </time>
+              <span aria-hidden="true">·</span>
+              <span className="min-w-0 truncate">{metaLabel}</span>
+              <span
+                data-testid="ledger-row-payer-badge"
+                className={`shrink-0 whitespace-nowrap rounded px-1.5 py-0.5 text-[10px] font-bold leading-none ${
+                  isLong
+                    ? "bg-[#ccfbf1] text-[#115e59]"
+                    : "bg-[#f4f4f5] text-[#3f3f46]"
+                }`}
+              >
+                {PAYER_LABELS[payer]}
+              </span>
+            </span>
+          </span>
+
+          <span className="shrink-0 pl-1 text-right">
             <strong
-              className={`block whitespace-nowrap font-mono text-lg font-bold tabular-nums ${
-                anomaly
+              className={`block whitespace-nowrap font-mono text-[15px] font-bold leading-5 tabular-nums ${
+                anomaly && bundle.totalPurchaseAmount === 0
                   ? "text-[#52525b] line-through decoration-[#d97706] decoration-2"
                   : "text-[#1d1d1f]"
               }`}
             >
               {fmtYen(bundle.totalPurchaseAmount)}
             </strong>
-            <span className="block whitespace-nowrap font-mono text-[11px] tabular-nums text-[#52525b]">
-              {fmtCny(bundle.totalPurchaseAmount, exchangeRate)}
-            </span>
-          </div>
-        </div>
-        <div className="mt-2">
-          {bundle.purchases.map((purchase) =>
-            renderPurchaseRow(purchase, {
-              isSingle,
-              bundlePlatform,
-              inPureCostCard: pureCost,
-            }),
-          )}
-        </div>
-        <div className="mt-2 border-t border-black/[0.08] pt-1">
-          <button
-            type="button"
-            aria-expanded={expanded}
-            onClick={() => setExpandedBundleId(expanded ? null : bundle.id)}
-            className="inline-flex min-h-11 items-center gap-1 whitespace-nowrap rounded-xl px-2 text-xs font-semibold text-[#005bb5]"
+            {exchangeRate != null && (
+              <span className="mt-0.5 block whitespace-nowrap font-mono text-[11px] leading-4 tabular-nums text-[#52525b]">
+                {fmtCny(bundle.totalPurchaseAmount, exchangeRate)}
+              </span>
+            )}
+          </span>
+        </button>
+
+        {expanded && (
+          <div
+            data-testid={`ledger-row-detail-${bundle.id}`}
+            className="grid gap-2.5 border-t border-black/[0.06] bg-[#fafafa] px-3 py-3 text-xs"
           >
-            {expanded ? "收起详情" : "备注与操作"}
-            <span aria-hidden="true">{expanded ? "▴" : "▾"}</span>
-          </button>
-          {expanded && (
-            <div className="grid gap-2 pb-2">
-              {bundle.note ? (
-                <p className="whitespace-pre-wrap rounded-xl bg-white/80 px-3 py-2 text-xs leading-5 text-[#3f3f46] ring-1 ring-black/5">
-                  {bundle.note}
-                </p>
-              ) : (
-                <p className="px-1 text-xs text-[#52525b]">无备注</p>
-              )}
-              <div className="flex flex-wrap justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => onEditBundle(bundle)}
-                  className="inline-flex min-h-11 items-center gap-1.5 whitespace-nowrap rounded-xl bg-[#f4f4f5] px-3 text-xs font-semibold text-[#1d1d1f]"
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#52525b]">
+              <span>
+                支出人：
+                <strong
+                  className={
+                    isLong
+                      ? "font-bold text-[#115e59]"
+                      : "font-semibold text-[#1d1d1f]"
+                  }
                 >
-                  <EditIcon className="h-4 w-4" />
-                  编辑 / 改价
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onOpenHistory(bundle)}
-                  className="inline-flex min-h-11 items-center gap-1.5 whitespace-nowrap rounded-xl bg-transparent px-3 text-xs font-semibold text-[#3f3f46] hover:bg-black/5"
-                >
-                  <HistoryIcon className="h-4 w-4" />
-                  变更历史
-                </button>
-              </div>
+                  {PAYER_LABELS[payer]}
+                </strong>
+              </span>
+              <time className="tabular-nums">{fmtDate(bundle.purchasedAt)}</time>
             </div>
-          )}
-        </div>
+
+            {bundle.purchases.length > 0 &&
+              renderExpandedMembers(bundle, bundlePlatform)}
+
+            {bundle.note ? (
+              <p className="whitespace-pre-wrap rounded-xl bg-white px-3 py-2 text-xs leading-5 text-[#3f3f46] ring-1 ring-black/[0.06]">
+                备注：{bundle.note}
+              </p>
+            ) : (
+              <p className="text-[11px] text-[#52525b]">无备注</p>
+            )}
+
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              {!pureCost && first && multiCount === 1 && (
+                <button
+                  type="button"
+                  onClick={() => onOpenItem(first.item)}
+                  className="inline-flex min-h-11 items-center whitespace-nowrap rounded-xl bg-white px-3 text-xs font-semibold text-[#005bb5] ring-1 ring-black/10 hover:bg-[#f4f4f5] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0071e3]"
+                >
+                  查看商品
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => onEditBundle(bundle)}
+                className="inline-flex min-h-11 items-center gap-1.5 whitespace-nowrap rounded-xl bg-white px-3 text-xs font-semibold text-[#1d1d1f] ring-1 ring-black/10 hover:bg-[#f4f4f5] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0071e3]"
+              >
+                <EditIcon className="h-4 w-4" />
+                编辑 / 改支出人
+              </button>
+              <button
+                type="button"
+                onClick={() => onOpenHistory(bundle)}
+                className="inline-flex min-h-11 items-center gap-1.5 whitespace-nowrap rounded-xl bg-transparent px-3 text-xs font-semibold text-[#3f3f46] hover:bg-black/5 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0071e3]"
+              >
+                <HistoryIcon className="h-4 w-4" />
+                变更历史
+              </button>
+            </div>
+          </div>
+        )}
       </article>
     );
   };
 
-  const renderMonthGroups = (list: TBundle[]) =>
-    groupBundlesByMonth(list).map((group) => (
-      <div key={group.key} className="grid min-w-0 grid-cols-1 gap-3">
-        <div className="flex items-baseline justify-between gap-3 px-1 pt-1">
-          <h4 className="whitespace-nowrap text-[13px] font-bold text-[#1d1d1f]">
-            {group.label}
-          </h4>
-          <span className="whitespace-nowrap font-mono text-[11px] font-semibold tabular-nums text-[#52525b]">
-            小计 {fmtYen(group.subtotal)}
-          </span>
-        </div>
-        {group.bundles.map(renderBundleCard)}
-      </div>
-    ));
-
   return (
     <section
       aria-labelledby="purchase-records-title"
-      className="ios-surface workspace-surface mb-4 rounded-[28px] border border-black/[0.06] bg-white p-4 shadow-[0_10px_30px_rgba(0,0,0,0.06)] sm:p-5"
+      className="ios-surface workspace-surface mb-4 rounded-[24px] border border-black/[0.06] bg-white p-3.5 shadow-[0_10px_30px_rgba(0,0,0,0.06)] sm:p-5"
     >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="min-w-0">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 items-baseline gap-2">
           <h2
             id="purchase-records-title"
-            className="font-heading text-xl font-bold text-[#1d1d1f]"
+            className="font-heading whitespace-nowrap text-lg font-bold text-[#1d1d1f]"
           >
             购买记录
           </h2>
-          <p className="mt-1 text-xs text-[#52525b]">
-            {purchases.length} 条明细 · {bundleCount} 笔记录
+          <span className="truncate text-xs tabular-nums text-[#52525b]">
+            {bundleCount} 笔
             {bundles.length < bundleCount
-              ? ` · 已载入 ${bundles.length} 笔`
+              ? ` · 已载 ${bundles.length}`
               : ""}
-          </p>
+          </span>
         </div>
         {onOpenManualRegistration && (
           <button
             type="button"
             onClick={() => onOpenManualRegistration("transport")}
-            className="min-h-11 shrink-0 whitespace-nowrap rounded-full bg-[#101014] px-4 text-xs font-semibold text-white transition-colors hover:bg-[#27272a]"
+            className="min-h-11 shrink-0 whitespace-nowrap rounded-full bg-[#101014] px-3.5 text-xs font-semibold text-white transition-colors hover:bg-[#27272a] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0071e3]"
           >
             记一笔成本
           </button>
         )}
       </div>
 
+      {/* Compact dark summary brick: 1 total row + 王/龙 toggle bricks + 1-line category bar */}
       <div
-        className="mt-3 rounded-[20px] bg-[#101014] p-4 text-white"
+        className="mt-2.5 rounded-[20px] bg-[#101014] p-3.5 text-white"
         data-testid="ledger-summary-brick"
       >
-        <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-          <span className="whitespace-nowrap text-xs font-semibold text-[#c4c4cc]">
-            总投入
-          </span>
-          <span className="whitespace-nowrap font-mono text-xs font-medium tabular-nums text-[#c4c4cc]">
-            {fmtCny(costBreakdown.totalCostYen, exchangeRate)}
-          </span>
+        <div className="flex items-baseline justify-between gap-2">
+          <div className="flex min-w-0 items-baseline gap-2">
+            <span className="whitespace-nowrap text-xs font-semibold text-[#b8b8c2]">
+              总投入
+            </span>
+            <strong
+              data-testid="ledger-total-cost"
+              className={`whitespace-nowrap font-mono font-bold tabular-nums text-white ${amountSizeClass(heroTotalFormatted, true)}`}
+            >
+              {heroTotalFormatted}
+            </strong>
+          </div>
+          {exchangeRate != null && (
+            <span className="shrink-0 whitespace-nowrap font-mono text-[11px] tabular-nums text-[#b8b8c2]">
+              {fmtCny(summary.totalCostYen, exchangeRate)}
+            </span>
+          )}
         </div>
-        <strong
-          data-testid="ledger-total-cost"
-          className={`mt-1 block whitespace-nowrap font-mono font-bold tabular-nums text-white ${amountSizeClass(heroTotalFormatted, true)}`}
-        >
-          {heroTotalFormatted}
-        </strong>
-        <p className="mt-1.5 text-xs leading-5 text-[#c4c4cc]">
-          利润按「总收入 − 总投入」计算；商品与路费、邮费、其他成本分开记账。
-        </p>
 
         <div
-          className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4"
+          className="mt-2.5 grid grid-cols-2 gap-2"
           role="group"
-          aria-label="成本分类汇总"
+          aria-label="按支出人切换汇总"
         >
-          {shares.map((item) => {
-            const active = ledgerFilter === item.category;
-            const formatted = fmtYen(item.amountYen);
-            return (
-              <button
-                key={item.category}
-                type="button"
-                aria-pressed={active}
-                data-testid={`ledger-summary-${item.category}`}
-                onClick={() =>
-                  setLedgerFilter(active ? "all" : item.category)
-                }
-                className={`min-h-11 min-w-0 rounded-xl px-3 py-2.5 text-left transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2997ff] ${
-                  active
-                    ? "bg-white text-[#101014]"
-                    : "bg-white/[0.08] text-white hover:bg-white/[0.14]"
-                }`}
-              >
-                <div className="flex items-center justify-between gap-1">
-                  <span className="flex min-w-0 items-center gap-1.5">
-                    <span
-                      aria-hidden="true"
-                      className={`h-2 w-2 shrink-0 rounded-full ${SUMMARY_DOT_COLOR[item.category]}`}
-                    />
-                    <span
-                      className={`whitespace-nowrap text-[11px] font-semibold ${
-                        active ? "text-[#101014]" : "text-[#d4d4d8]"
-                      }`}
-                    >
-                      {item.label}
-                    </span>
-                  </span>
-                  <span
-                    className={`shrink-0 whitespace-nowrap font-mono text-[11px] tabular-nums ${
-                      active ? "text-[#52525b]" : "text-[#c4c4cc]"
-                    }`}
-                  >
-                    {item.shareLabel}
-                  </span>
-                </div>
-                <strong
-                  className={`mt-1 block whitespace-nowrap font-mono font-bold tabular-nums ${amountSizeClass(formatted)}`}
-                >
-                  {formatted}
-                </strong>
-              </button>
-            );
-          })}
-        </div>
-
-        {anomalyCount > 0 && (
-          <div className="mt-2.5 flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              aria-pressed={ledgerFilter === "anomaly"}
-              onClick={() =>
-                setLedgerFilter(
-                  ledgerFilter === "anomaly" ? "all" : "anomaly",
-                )
-              }
-              className={`inline-flex min-h-11 items-center gap-1.5 whitespace-nowrap rounded-full px-3.5 text-xs font-semibold tabular-nums transition-colors ${
-                ledgerFilter === "anomaly"
-                  ? "bg-[#ff9f0a] text-[#101014]"
-                  : "bg-[#ff9f0a]/15 text-[#fbbf24] hover:bg-[#ff9f0a]/25"
+          <button
+            type="button"
+            aria-pressed={payerFilter === "wang"}
+            data-testid="ledger-payer-wang"
+            onClick={() =>
+              setPayerFilter(payerFilter === "wang" ? "all" : "wang")
+            }
+            className={`min-h-11 min-w-0 rounded-xl px-3 py-2 text-left transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2997ff] ${
+              payerFilter === "wang"
+                ? "bg-white text-[#101014]"
+                : "bg-white/[0.08] text-white hover:bg-white/[0.14]"
+            }`}
+          >
+            <span
+              className={`block whitespace-nowrap text-[11px] font-semibold ${
+                payerFilter === "wang" ? "text-[#3f3f46]" : "text-[#c4c4cc]"
               }`}
             >
-              待核对 {anomalyCount} 笔
-            </button>
-          </div>
-        )}
+              王支出
+            </span>
+            <strong
+              className={`mt-0.5 block whitespace-nowrap font-mono font-bold tabular-nums ${amountSizeClass(wangFormatted)}`}
+            >
+              {wangFormatted}
+            </strong>
+          </button>
+
+          <button
+            type="button"
+            aria-pressed={payerFilter === "long"}
+            data-testid="ledger-payer-long"
+            onClick={() =>
+              setPayerFilter(payerFilter === "long" ? "all" : "long")
+            }
+            className={`min-h-11 min-w-0 rounded-xl px-3 py-2 text-left transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2997ff] ${
+              payerFilter === "long"
+                ? "bg-[#ccfbf1] text-[#115e59]"
+                : "bg-white/[0.08] text-white hover:bg-white/[0.14]"
+            }`}
+          >
+            <span
+              className={`flex items-center gap-1.5 whitespace-nowrap text-[11px] font-semibold ${
+                payerFilter === "long" ? "text-[#115e59]" : "text-[#5eead4]"
+              }`}
+            >
+              <span
+                aria-hidden="true"
+                className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                  payerFilter === "long" ? "bg-[#0f766e]" : "bg-[#2dd4bf]"
+                }`}
+              />
+              龙支出
+            </span>
+            <strong
+              className={`mt-0.5 block whitespace-nowrap font-mono font-bold tabular-nums ${amountSizeClass(longFormatted)}`}
+            >
+              {longFormatted}
+            </strong>
+          </button>
+        </div>
+
+        <div
+          data-testid="ledger-category-strip"
+          aria-label="分类小计"
+          className="mt-2.5 grid grid-cols-2 gap-x-3 gap-y-1 border-t border-white/10 pt-2 text-[11px] font-medium tabular-nums text-[#d4d4d8] sm:grid-cols-4"
+        >
+          <span
+            data-testid="ledger-summary-goods"
+            className="truncate whitespace-nowrap"
+          >
+            商品 {fmtYen(activeCategoryBreakdown.goodsCostYen)}
+          </span>
+          <span
+            data-testid="ledger-summary-transport"
+            className="truncate whitespace-nowrap"
+          >
+            路费 {fmtYen(activeCategoryBreakdown.transportCostYen)}
+          </span>
+          <span
+            data-testid="ledger-summary-shipping"
+            className="truncate whitespace-nowrap"
+          >
+            邮费 {fmtYen(activeCategoryBreakdown.postageCostYen)}
+          </span>
+          <span
+            data-testid="ledger-summary-other-cost"
+            className="truncate whitespace-nowrap"
+          >
+            其他 {fmtYen(activeCategoryBreakdown.otherCostYen)}
+          </span>
+        </div>
+
+        <p className="mt-1.5 text-[11px] leading-4 text-[#b8b8c2]">
+          总投入 = 王 + 龙（{payerFilter === "all" ? "当前看全部" : `当前只看${PAYER_LABELS[payerFilter]}`}，分类小计同步联动）。
+        </p>
       </div>
 
+      {/* Compact search + plain type/payer filter bars */}
       <div className="mt-3 grid gap-2">
         <input
           type="search"
           value={ledgerQuery}
           onChange={(event) => setLedgerQuery(event.target.value)}
-          placeholder="搜商品名、平台、成本类型或备注"
+          placeholder="搜商品名、平台、支出人或备注"
           aria-label="搜索购买记录"
-          className="min-h-11 w-full rounded-xl border border-ink/10 bg-[#f4f4f5] px-3 text-sm text-[#1d1d1f] placeholder:text-[#52525b]"
+          className="min-h-11 w-full rounded-xl border border-black/10 bg-[#f4f4f5] px-3 text-sm text-[#1d1d1f] placeholder:text-[#52525b] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0071e3]"
         />
-        <div
-          className="flex gap-1.5 overflow-x-auto pb-0.5"
-          role="group"
-          aria-label="购买记录筛选"
-        >
-          {(
-            [
-              ["all", "分段全部"],
-              ["goods", "只看商品"],
-              ["cost", "只看成本"],
-              ["anomaly", "待核对"],
-            ] as [LedgerFilter, string][]
-          ).map(([value, label]) => (
-            <button
-              key={value}
-              type="button"
-              aria-pressed={ledgerFilter === value}
-              onClick={() => setLedgerFilter(value)}
-              className={`min-h-11 shrink-0 whitespace-nowrap rounded-full px-4 text-xs font-semibold transition-colors ${
-                ledgerFilter === value
-                  ? "bg-[#101014] text-white"
-                  : "bg-[#f4f4f5] text-[#3f3f46] hover:bg-[#e4e4e7]"
-              }`}
-            >
-              {label}
-            </button>
-          ))}
-          {filtering && (
-            <span className="inline-flex min-h-11 shrink-0 items-center whitespace-nowrap px-1 text-xs tabular-nums text-[#52525b]">
-              已载入中 {visibleBundles.length} 笔
+
+        <div className="grid gap-1.5">
+          <div
+            className="grid grid-cols-4 gap-1.5 overflow-x-auto"
+            role="group"
+            aria-label="购买记录筛选"
+          >
+            {(
+              [
+                ["all", "全部"],
+                ["goods", "商品"],
+                ["cost", "成本"],
+                [
+                  "anomaly",
+                  anomalyCount > 0 ? `待核对 ${anomalyCount}` : "待核对",
+                ],
+              ] as [LedgerFilter, string][]
+            ).map(([value, label]) => (
+              <button
+                key={value}
+                type="button"
+                aria-pressed={ledgerFilter === value}
+                onClick={() => setLedgerFilter(value)}
+                className={`min-h-11 shrink-0 whitespace-nowrap rounded-full px-2 text-xs font-semibold transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0071e3] ${
+                  ledgerFilter === value
+                    ? "bg-[#101014] text-white"
+                    : "bg-[#f4f4f5] text-[#3f3f46] hover:bg-[#e4e4e7]"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex items-center justify-between gap-2">
+            <span className="whitespace-nowrap text-[11px] font-semibold text-[#52525b]">
+              支出人
             </span>
-          )}
+            <div
+              className="grid flex-1 grid-cols-3 gap-1 rounded-full bg-[#f4f4f5] p-0.5"
+              role="group"
+              aria-label="按支出人筛选"
+            >
+              {(["all", ...PURCHASE_PAYERS] as PayerFilter[]).map((value) => {
+                const active = payerFilter === value;
+                const label = value === "all" ? "全员" : PAYER_LABELS[value];
+                return (
+                  <button
+                    key={value}
+                    type="button"
+                    aria-pressed={active}
+                    data-testid={`ledger-filter-payer-${value}`}
+                    onClick={() => setPayerFilter(value)}
+                    className={`min-h-11 min-w-[44px] whitespace-nowrap rounded-full px-3 text-xs font-semibold transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0071e3] ${
+                      active
+                        ? value === "long"
+                          ? "bg-[#0f766e] text-white"
+                          : "bg-[#101014] text-white"
+                        : "text-[#3f3f46] hover:text-[#1d1d1f]"
+                    }`}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
         </div>
+
+        {filtering && (
+          <p className="px-1 text-xs tabular-nums text-[#52525b]">
+            筛选结果 {visibleBundles.length} 笔 · 合计 {fmtYen(visibleTotal)}
+          </p>
+        )}
       </div>
 
       {bundlesLoading && bundles.length === 0 ? (
@@ -870,87 +932,76 @@ export function PurchaseRecordsPanel<
         <EmptyState
           art="receipt"
           title="暂无购买记录"
-          description="登记商品或路费、邮费等成本后，会按类别分开展示在这里。"
+          description="登记商品或路费、邮费等成本后，会按月份流水展示在这里。"
         />
       ) : (
-        <div className="purchase-history-list mt-3 grid min-w-0 grid-cols-1 gap-4">
+        <div className="purchase-history-list mt-3 grid min-w-0 grid-cols-1 gap-3">
           {filtering && visibleBundles.length === 0 && (
             <p
               role="status"
               className="rounded-2xl bg-[#f4f4f5] px-4 py-6 text-center text-sm text-[#52525b]"
             >
-              已载入的记录里没有符合的。换个关键词，或加载更多后再筛。
+              当前条件下没有记录。换个筛选条件或关键词试试。
             </p>
           )}
 
-          {ledgerFilter === "all" ? (
-            <>
-              {goodsBundles.length > 0 && (
-                <section
-                  aria-labelledby="ledger-section-goods"
-                  data-ledger-section="goods"
-                  className="grid min-w-0 grid-cols-1 gap-3"
-                >
-                  <div className="flex items-baseline justify-between gap-2 border-b border-black/[0.08] pb-2">
-                    <h3
-                      id="ledger-section-goods"
-                      className="whitespace-nowrap text-sm font-bold text-[#1d1d1f]"
-                    >
-                      商品采购 · {goodsBundles.length} 笔
-                    </h3>
-                    <span className="whitespace-nowrap font-mono text-xs font-semibold tabular-nums text-[#52525b]">
-                      小计 {fmtYen(goodsSubtotal)}
-                    </span>
-                  </div>
-                  {renderMonthGroups(goodsBundles)}
-                </section>
-              )}
-
-              {costBundles.length > 0 && (
-                <section
-                  aria-labelledby="ledger-section-cost"
-                  data-ledger-section="cost"
-                  className={`grid min-w-0 grid-cols-1 gap-3 ${
-                    goodsBundles.length > 0
-                      ? "border-t border-black/[0.08] pt-4"
-                      : ""
-                  }`}
-                >
-                  <div className="flex items-baseline justify-between gap-2 border-b border-black/[0.08] pb-2">
-                    <h3
-                      id="ledger-section-cost"
-                      className="whitespace-nowrap text-sm font-bold text-[#1d1d1f]"
-                    >
-                      路费与运营成本 · {costBundles.length} 笔
-                    </h3>
-                    <span className="whitespace-nowrap font-mono text-xs font-semibold tabular-nums text-[#52525b]">
-                      小计 {fmtYen(costSubtotal)}
-                    </span>
-                  </div>
-                  {renderMonthGroups(costBundles)}
-                </section>
-              )}
-            </>
-          ) : (
-            renderMonthGroups(visibleBundles)
-          )}
+          {groupBundlesByMonth(visibleBundles).map((group) => (
+            <section
+              key={group.key}
+              aria-label={group.label}
+              className="grid min-w-0 grid-cols-1 gap-1.5"
+            >
+              <div className="flex items-baseline justify-between gap-3 px-1 pt-1">
+                <h3 className="whitespace-nowrap text-xs font-bold text-[#1d1d1f]">
+                  {group.label}
+                </h3>
+                <span className="whitespace-nowrap font-mono text-xs font-semibold tabular-nums text-[#52525b]">
+                  小计 {fmtYen(group.subtotal)}
+                </span>
+              </div>
+              <div className="min-w-0 overflow-hidden rounded-[18px] border border-black/[0.07] bg-white divide-y divide-black/[0.06]">
+                {group.bundles.map(renderLedgerRow)}
+              </div>
+            </section>
+          ))}
 
           {standalonePurchases.length > 0 && (
-            <article className="purchase-history-card min-w-0 w-full rounded-2xl bg-white p-3 shadow-sm ring-1 ring-ink/5">
-              <div className="flex items-center justify-between gap-3">
-                <h3 className="text-sm font-bold text-[#1d1d1f]">
+            <section className="grid min-w-0 gap-1.5">
+              <div className="flex items-baseline justify-between gap-3 px-1 pt-1">
+                <h3 className="text-xs font-bold text-[#1d1d1f]">
                   旧版单件记录
                 </h3>
-                <strong className="font-mono text-sm tabular-nums text-[#52525b]">
-                  {fmtYen(standaloneTotal)}
-                </strong>
+                <span className="font-mono text-xs font-semibold tabular-nums text-[#52525b]">
+                  小计 {fmtYen(standaloneTotal)}
+                </span>
               </div>
-              <div className="mt-2">
-                {standalonePurchases.map((purchase) =>
-                  renderPurchaseRow(purchase),
-                )}
+              <div className="min-w-0 overflow-hidden rounded-[18px] border border-black/[0.07] bg-white divide-y divide-black/[0.06]">
+                {standalonePurchases.map((purchase) => {
+                  const title = itemDisplayTitle(purchase.item, "zh");
+                  return (
+                    <button
+                      key={purchase.id}
+                      type="button"
+                      onClick={() => onOpenItem(purchase.item)}
+                      className="flex min-h-[60px] w-full items-center justify-between gap-3 px-3 py-2.5 text-left hover:bg-[#f4f4f5]/60"
+                    >
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-[14px] font-semibold text-[#1d1d1f]">
+                          {title}
+                        </span>
+                        <span className="mt-0.5 block text-[11px] text-[#52525b]">
+                          {fmtShortDate(purchase.purchasedAt)} ·{" "}
+                          {displayPlatformLabel(purchase)}
+                        </span>
+                      </span>
+                      <strong className="shrink-0 font-mono text-[15px] font-bold tabular-nums text-[#1d1d1f]">
+                        {fmtYen(purchase.purchaseAmount)}
+                      </strong>
+                    </button>
+                  );
+                })}
               </div>
-            </article>
+            </section>
           )}
 
           {bundlePage < bundlePageCount && (

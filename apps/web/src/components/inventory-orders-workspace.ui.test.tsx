@@ -277,6 +277,56 @@ describe("InventoryOrdersWorkspace", () => {
     expect(host.textContent).toContain("已实现利润");
   });
 
+  it("filters out operating-cost entries (transport/postage/other-cost) so costs never appear as sellable inventory", async () => {
+    fetchMock.mockImplementation(() =>
+      Promise.resolve(
+        Response.json({
+          orders: [
+            order,
+            {
+              ...order,
+              id: "cost-1",
+              orderNumber: "ORD-COST0001",
+              name: "秋叶原往返电车费",
+              platform: "交通费",
+              purchaseCost: 628,
+              initialQuantity: 1,
+              remainingQuantity: 1,
+              soldQuantity: 0,
+              totalSales: 0,
+              status: "in_stock",
+              statusLabel: "在库",
+            },
+            {
+              ...order,
+              id: "cost-2",
+              orderNumber: "ORD-COST0002",
+              name: "行李箱托运",
+              platform: "邮费",
+              purchaseCost: 14_160,
+              initialQuantity: 1,
+              remainingQuantity: 1,
+              soldQuantity: 0,
+              totalSales: 0,
+              status: "in_stock",
+              statusLabel: "在库",
+            },
+          ],
+          total: 3,
+          totals: { purchaseCostYen: 24_788, totalSalesYen: 5_000 },
+        }),
+      ),
+    );
+
+    await renderWorkspace();
+
+    expect(host.querySelectorAll(".inventory-order-card")).toHaveLength(1);
+    expect(host.textContent).toContain("DX 腰带批次");
+    expect(host.textContent).not.toContain("秋叶原往返电车费");
+    expect(host.textContent).not.toContain("行李箱托运");
+    expect(host.querySelector("h2")?.textContent).toContain("库存订单 1 批");
+  });
+
   it("opens the unified registration form instead of a standalone create sheet", async () => {
     await renderWorkspace();
 

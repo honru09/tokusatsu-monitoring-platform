@@ -26,7 +26,8 @@ function registrationHarness() {
       quantityEst: 2,
       titleRaw: `商品 ${id}`,
       titleZh: `商品 ${id}`,
-      source: { displayName: "Mercari" },
+      sourceData: null,
+      source: { key: "mercari", displayName: "Mercari" },
       images: [] as { url: string }[],
       purchaseRecord: null,
     });
@@ -76,7 +77,8 @@ function registrationHarness() {
           productId: null,
           titleZh: data.titleZh,
           titleRaw: data.titleRaw,
-          source: { displayName: "站外购买" },
+          sourceData: data.sourceData ?? null,
+          source: { key: "manual_purchase", displayName: "站外购买" },
           images: [] as { url: string }[],
           purchaseRecord: null,
           ...data,
@@ -359,11 +361,11 @@ describe("unified purchase registration", () => {
     expect(orders[0]!.initialQuantity).toBe(2);
   });
 
-  it("persists cost-entry platform into item sourceData and inventoryOrder for finance classification", async () => {
+  it("persists cost-entry platform into item sourceData and skips creating a sellable inventoryOrder", async () => {
     const harness = registrationHarness();
     const service = new ItemsService(harness.prisma as never);
 
-    await service.createPurchaseBundle({
+    const result = await service.createPurchaseBundle({
       pricingMode: "per_item",
       members: [
         {
@@ -374,6 +376,7 @@ describe("unified purchase registration", () => {
         },
       ],
       platform: "交通费",
+      payer: "long",
       ...actorReason,
     } as never);
 
@@ -385,8 +388,10 @@ describe("unified purchase registration", () => {
         }),
       }),
     );
+    expect(result.bundle.payer).toBe("long");
+    // Operating costs must never create a sellable inventory order.
     const orders = [...harness.inventoryOrders.values()];
-    expect(orders[0]!.platform).toBe("交通费");
+    expect(orders).toHaveLength(0);
   });
 
   it("rejects an off-catalog member without a title", async () => {

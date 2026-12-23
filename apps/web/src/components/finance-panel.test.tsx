@@ -65,7 +65,7 @@ describe("FinancePanel", () => {
     expect(host.textContent).toContain("收入 − 总投入");
   });
 
-  it("renders the 4-category cost breakdown strip when returned by the summary endpoint", async () => {
+  it("renders the 4-category cost breakdown and wang/long payer split when returned by the summary endpoint", async () => {
     fetchMock.mockResolvedValue(
       response({
         totalCostYen: 20_000,
@@ -73,6 +73,8 @@ describe("FinancePanel", () => {
         transportCostYen: 628,
         postageCostYen: 1_430,
         otherCostYen: 942,
+        wangCostYen: 17_628,
+        longCostYen: 2_372,
         totalIncomeYen: 30_000,
         netProfitYen: 10_000,
       }),
@@ -86,6 +88,10 @@ describe("FinancePanel", () => {
     expect(strip?.textContent).toContain("路费 ¥628");
     expect(strip?.textContent).toContain("邮费 ¥1,430");
     expect(strip?.textContent).toContain("其他 ¥942");
+    const payerRow = host.querySelector('[data-testid="finance-payer-split"]');
+    expect(payerRow).not.toBeNull();
+    expect(payerRow?.textContent).toContain("王支出 ¥17,628");
+    expect(payerRow?.textContent).toContain("龙支出 ¥2,372");
   });
 
   it("steps the figure size down starting at 9 glyphs for long and 11 for xlong", async () => {

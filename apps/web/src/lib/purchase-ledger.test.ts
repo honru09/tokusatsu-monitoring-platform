@@ -3,18 +3,19 @@ import {
   LEDGER_CATEGORY_PLATFORM_CANONICAL,
   bundleAnomaly,
   bundleMatchesFilter,
+  bundleMatchesPayer,
   bundleMatchesQuery,
   bundlePrimaryCategory,
-  categorySubtotals,
   classifyPlatform,
   effectivePurchasePlatform,
   groupBundlesByMonth,
+  isExplicitCostPlatform,
   isPureCostBundle,
   ledgerCategory,
-  ledgerCostShares,
   ledgerMonthKey,
-  splitBundlesByKind,
+  normalizePurchasePayer,
   summarizeLedgerCosts,
+  summarizeLedgerCostsByPayer,
 } from "./purchase-ledger";
 
 const row = (
@@ -47,9 +48,11 @@ const bundle = (
   purchases: ReturnType<typeof row>[],
   note?: string,
   inventoryOrderPlatform?: string | null,
+  payer?: string | null,
 ) => ({
   id,
   totalPurchaseAmount: total,
+  ...(payer !== undefined ? { payer } : {}),
   purchasedAt,
   note: note ?? null,
   inventoryOrder:
@@ -95,7 +98,12 @@ describe("classifyPlatform", () => {
     expect(classifyPlatform("POSTAGE")).toBe("shipping");
     expect(classifyPlatform("Shipping")).toBe("shipping");
     expect(classifyPlatform("EMS")).toBe("shipping");
+    expect(classifyPlatform("行李托运")).toBe("shipping");
     expect(classifyPlatform("送料")).toBe("shipping");
+    expect(isExplicitCostPlatform("交通费")).toBe(true);
+    expect(isExplicitCostPlatform("邮费")).toBe(true);
+    expect(isExplicitCostPlatform("Mercari")).toBe(false);
+    expect(isExplicitCostPlatform(null)).toBe(false);
   });
 
   it("classifies explicit other-cost labels and falls back unknown/empty platforms to other-cost", () => {
@@ -163,13 +171,25 @@ describe("ledgerCategory & effectivePurchasePlatform", () => {
   });
 });
 
-describe("summarizeLedgerCosts & ledgerCostShares", () => {
+describe("summarizeLedgerCosts & summarizeLedgerCostsByPayer", () => {
   it("breaks down total into goods, transport, postage, and other-cost with exact reconciliation", () => {
     const bundles = [
-      bundle("g1", 12_000, "2026-12-20T05:00:00Z", [
-        row(0, "mercari", "Mercari", "腰带A", undefined, { amountAllocated: false }),
-        row(0, "mercari", "Mercari", "腰带B", undefined, { amountAllocated: false }),
-      ]),
+      bundle(
+        "g1",
+        12_000,
+        "2026-12-20T05:00:00Z",
+        [
+          row(0, "mercari", "Mercari", "腰带A", undefined, {
+            amountAllocated: false,
+          }),
+          row(0, "mercari", "Mercari", "腰带B", undefined, {
+            amountAllocated: false,
+          }),
+        ],
+        undefined,
+        undefined,
+        "wang",
+      ),
       bundle("m1", 5_628, "2026-12-20T06:00:00Z", [
         row(5_000, "jimoty", "ジモティー", "面交三件"),
         row(628, "manual_purchase", "站外购买", "往返电车", undefined, {
@@ -183,10 +203,17 @@ describe("summarizeLedgerCosts & ledgerCostShares", () => {
         [row(1_430, "manual_purchase", "站外购买", "寄送邮费")],
         undefined,
         "邮费",
+        "long",
       ),
-      bundle("o1", 942, "2026-12-18T06:00:00Z", [
-        row(942, "custom_misc", "未知渠道", "包装气泡膜"),
-      ]),
+      bundle(
+        "o1",
+        942,
+        "2026-12-18T06:00:00Z",
+        [row(942, "custom_misc", "未知渠道", "包装气泡膜")],
+        undefined,
+        undefined,
+        "long",
+      ),
     ];
 
     const summary = summarizeLedgerCosts(bundles);
@@ -204,26 +231,40 @@ describe("summarizeLedgerCosts & ledgerCostShares", () => {
         summary.otherCostYen,
     ).toBe(summary.totalCostYen);
 
-    const shares = ledgerCostShares(summary);
-    expect(shares.map((s) => [s.category, s.amountYen, s.shareLabel])).toEqual([
-      ["goods", 17_000, "85%"],
-      ["transport", 628, "3.1%"],
-      ["shipping", 1_430, "7.2%"],
-      ["other-cost", 942, "4.7%"],
-    ]);
+    const byPayer = summarizeLedgerCostsByPayer(bundles);
+    expect(byPayer.wangCostYen).toBe(17_628);
+    expect(byPayer.longCostYen).toBe(2_372);
+    expect(byPayer.wang).toEqual({
+      goods: 17_000,
+      transport: 628,
+      postage: 0,
+      other: 0,
+      total: 17_628,
+    });
+    expect(byPayer.long).toEqual({
+      goods: 0,
+      transport: 0,
+      postage: 1_430,
+      other: 942,
+      total: 2_372,
+    });
+    expect(byPayer.wangCostYen + byPayer.longCostYen).toBe(byPayer.totalCostYen);
   });
 
-  it("handles zero total cleanly without NaN shares", () => {
-    const summary = summarizeLedgerCosts([]);
+  it("handles empty list cleanly and normalizes unknown payer to wang", () => {
+    const summary = summarizeLedgerCostsByPayer([]);
     expect(summary.totalCostYen).toBe(0);
-    expect(ledgerCostShares(summary).every((s) => s.shareLabel === "0%")).toBe(
-      true,
-    );
+    expect(summary.wangCostYen).toBe(0);
+    expect(summary.longCostYen).toBe(0);
+    expect(normalizePurchasePayer("long")).toBe("long");
+    expect(normalizePurchasePayer("wang")).toBe("wang");
+    expect(normalizePurchasePayer(null)).toBe("wang");
+    expect(normalizePurchasePayer("other")).toBe("wang");
   });
 });
 
-describe("splitBundlesByKind", () => {
-  it("separates pure cost bundles from goods/mixed bundles", () => {
+describe("isPureCostBundle & bundlePrimaryCategory", () => {
+  it("distinguishes pure cost bundles from goods/mixed bundles", () => {
     const goodsOnly = bundle("g", 5000, "2026-12-20T05:00:00Z", [
       row(5000, "jimoty", "ジモティー"),
     ]);
@@ -239,10 +280,6 @@ describe("splitBundlesByKind", () => {
     expect(isPureCostBundle(mixed)).toBe(false);
     expect(isPureCostBundle(pureCost)).toBe(true);
     expect(bundlePrimaryCategory(pureCost)).toBe("transport");
-
-    const split = splitBundlesByKind([goodsOnly, mixed, pureCost]);
-    expect(split.goodsBundles.map((b) => b.id)).toEqual(["g", "m"]);
-    expect(split.costBundles.map((b) => b.id)).toEqual(["c"]);
   });
 });
 
@@ -315,21 +352,27 @@ describe("filters and search", () => {
     expect(bundleMatchesQuery(bundles[2], "清零")).toBe(true);
     expect(bundleMatchesQuery(bundles[0], "  ")).toBe(true);
   });
+  it("filters by payer and searches by payer label", () => {
+    const longBundle = bundle(
+      "l",
+      14_160,
+      "2026-12-21T00:00:00Z",
+      [row(14_160, "邮费", "邮费", "行李托运")],
+      undefined,
+      undefined,
+      "long",
+    );
+    expect(bundleMatchesPayer(bundles[0], "all")).toBe(true);
+    expect(bundleMatchesPayer(bundles[0], "wang")).toBe(true);
+    expect(bundleMatchesPayer(bundles[0], "long")).toBe(false);
+    expect(bundleMatchesPayer(longBundle, "long")).toBe(true);
+    expect(bundleMatchesPayer(longBundle, "wang")).toBe(false);
+    expect(bundleMatchesQuery(longBundle, "龙")).toBe(true);
+    expect(bundleMatchesQuery(bundles[0], "龙")).toBe(false);
+  });
 });
 
-describe("subtotals and month grouping", () => {
-  it("sums per category", () => {
-    const subtotals = categorySubtotals([
-      bundle("a", 5628, "2026-12-20T05:00:00Z", [
-        row(5000, "jimoty", "ジモティー"),
-        row(628, "交通费", "交通费"),
-      ]),
-    ]);
-    expect(subtotals).toEqual([
-      { category: "goods", total: 5000, count: 1 },
-      { category: "transport", total: 628, count: 1 },
-    ]);
-  });
+describe("month grouping", () => {
   it("groups by JST month, newest first, with subtotals", () => {
     // 2026-11-30T16:30Z is 2026-12-01 01:30 in Tokyo.
     expect(ledgerMonthKey("2026-11-30T16:30:00Z")).toBe("2026-12");

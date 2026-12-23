@@ -1,5 +1,11 @@
 import "reflect-metadata";
+import { plainToInstance } from "class-transformer";
+import { validate } from "class-validator";
 import { describe, expect, it, vi } from "vitest";
+import {
+  CreatePurchaseBundleDto,
+  UpdatePurchaseBundleDto,
+} from "./items.dto.js";
 import { ItemsService } from "./items.service.js";
 
 type BundleState = {
@@ -7,6 +13,7 @@ type BundleState = {
   pricingMode: "per_item" | "bundle_total";
   totalPurchaseAmount: number;
   currency: string;
+  payer: string;
   purchasedAt: Date;
   note: string | null;
   archivedAt: Date | null;
@@ -42,6 +49,7 @@ function purchaseHarness() {
       pricingMode: "per_item",
       totalPurchaseAmount: amount,
       currency: "JPY",
+      payer: "wang",
       purchasedAt: now,
       note: null,
       archivedAt: null,
@@ -85,7 +93,8 @@ function purchaseHarness() {
         quantityEst: 1,
         titleRaw: `商品 ${suffix}`,
         titleZh: `商品 ${suffix}`,
-        source: { displayName: "Mercari" },
+        sourceData: null,
+        source: { key: "mercari", displayName: "Mercari" },
         images: [] as { url: string }[],
         purchaseRecord: {
           ...purchase,
@@ -127,6 +136,7 @@ function purchaseHarness() {
             (data.pricingMode as BundleState["pricingMode"]) ?? "per_item",
           totalPurchaseAmount: data.totalPurchaseAmount as number,
           currency: "JPY",
+          payer: (data.payer as string | undefined) ?? "wang",
           purchasedAt: (data.purchasedAt as Date) ?? now,
           note: (data.note as string | null | undefined) ?? null,
           archivedAt: null,
@@ -165,6 +175,7 @@ function purchaseHarness() {
             bundle.purchasedAt = data.purchasedAt;
           if ("note" in data)
             bundle.note = (data.note as string | null) ?? null;
+          if (typeof data.payer === "string") bundle.payer = data.payer;
           if (data.archivedAt instanceof Date)
             bundle.archivedAt = data.archivedAt;
           if (
@@ -430,5 +441,74 @@ describe("ItemsService purchase bundle membership", () => {
       soldQuantity: 1,
       totalSales: 500,
     });
+  });
+
+  it("defaults payer to wang on create, accepts long, and updates payer via PATCH with expectedVersion and audit", async () => {
+    const harness = purchaseHarness();
+    const service = new ItemsService(harness.prisma as never);
+
+    const created = await service.createPurchaseBundle({
+      pricingMode: "per_item",
+      members: [{ itemId: "item-a", amountYen: 400 }],
+      payer: "long",
+      actor: "operator-p",
+      reason: "龙垫付登记",
+    });
+    expect(created.bundle.payer).toBe("long");
+    expect(harness.audits.at(-1)?.afterData).toMatchObject({ payer: "long" });
+
+    // PATCH bundle-b from default wang -> long using expectedVersion
+    const patched = await service.updatePurchaseBundle("bundle-b", {
+      expectedVersion: 1,
+      payer: "long",
+      actor: "operator-p",
+      reason: "行李托运归龙支出",
+    });
+    expect(patched.bundle.payer).toBe("long");
+    expect(patched.bundle.version).toBe(2);
+    const patchAudit = harness.audits.at(-1)!;
+    expect(patchAudit.eventType).toBe("updated");
+    expect(patchAudit.beforeData).toMatchObject({ payer: "wang" });
+    expect(patchAudit.afterData).toMatchObject({ payer: "long" });
+
+    // Stale expectedVersion must be rejected
+    await expect(
+      service.updatePurchaseBundle("bundle-b", {
+        expectedVersion: 1,
+        payer: "wang",
+        actor: "operator-p",
+        reason: "过期版本写入",
+      }),
+    ).rejects.toMatchObject({ status: 409 });
+  });
+
+  it("validates payer DTO values strictly to wang | long", async () => {
+    const validCreate = plainToInstance(CreatePurchaseBundleDto, {
+      pricingMode: "per_item",
+      members: [{ title: "托运费", amountYen: 14_160 }],
+      payer: "long",
+      actor: "operator",
+      reason: "托运",
+    });
+    expect(await validate(validCreate)).toHaveLength(0);
+
+    const invalidCreate = plainToInstance(CreatePurchaseBundleDto, {
+      pricingMode: "per_item",
+      members: [{ title: "托运费", amountYen: 14_160 }],
+      payer: "someone_else",
+      actor: "operator",
+      reason: "托运",
+    });
+    const createErrors = await validate(invalidCreate);
+    expect(createErrors.some((error) => error.property === "payer")).toBe(true);
+
+    const invalidPatch = plainToInstance(UpdatePurchaseBundleDto, {
+      expectedVersion: 1,
+      payer: "invalid",
+      actor: "operator",
+      reason: "改支出人",
+    });
+    const patchErrors = await validate(invalidPatch);
+    expect(patchErrors.some((error) => error.property === "payer")).toBe(true);
   });
 });

@@ -10,8 +10,12 @@ import { TERMS } from "../lib/terms";
 import {
   LEDGER_CATEGORY_LABELS,
   LEDGER_CATEGORY_PLATFORM_CANONICAL,
+  PAYER_LABELS,
+  PURCHASE_PAYERS,
   classifyPlatform,
+  normalizePurchasePayer,
   type LedgerCategory,
+  type PurchasePayer,
 } from "../lib/purchase-ledger";
 import { SafeItemImage } from "./item-image";
 import transactionStyles from "./transaction-feedback.module.css";
@@ -64,6 +68,7 @@ export type PurchaseRegistrationBundle = {
   id: string;
   pricingMode: "per_item" | "bundle_total";
   totalPurchaseAmount: number;
+  payer?: PurchasePayer | string | null;
   purchasedAt: string;
   note?: string | null;
   version: number;
@@ -278,6 +283,9 @@ export function PurchaseRegistrationForm({
   const [purchasedAt, setPurchasedAt] = useState(
     (bundle?.purchasedAt ?? new Date().toISOString()).slice(0, 10),
   );
+  const [payer, setPayer] = useState<PurchasePayer>(() =>
+    normalizePurchasePayer(bundle?.payer),
+  );
   const [note, setNote] = useState(bundle?.note ?? "");
   const [sourceLabel, setSourceLabel] = useState(platform ?? "");
   const [reason, setReason] = useState("");
@@ -345,6 +353,7 @@ export function PurchaseRegistrationForm({
               },
             ],
             totalPurchaseAmountYen: parsedAmount,
+            payer,
             purchasedAt: new Date(`${purchasedAt}T12:00:00+09:00`).toISOString(),
             note: note.trim() || null,
             platform: canonicalPlatform,
@@ -431,7 +440,7 @@ export function PurchaseRegistrationForm({
       return;
     }
     if (editing && !reason.trim()) {
-      setMessage("修改价格或成员时需要填写变更原因");
+      setMessage("修改购买记录时需要填写变更原因");
       return;
     }
     savingRef.current = true;
@@ -448,6 +457,7 @@ export function PurchaseRegistrationForm({
             pricingMode,
             members,
             totalPurchaseAmountYen: totalValue,
+            payer,
             purchasedAt: new Date(
               `${purchasedAt}T12:00:00+09:00`,
             ).toISOString(),
@@ -583,6 +593,37 @@ export function PurchaseRegistrationForm({
             })}
           </div>
         )}
+
+        <div className="mt-3 grid gap-1">
+          <span className="text-xs font-semibold text-[#3f3f46]">支出人</span>
+          <div
+            className="grid grid-cols-2 gap-1.5 rounded-xl bg-black/[0.06] p-1"
+            role="group"
+            aria-label="选择支出人"
+          >
+            {PURCHASE_PAYERS.map((option) => {
+              const active = payer === option;
+              return (
+                <button
+                  key={option}
+                  type="button"
+                  aria-pressed={active}
+                  data-testid={`registration-payer-${option}`}
+                  onClick={() => setPayer(option)}
+                  className={`min-h-11 whitespace-nowrap rounded-lg px-3 text-xs font-semibold transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0071e3] ${
+                    active
+                      ? option === "long"
+                        ? "bg-[#0f766e] text-white shadow-sm"
+                        : "bg-[#101014] text-white shadow-sm"
+                      : "text-[#3f3f46] hover:bg-white/70"
+                  }`}
+                >
+                  {PAYER_LABELS[option]}的支出
+                </button>
+              );
+            })}
+          </div>
+        </div>
 
         {isCostMode && activeCostOption ? (
           <div className="mt-3 grid gap-3" data-testid="cost-registration-fields">
@@ -889,7 +930,7 @@ export function PurchaseRegistrationForm({
                   value={reason}
                   maxLength={1000}
                   onChange={(event) => setReason(event.target.value)}
-                  placeholder="例如：补录实际付款金额"
+                  placeholder="例如：更正支出人或补录实际付款金额"
                   className="min-h-11 rounded-xl border border-ink/10 bg-white px-3 text-sm text-ink"
                 />
               </label>
