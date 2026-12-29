@@ -901,6 +901,39 @@ describe("translationOutputTokenBudget", () => {
       ]),
     ).toBeGreaterThanOrEqual(2_000);
     expect(translationOutputTokenBudget(["長文".repeat(4_000)])).toBe(6_000);
+    expect(
+      translationOutputTokenBudget(Array.from({ length: 60 }, (_, i) => `仮面ライダー ${i}`)),
+    ).toBe(16_384);
+  });
+
+  it("auto-splits large translation batches on JSON truncation and reuses succeeded halves", async () => {
+    const execute = vi.fn(
+      async (_op: string, input: { messages: Array<{ content: string }> }) => {
+        const parsed = JSON.parse(input.messages[1]!.content) as { texts: string[] };
+        if (parsed.texts.length > 2) {
+          throw new Error("INVALID_JSON");
+        }
+        return {
+          model: "deepseek-v4.1-flash",
+          cached: false,
+          data: { translations: parsed.texts.map((t) => `中文:${t}`) },
+        };
+      },
+    );
+    const service = new AnalysisService(
+      {} as never,
+      { configured: () => true, executeJson: vi.fn() } as never,
+      { execute } as never,
+    );
+
+    const res = await service.translate({
+      texts: ["A", "B", "C", "D"],
+    });
+    expect(res).toMatchObject({
+      translations: ["中文:A", "中文:B", "中文:C", "中文:D"],
+      splits: 1,
+    });
+    expect(execute).toHaveBeenCalledTimes(3);
   });
 });
 

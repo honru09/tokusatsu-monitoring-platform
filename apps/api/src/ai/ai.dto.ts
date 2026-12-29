@@ -88,12 +88,35 @@ export class AssistantChatDto {
   history?: AssistantChatMessageDto[];
 }
 
+export class InternalFillerRunDto {
+  @IsOptional()
+  @IsIn([
+    "auto",
+    "backfill",
+    "deep_analysis",
+    "duplicate_detection",
+    "market_content",
+  ])
+  kind?:
+    | "auto"
+    | "backfill"
+    | "deep_analysis"
+    | "duplicate_detection"
+    | "market_content";
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(4)
+  maxBatches?: number;
+}
+
 export class InternalAiMessageDto {
   @IsIn(["system", "user", "assistant"])
   role!: "system" | "user" | "assistant";
 
   @IsString()
-  @Length(1, 50_000)
+  @Length(1, 180_000)
   content!: string;
 }
 

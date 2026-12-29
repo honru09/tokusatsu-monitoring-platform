@@ -1,0 +1,159 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  aiFillerPauseState,
+  processAiFiller,
+  resetAiFillerPauseForTests,
+} from "./ai-filler.processor.js";
+
+afterEach(() => {
+  resetAiFillerPauseForTests();
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+});
+
+describe("ai-filler worker processor", () => {
+  it("skips when AI_FILLER_ENABLED is false or free background automation is off", async () => {
+    vi.stubEnv("BACKGROUND_AI_FREE_AUTOMATION_ENABLED", "true");
+    vi.stubEnv("AI_FILLER_ENABLED", "false");
+    const fetcher = vi.fn();
+
+    await expect(processAiFiller({ fetcher })).resolves.toEqual({
+      skipped: "ai_filler_disabled",
+    });
+    expect(fetcher).not.toHaveBeenCalled();
+
+    vi.stubEnv("AI_FILLER_ENABLED", "true");
+    vi.stubEnv("BACKGROUND_AI_FREE_AUTOMATION_ENABLED", "false");
+    vi.stubEnv("BACKGROUND_AI_PAID_AUTOMATION_ENABLED", "false");
+    await expect(processAiFiller({ fetcher })).resolves.toEqual({
+      skipped: "ai_filler_disabled",
+    });
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it("executes filler cycle against internal API endpoint and reports progress", async () => {
+    vi.stubEnv("BACKGROUND_AI_FREE_AUTOMATION_ENABLED", "true");
+    vi.stubEnv("AI_FILLER_ENABLED", "true");
+    vi.stubEnv("AI_INTERNAL_TOKEN", "secret-token");
+    vi.stubEnv("API_INTERNAL_URL", "http://api:3001");
+
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(
+      Response.json({
+        kind: "auto",
+        executedKind: "backfill",
+        quotaState: "normal",
+        processed: 24,
+        failed: 0,
+        splits: 0,
+        requests: 1,
+        interrupted: false,
+      }),
+    );
+
+    const res = await processAiFiller({ fetcher });
+    expect(res).toMatchObject({
+      executedKind: "backfill",
+      processed: 24,
+      quotaState: "normal",
+    });
+    expect(fetcher).toHaveBeenCalledWith(
+      "http://api:3001/ai/internal/filler/run",
+      expect.objectContaining({
+        method: "POST",
+        headers: expect.objectContaining({
+          "x-ai-internal-token": "secret-token",
+        }),
+      }),
+    );
+  });
+
+  it("pauses until UTC midnight reset when 95% stop is returned and auto-resumes afterwards", async () => {
+    vi.stubEnv("BACKGROUND_AI_FREE_AUTOMATION_ENABLED", "true");
+    vi.stubEnv("AI_FILLER_ENABLED", "true");
+    vi.stubEnv("AI_INTERNAL_TOKEN", "secret-token");
+    vi.stubEnv("API_INTERNAL_URL", "http://api:3001");
+
+    let now = Date.parse("2026-12-29T23:50:00.000Z");
+    const resetIso = "2026-12-30T00:00:00.000Z";
+    const fetcher = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        Response.json({
+          kind: "auto",
+          stopped: true,
+          skipped: "quota_95_stopped",
+          quotaState: "stopped",
+          quotaResetAt: resetIso,
+          processed: 0,
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          kind: "auto",
+          executedKind: "deep_analysis",
+          quotaState: "normal",
+          processed: 28,
+        }),
+      );
+
+    const stopped = await processAiFiller({ fetcher, now: () => now });
+    expect(stopped).toMatchObject({
+      stopped: true,
+      deferred: true,
+    });
+    expect(aiFillerPauseState(now)?.reason).toBe("quota_95_stopped");
+
+    // Still before UTC midnight: does not hit API again
+    now = Date.parse("2026-12-29T23:55:00.000Z");
+    const stillPaused = await processAiFiller({ fetcher, now: () => now });
+    expect(stillPaused).toMatchObject({
+      skipped: "quota_95_stopped",
+      deferred: true,
+    });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+
+    // Past UTC midnight (+5s buffer): automatically resumes!
+    now = Date.parse("2026-12-30T00:00:10.000Z");
+    const resumed = await processAiFiller({ fetcher, now: () => now });
+    expect(resumed).toMatchObject({
+      executedKind: "deep_analysis",
+      processed: 28,
+      quotaState: "normal",
+    });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it("applies gentle pacing when gateway reports 80% degraded state", async () => {
+    vi.stubEnv("BACKGROUND_AI_FREE_AUTOMATION_ENABLED", "true");
+    vi.stubEnv("AI_FILLER_ENABLED", "true");
+    vi.stubEnv("AI_INTERNAL_TOKEN", "secret-token");
+    vi.stubEnv("API_INTERNAL_URL", "http://api:3001");
+
+    let now = Date.parse("2026-12-29T18:00:00.000Z");
+    const fetcher = vi.fn<typeof fetch>().mockImplementation(async () =>
+      Response.json({
+        kind: "auto",
+        executedKind: "deep_analysis",
+        quotaState: "degraded",
+        processed: 28,
+      }),
+    );
+
+    await processAiFiller({ fetcher, now: () => now });
+    expect(aiFillerPauseState(now)?.reason).toBe("quota_80_degraded_pacing");
+
+    // 5 seconds later: paced
+    now += 5_000;
+    const paced = await processAiFiller({ fetcher, now: () => now });
+    expect(paced).toMatchObject({
+      skipped: "quota_80_degraded_pacing",
+      deferred: true,
+    });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+
+    // 21 seconds later: allowed again
+    now += 16_000;
+    await processAiFiller({ fetcher, now: () => now });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+});

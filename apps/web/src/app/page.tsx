@@ -2431,7 +2431,16 @@ function DetailDrawer({
               </dl>
             </DetailDisclosure>
             {!showOriginal && purchaseAnalysis.length > 0 && (
-              <DetailDisclosure title="AI 解读">
+              <DetailDisclosure
+                title="AI 解读"
+                summary={
+                  purchaseAnalysis.some(
+                    (field) => field.path === "ai.selling_points",
+                  )
+                    ? "含卖点与同类比价"
+                    : `${purchaseAnalysis.length} 项解读`
+                }
+              >
                 <div className="flex items-center justify-between gap-3">
                   <span className="detail-meta-label">判断反馈</span>
                   <div className="flex gap-1" aria-label="AI 判断反馈">
@@ -3193,29 +3202,66 @@ export default function Dashboard() {
         const data = (await response.json()) as {
           configured?: boolean;
           available?: boolean;
+          provider?: string;
           model?: string;
           todayTokens?: number;
           dailyTokenLimit?: number;
           remainingLocalBudget?: number;
+          projectedDailyTokens?: number;
+          quotaState?: "normal" | "degraded" | "stopped";
           expiresAt?: string | null;
+          filler?: {
+            enabled?: boolean;
+            todayFillerTokens?: number;
+            queues?: Record<
+              string,
+              { enabled?: boolean; processed?: number; total?: number; remaining?: number }
+            >;
+          };
         };
         if (cancelled) return;
-        const remaining =
-          typeof data.remainingLocalBudget === "number"
-            ? data.remainingLocalBudget
-            : 0;
+        const used = data.todayTokens ?? 0;
+        const limit = data.dailyTokenLimit ?? 0;
+        const usedPct = limit > 0 ? ((used / limit) * 100).toFixed(1) : "0.0";
+        const projected =
+          typeof data.projectedDailyTokens === "number"
+            ? data.projectedDailyTokens
+            : null;
         const expiry = data.expiresAt ? new Date(data.expiresAt) : null;
         const status = !data.configured
           ? "尚未配置"
-          : data.available
-            ? "赠送资源规则已启用"
-            : "调用已暂停";
+          : data.quotaState === "stopped"
+            ? "95% 后台已暂停（保留实时）"
+            : data.quotaState === "degraded"
+              ? "80% 后台降速中"
+              : data.available
+                ? data.provider === "megaseek"
+                  ? "运行中（UTC 0点重置）"
+                  : "赠送资源规则已启用"
+                : "调用已暂停";
+        const queues = data.filler?.queues;
+        const fillerParts = queues
+          ? [
+              queues.backfill
+                ? `回填 ${queues.backfill.processed ?? 0}/${queues.backfill.total ?? 0}`
+                : null,
+              queues.deep_analysis
+                ? `深析 ${queues.deep_analysis.processed ?? 0}/${queues.deep_analysis.total ?? 0}`
+                : null,
+              queues.duplicate_detection
+                ? `同款 ${queues.duplicate_detection.processed ?? 0}/${queues.duplicate_detection.total ?? 0}`
+                : null,
+              queues.market_content
+                ? `行情 ${queues.market_content.processed ?? 0}/${queues.market_content.total ?? 0}`
+                : null,
+            ].filter(Boolean)
+          : [];
         setSettingsAiSummary(
-          `${data.model ?? "智谱"} · ${status}；今日已用 ${(
-            data.todayTokens ?? 0
-          ).toLocaleString("zh-CN")} / ${(
-            data.dailyTokenLimit ?? 0
-          ).toLocaleString("zh-CN")} tokens · 剩余约 ${remaining.toLocaleString("zh-CN")} tokens${
+          `${data.model ?? "AI"} · ${status}；今日 ${used.toLocaleString("zh-CN")} / ${limit.toLocaleString("zh-CN")} tokens（${usedPct}%）${
+            projected != null
+              ? ` · 预计今日 ${projected.toLocaleString("zh-CN")}`
+              : ""
+          }${fillerParts.length ? ` · ${fillerParts.join(" / ")}` : ""}${
             expiry
               ? ` · 赠送包 ${new Intl.DateTimeFormat("zh-CN", {
                   month: "long",

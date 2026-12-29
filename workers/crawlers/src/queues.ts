@@ -78,6 +78,7 @@ export const detailTranslationQueue = new Queue("item-detail-translation", {
   connection,
 });
 export const aiOperationsQueue = new Queue("ai-operations", { connection });
+export const aiFillerQueue = new Queue("ai-filler", { connection });
 
 function statusRefreshDelayBudget(
   auctionEndAt: Date | null | undefined,
@@ -1448,7 +1449,35 @@ export async function scheduleJobs() {
     await Promise.all([
       titleTranslationQueue.resume(),
       detailTranslationQueue.resume(),
+      aiFillerQueue.resume(),
     ]);
+  }
+  for (const repeat of await aiFillerQueue.getRepeatableJobs()) {
+    if (
+      repeat.name === "run-ai-filler" ||
+      repeat.id?.startsWith("repeat-ai-filler")
+    )
+      await aiFillerQueue.removeRepeatableByKey(repeat.key);
+  }
+  if (
+    backgroundAiEnabled &&
+    process.env.AI_FILLER_ENABLED?.trim().toLowerCase() !== "false"
+  ) {
+    await aiFillerQueue.add(
+      "run-ai-filler",
+      {},
+      {
+        jobId: "repeat-ai-filler",
+        repeat: {
+          every: Math.max(
+            5_000,
+            Number(process.env.AI_FILLER_INTERVAL_MS ?? 8_000),
+          ),
+        },
+        removeOnComplete: 100,
+        removeOnFail: 100,
+      },
+    );
   }
   for (const repeat of await titleTranslationQueue.getRepeatableJobs()) {
     if (

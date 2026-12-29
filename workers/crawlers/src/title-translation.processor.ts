@@ -6,64 +6,24 @@ import {
   backgroundAiFetch,
 } from "./background-ai-guard.js";
 
-async function sleep(milliseconds: number) {
-  await new Promise((resolve) => setTimeout(resolve, milliseconds));
-}
-
 /**
  * The worker only talks to the backend. Provider selection, credentials,
- * retries, JSON validation, caching and audit logging belong to AI Gateway.
+ * retries, JSON validation, batch splitting, caching and audit logging belong
+ * to AI Gateway / AnalysisService.
  */
-export async function fetchWithRetry(
-  url: string,
-  init: RequestInit,
-  attempts = 3,
-  wait: (milliseconds: number) => Promise<void> = sleep,
-) {
-  let lastError: unknown;
-  for (let attempt = 1; attempt <= attempts; attempt += 1) {
-    try {
-      const response = await fetch(url, init);
-      if (
-        response.ok ||
-        (response.status >= 400 &&
-          response.status < 500 &&
-          response.status !== 429) ||
-        [429, 502, 503, 504].includes(response.status)
-      )
-        return response;
-      lastError = new Error(`AI Gateway title translation ${response.status}`);
-      await response.arrayBuffer().catch(() => undefined);
-      if (attempt < attempts) {
-        const retryAfter = Number(response.headers.get("retry-after"));
-        await wait(
-          Number.isFinite(retryAfter)
-            ? Math.max(2_000, retryAfter * 1_000)
-            : Math.min(15_000, 2_000 * 2 ** (attempt - 1)),
-        );
-      }
-    } catch (error) {
-      lastError = error;
-      if (attempt < attempts)
-        await wait(Math.min(15_000, 2_000 * 2 ** (attempt - 1)));
-    }
-  }
-  throw lastError instanceof Error ? lastError : new Error(String(lastError));
-}
-
 export async function processTitleTranslation() {
   if (!automaticBackgroundAiEnabled())
     return { skipped: "background_automation_not_authorized" } as const;
   const configuredBatchSize = Number(
-    process.env.TITLE_TRANSLATION_BATCH_SIZE ?? 30,
+    process.env.TITLE_TRANSLATION_BATCH_SIZE ?? 60,
   );
   const batchSize = Math.max(
     1,
     Math.min(
-      50,
+      100,
       Number.isFinite(configuredBatchSize)
         ? Math.floor(configuredBatchSize)
-        : 30,
+        : 60,
     ),
   );
   const items = await prisma.item.findMany({

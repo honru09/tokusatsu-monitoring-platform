@@ -20,8 +20,15 @@ import {
 } from "./zhipu.policy.js";
 import {
   AI_ROUTE_REVISION,
+  MEGASEEK_BACKGROUND_MAX_CONCURRENCY,
   MEGASEEK_BACKGROUND_RPM_LIMIT,
+  MEGASEEK_DEGRADED_BACKGROUND_MAX_CONCURRENCY,
+  MEGASEEK_DEGRADED_BACKGROUND_RPM_LIMIT,
+  MEGASEEK_HARD_RPM_LIMIT,
+  MEGASEEK_IDLE_REALTIME_RESERVE,
+  MEGASEEK_IDLE_TOTAL_RPM_LIMIT,
   MEGASEEK_MAX_CONCURRENCY,
+  MEGASEEK_REALTIME_IDLE_WINDOW_MS,
   MEGASEEK_RPM_LIMIT,
   candidatesForTask,
   isAiProvider,
@@ -186,6 +193,7 @@ type CooldownState = {
 
 type ProviderSlotWaiter = {
   priority: AiRequestPriority;
+  quotaState: GatewayQuotaState;
   timer: ReturnType<typeof setTimeout>;
   resolve: (release: () => void) => void;
   reject: (error: ModelCallError) => void;
@@ -193,37 +201,133 @@ type ProviderSlotWaiter = {
 
 type ProviderConcurrencyGate = {
   active: number;
+  activeBackground: number;
   waiters: ProviderSlotWaiter[];
 };
 
+export type GatewayQuotaState = "normal" | "degraded" | "stopped";
+
+export type GatewayTokenBucketOptions = {
+  idleBorrowEnabled?: boolean;
+  realtimeIdleWindowMs?: number;
+  idleRealtimeReserve?: number;
+  degradedBackgroundCapacity?: number;
+  hardRpmLimit?: number;
+};
+
+export function resolveDailyQuotaState(
+  todayUsed: number,
+  dailyTokenLimit: number,
+  degradeRatio: number,
+  stopRatio: number,
+): GatewayQuotaState {
+  if (dailyTokenLimit <= 0) return "stopped";
+  const ratio = todayUsed / dailyTokenLimit;
+  if (ratio >= stopRatio) return "stopped";
+  if (ratio >= degradeRatio) return "degraded";
+  return "normal";
+}
+
+export function projectDailyTokenUsage(
+  todayTokens: number,
+  now = new Date(),
+  recentHourTokens?: number,
+) {
+  const dayStartMs = Date.UTC(
+    now.getUTCFullYear(),
+    now.getUTCMonth(),
+    now.getUTCDate(),
+  );
+  const elapsedMs = Math.max(60_000, now.getTime() - dayStartMs);
+  const remainingMs = Math.max(0, 86_400_000 - elapsedMs);
+  if (
+    typeof recentHourTokens === "number" &&
+    Number.isFinite(recentHourTokens) &&
+    recentHourTokens > 0
+  ) {
+    const recentRatePerMs = recentHourTokens / 3_600_000;
+    return Math.round(todayTokens + recentRatePerMs * remainingMs);
+  }
+  return Math.round((todayTokens / elapsedMs) * 86_400_000);
+}
+
 /**
- * Dual token bucket for gateway-wide RPM pacing:
- * - Total gateway budget: 9 req/min (headroom under MegaSeek's 10 RPM limit).
- * - Background/non-realtime budget: 7 req/min max, keeping 2 req/min reserved
- *   for realtime traffic (assistant_chat, product_identification, interactive
- *   translation).
+ * Idle-aware dual token bucket + rolling-window hard-cap guard for gateway RPM pacing:
+ * - Standard mode (idleBorrowEnabled=false): total budget 9 req/min, background 7 req/min,
+ *   reserving 2 req/min for realtime traffic.
+ * - Idle-borrowing mode (idleBorrowEnabled=true, used for MegaSeek max utilization):
+ *   - Hard rolling 60s window limit is 10 req/min (matches upstream hard cap).
+ *   - Background/filler never exceeds 9 req/min in any rolling 60s window AND always
+ *     leaves `idleRealtimeReserve` (1 token + 1 rolling slot) for instant realtime dispatch.
+ *   - The moment a realtime request arrives, idle-borrowing pauses for `realtimeIdleWindowMs`
+ *     (30s) and background reverts to 7 req/min.
+ *   - At 80%..95% daily quota (`degraded`), idle-borrowing disables and background throttles
+ *     down to `degradedBackgroundCapacity` (3 req/min).
+ *   - At >=95% daily quota (`stopped`), background requests are stopped (realtime unaffected).
  */
 export class GatewayTokenBucket {
   private totalTokens: number;
   private backgroundTokens: number;
+  private degradedBackgroundTokens: number;
   private lastRefillAt: number;
+  private lastRealtimeAt = Number.NEGATIVE_INFINITY;
+  private readonly recentDispatches: Array<{
+    at: number;
+    priority: AiRequestPriority;
+  }> = [];
   private readonly totalRefillPerMs: number;
   private readonly backgroundRefillPerMs: number;
+  private readonly degradedBackgroundRefillPerMs: number;
+  readonly idleBorrowEnabled: boolean;
+  readonly realtimeIdleWindowMs: number;
+  readonly idleRealtimeReserve: number;
+  readonly degradedBackgroundCapacity: number;
+  readonly hardRpmLimit: number;
 
   constructor(
     readonly totalCapacity = MEGASEEK_RPM_LIMIT,
     readonly backgroundCapacity = MEGASEEK_BACKGROUND_RPM_LIMIT,
     readonly windowMs = 60_000,
     now = Date.now(),
+    options: GatewayTokenBucketOptions = {},
   ) {
     this.totalTokens = totalCapacity;
     this.backgroundTokens = Math.min(backgroundCapacity, totalCapacity);
+    this.degradedBackgroundCapacity = Math.max(
+      1,
+      Math.min(
+        options.degradedBackgroundCapacity ??
+          MEGASEEK_DEGRADED_BACKGROUND_RPM_LIMIT,
+        this.backgroundTokens,
+      ),
+    );
+    this.degradedBackgroundTokens = this.degradedBackgroundCapacity;
     this.lastRefillAt = now;
     this.totalRefillPerMs = totalCapacity / windowMs;
     this.backgroundRefillPerMs = this.backgroundTokens / windowMs;
+    this.degradedBackgroundRefillPerMs =
+      this.degradedBackgroundCapacity / windowMs;
+    this.idleBorrowEnabled = options.idleBorrowEnabled === true;
+    this.realtimeIdleWindowMs =
+      options.realtimeIdleWindowMs ?? MEGASEEK_REALTIME_IDLE_WINDOW_MS;
+    this.idleRealtimeReserve = Math.max(
+      0,
+      options.idleRealtimeReserve ?? MEGASEEK_IDLE_REALTIME_RESERVE,
+    );
+    this.hardRpmLimit = Math.max(
+      Math.ceil(totalCapacity),
+      Math.floor(options.hardRpmLimit ?? Math.ceil(totalCapacity)),
+    );
   }
 
-  private refill(now: number) {
+  private pruneAndRefill(now: number) {
+    const cutoff = now - this.windowMs;
+    while (
+      this.recentDispatches.length > 0 &&
+      this.recentDispatches[0]!.at <= cutoff
+    ) {
+      this.recentDispatches.shift();
+    }
     const elapsed = Math.max(0, now - this.lastRefillAt);
     if (elapsed === 0) return;
     this.totalTokens = Math.min(
@@ -234,29 +338,156 @@ export class GatewayTokenBucket {
       Math.min(this.backgroundCapacity, this.totalCapacity),
       this.backgroundTokens + elapsed * this.backgroundRefillPerMs,
     );
+    this.degradedBackgroundTokens = Math.min(
+      this.degradedBackgroundCapacity,
+      this.degradedBackgroundTokens +
+        elapsed * this.degradedBackgroundRefillPerMs,
+    );
     this.lastRefillAt = now;
+  }
+
+  private rollingWaitMs(
+    limit: number,
+    now: number,
+    filter?: (entry: { at: number; priority: AiRequestPriority }) => boolean,
+  ) {
+    const matching = filter
+      ? this.recentDispatches.filter(filter)
+      : this.recentDispatches;
+    if (matching.length < limit) return 0;
+    const oldestRelevant = matching[matching.length - limit]!;
+    return Math.max(1, oldestRelevant.at + this.windowMs - now);
+  }
+
+  isIdleBorrowActive(
+    now = Date.now(),
+    quotaState: GatewayQuotaState = "normal",
+  ) {
+    return (
+      this.idleBorrowEnabled &&
+      quotaState === "normal" &&
+      now - this.lastRealtimeAt >= this.realtimeIdleWindowMs
+    );
   }
 
   tryAcquire(
     priority: AiRequestPriority,
     now = Date.now(),
+    quotaState: GatewayQuotaState = "normal",
   ): { acquired: true } | { acquired: false; waitMs: number } {
-    this.refill(now);
+    this.pruneAndRefill(now);
+
     if (priority === "realtime") {
-      if (this.totalTokens >= 1) {
+      const waitWindow = this.rollingWaitMs(this.hardRpmLimit, now);
+      if (this.totalTokens >= 1 && waitWindow === 0) {
         this.totalTokens -= 1;
+        this.lastRealtimeAt = now;
+        this.recentDispatches.push({ at: now, priority });
         return { acquired: true };
       }
-      const waitMs = Math.max(
-        1,
-        Math.ceil((1 - this.totalTokens) / this.totalRefillPerMs),
-      );
-      return { acquired: false, waitMs };
+      const waitToken =
+        this.totalTokens >= 1
+          ? 0
+          : Math.ceil((1 - this.totalTokens) / this.totalRefillPerMs);
+      return { acquired: false, waitMs: Math.max(1, waitToken, waitWindow) };
     }
 
-    if (this.totalTokens >= 1 && this.backgroundTokens >= 1) {
+    if (priority === "background" && quotaState === "stopped") {
+      return { acquired: false, waitMs: this.windowMs };
+    }
+
+    if (priority === "background" && quotaState === "degraded") {
+      const totalCeiling = Math.max(1, this.hardRpmLimit - 1);
+      const waitTotalWindow = this.rollingWaitMs(totalCeiling, now);
+      const waitBgWindow = this.rollingWaitMs(
+        this.degradedBackgroundCapacity,
+        now,
+        (entry) => entry.priority === "background",
+      );
+      if (
+        this.totalTokens >= 1 &&
+        this.degradedBackgroundTokens >= 1 &&
+        waitTotalWindow === 0 &&
+        waitBgWindow === 0
+      ) {
+        this.totalTokens -= 1;
+        this.backgroundTokens = Math.max(0, this.backgroundTokens - 1);
+        this.degradedBackgroundTokens -= 1;
+        this.recentDispatches.push({ at: now, priority });
+        return { acquired: true };
+      }
+      const waitTotal =
+        this.totalTokens >= 1
+          ? 0
+          : Math.ceil((1 - this.totalTokens) / this.totalRefillPerMs);
+      const waitDegraded =
+        this.degradedBackgroundTokens >= 1
+          ? 0
+          : Math.ceil(
+              (1 - this.degradedBackgroundTokens) /
+                this.degradedBackgroundRefillPerMs,
+            );
+      return {
+        acquired: false,
+        waitMs: Math.max(
+          1,
+          waitTotal,
+          waitDegraded,
+          waitTotalWindow,
+          waitBgWindow,
+        ),
+      };
+    }
+
+    if (
+      priority === "background" &&
+      this.isIdleBorrowActive(now, quotaState)
+    ) {
+      // Idle borrowing: allow background to use spare capacity up to
+      // (hardRpmLimit - 1) req/min while always keeping idleRealtimeReserve
+      // tokens + 1 rolling slot ready for an immediate realtime request.
+      const bgRollingLimit = Math.max(
+        1,
+        Math.min(Math.floor(this.totalCapacity), this.hardRpmLimit - 1),
+      );
+      const requiredTotal = 1 + this.idleRealtimeReserve;
+      const waitWindow = this.rollingWaitMs(bgRollingLimit, now);
+      if (this.totalTokens >= requiredTotal && waitWindow === 0) {
+        this.totalTokens -= 1;
+        this.backgroundTokens = Math.max(0, this.backgroundTokens - 1);
+        this.degradedBackgroundTokens = Math.max(
+          0,
+          this.degradedBackgroundTokens - 1,
+        );
+        this.recentDispatches.push({ at: now, priority });
+        return { acquired: true };
+      }
+      const waitToken =
+        this.totalTokens >= requiredTotal
+          ? 0
+          : Math.ceil(
+              (requiredTotal - this.totalTokens) / this.totalRefillPerMs,
+            );
+      return { acquired: false, waitMs: Math.max(1, waitToken, waitWindow) };
+    }
+
+    const totalCeiling =
+      this.idleBorrowEnabled && this.hardRpmLimit > this.backgroundCapacity
+        ? Math.max(1, this.hardRpmLimit - 1)
+        : this.hardRpmLimit;
+    const waitWindow = this.rollingWaitMs(totalCeiling, now);
+    if (
+      this.totalTokens >= 1 &&
+      this.backgroundTokens >= 1 &&
+      waitWindow === 0
+    ) {
       this.totalTokens -= 1;
       this.backgroundTokens -= 1;
+      this.degradedBackgroundTokens = Math.max(
+        0,
+        this.degradedBackgroundTokens - 1,
+      );
+      this.recentDispatches.push({ at: now, priority });
       return { acquired: true };
     }
     const waitTotal =
@@ -269,17 +500,43 @@ export class GatewayTokenBucket {
         : Math.ceil((1 - this.backgroundTokens) / this.backgroundRefillPerMs);
     return {
       acquired: false,
-      waitMs: Math.max(1, waitTotal, waitBackground),
+      waitMs: Math.max(1, waitTotal, waitBackground, waitWindow),
     };
   }
 
-  snapshot(now = Date.now()) {
-    this.refill(now);
+  snapshot(now = Date.now(), quotaState: GatewayQuotaState = "normal") {
+    this.pruneAndRefill(now);
+    const idleBorrowActive = this.isIdleBorrowActive(now, quotaState);
+    const effectiveBackgroundRpm =
+      quotaState === "stopped"
+        ? 0
+        : quotaState === "degraded"
+          ? this.degradedBackgroundCapacity
+          : idleBorrowActive
+            ? Math.max(
+                this.backgroundCapacity,
+                Math.min(
+                  Math.floor(this.totalCapacity),
+                  this.hardRpmLimit - 1,
+                ),
+              )
+            : this.backgroundCapacity;
+    const recentBackgroundRequests = this.recentDispatches.filter(
+      (entry) => entry.priority === "background",
+    ).length;
     return {
       totalTokens: this.totalTokens,
       backgroundTokens: this.backgroundTokens,
+      degradedBackgroundTokens: this.degradedBackgroundTokens,
       totalCapacity: this.totalCapacity,
       backgroundCapacity: this.backgroundCapacity,
+      degradedBackgroundCapacity: this.degradedBackgroundCapacity,
+      hardRpmLimit: this.hardRpmLimit,
+      recentWindowRequests: this.recentDispatches.length,
+      recentBackgroundRequests,
+      idleBorrowActive,
+      effectiveBackgroundRpm,
+      quotaState,
     };
   }
 }
@@ -351,6 +608,7 @@ const NON_PROBE_COOLDOWN_CODES = new Set([
   "FREE_QUOTA_BUDGET",
   "FREE_RESOURCE_EXPIRED",
   "QUOTA_BACKGROUND_DEGRADED",
+  "QUOTA_BACKGROUND_STOPPED",
   "CREDENTIAL_COOLDOWN",
   "MODEL_NOT_AVAILABLE",
   "MODEL_CAPABILITY",
@@ -505,9 +763,19 @@ export class AiGatewayService implements OnApplicationBootstrap {
   >();
   private readonly providerNextRequestAt = new Map<AiProvider, number>();
   private readonly tokenBucket = new GatewayTokenBucket(
-    MEGASEEK_RPM_LIMIT,
+    MEGASEEK_IDLE_TOTAL_RPM_LIMIT,
     MEGASEEK_BACKGROUND_RPM_LIMIT,
+    60_000,
+    Date.now(),
+    {
+      idleBorrowEnabled: true,
+      realtimeIdleWindowMs: MEGASEEK_REALTIME_IDLE_WINDOW_MS,
+      idleRealtimeReserve: MEGASEEK_IDLE_REALTIME_RESERVE,
+      degradedBackgroundCapacity: MEGASEEK_DEGRADED_BACKGROUND_RPM_LIMIT,
+      hardRpmLimit: MEGASEEK_HARD_RPM_LIMIT,
+    },
   );
+  private lastKnownQuotaState: GatewayQuotaState = "normal";
   constructor(private readonly prisma: PrismaService) {}
 
   async onApplicationBootstrap() {
@@ -611,33 +879,109 @@ export class AiGatewayService implements OnApplicationBootstrap {
     }
 
     const policy = megaseekResourcePolicy();
-    const today = await this.prisma.aiRun.aggregate({
-      where: { quotaGroup: policy.group, startedAt: { gte: day } },
-      _sum: { quotaReservation: true },
-    });
+    const now = new Date();
+    const oneHourAgo = new Date(now.getTime() - 3_600_000);
+    const recentWindowStart = oneHourAgo > day ? oneHourAgo : day;
+    const [today, recentHour, byTaskRows] = await Promise.all([
+      this.prisma.aiRun.aggregate({
+        where: { quotaGroup: policy.group, startedAt: { gte: day } },
+        _sum: { quotaReservation: true },
+      }),
+      this.prisma.aiRun.aggregate({
+        where: {
+          quotaGroup: policy.group,
+          startedAt: { gte: recentWindowStart },
+        },
+        _sum: { quotaReservation: true },
+      }),
+      typeof this.prisma.aiRun.groupBy === "function"
+        ? this.prisma.aiRun
+            .groupBy({
+              by: ["task"],
+              where: { quotaGroup: policy.group, startedAt: { gte: day } },
+              _sum: {
+                quotaReservation: true,
+                inputTokens: true,
+                outputTokens: true,
+              },
+              _count: { _all: true },
+            })
+            .catch(() => [])
+        : Promise.resolve([]),
+    ]);
     const todayTokens = Number(today._sum.quotaReservation ?? 0);
+    const recentHourTokens = Number(recentHour._sum.quotaReservation ?? 0);
     const remainingDailyBudget = Math.max(
       0,
       policy.dailyTokenLimit - todayTokens,
     );
     const dailyUsageRatio =
       policy.dailyTokenLimit > 0 ? todayTokens / policy.dailyTokenLimit : 1;
-    const backgroundDegraded =
-      dailyUsageRatio >= policy.backgroundDegradeThresholdRatio;
+    const quotaState = resolveDailyQuotaState(
+      todayTokens,
+      policy.dailyTokenLimit,
+      policy.backgroundDegradeThresholdRatio,
+      policy.backgroundStopThresholdRatio,
+    );
+    this.lastKnownQuotaState = quotaState;
+    const backgroundDegraded = quotaState !== "normal";
+    const backgroundStopped = quotaState === "stopped";
+    const todayTokensByTask = Object.fromEntries(
+      (
+        byTaskRows as Array<{
+          task: string;
+          _sum?: {
+            quotaReservation?: number | null;
+            inputTokens?: number | null;
+            outputTokens?: number | null;
+          };
+          _count?: { _all?: number };
+        }>
+      ).map((row) => [
+        row.task,
+        {
+          tokens: Number(row._sum?.quotaReservation ?? 0),
+          inputTokens: Number(row._sum?.inputTokens ?? 0),
+          outputTokens: Number(row._sum?.outputTokens ?? 0),
+          requests: Number(row._count?._all ?? 0),
+        },
+      ]),
+    );
+    const elapsedSinceDayStartMs = Math.max(60_000, now.getTime() - day.getTime());
+    const projectedDailyTokens = projectDailyTokenUsage(
+      todayTokens,
+      now,
+      elapsedSinceDayStartMs >= 3_600_000 ? recentHourTokens : undefined,
+    );
+    const projectedDailyRatio =
+      policy.dailyTokenLimit > 0
+        ? projectedDailyTokens / policy.dailyTokenLimit
+        : 0;
+    const tokenBucket = this.tokenBucket.snapshot(now.getTime(), quotaState);
     return {
       ...policy,
       expiresAt: null,
-      resetAt: nextUtcDay().toISOString(),
+      resetAt: nextUtcDay(now).toISOString(),
       configured: this.configured(),
       accountedTokens: todayTokens,
       todayTokens,
       remainingLocalBudget: remainingDailyBudget,
       remainingDailyBudget,
       dailyUsageRatio,
+      quotaState,
       backgroundDegraded,
+      backgroundStopped,
+      todayTokensByTask,
+      projectedDailyTokens,
+      projectedDailyRatio,
+      tokenBucket,
       available: this.configured() && todayTokens < policy.dailyTokenLimit,
-      note: "MegaSeek 每日 1 亿 token 免费额度（UTC 0 点重置）；达到 80% 时后台低优先级任务自动降级。",
+      note: "MegaSeek 每日 1 亿 token 免费额度（UTC 0 点重置）；80% 后台降速、95% 后台暂停并仅保留实时任务，UTC 午夜自动恢复。",
     };
+  }
+
+  tokenBucketSnapshot(now = Date.now()) {
+    return this.tokenBucket.snapshot(now, this.lastKnownQuotaState);
   }
 
   private async executeScopedJson<T extends Record<string, unknown>>(
@@ -1000,24 +1344,28 @@ export class AiGatewayService implements OnApplicationBootstrap {
       });
       const startedAt = Date.now();
       let providerBudgetReservation = 0;
+      let quotaState: GatewayQuotaState = "normal";
       const candidateRequest: AiGatewayRequest<T> =
         request.imageUrls?.length &&
         !modelAcceptsImages(provider.id, candidate.model)
           ? { ...request, imageUrls: undefined }
           : request;
       try {
-        providerBudgetReservation = await this.reserveProviderBudget(
+        const reserved = await this.reserveProviderBudget(
           provider,
           candidate.model,
           candidateRequest,
           run.id,
           priority,
         );
+        providerBudgetReservation = reserved.reservation;
+        quotaState = reserved.quotaState;
         const response = await this.callModel(
           provider,
           candidate.model,
           candidateRequest,
           priority,
+          quotaState,
           candidateDeadlineAt,
           deadlineAt,
         );
@@ -1155,8 +1503,9 @@ export class AiGatewayService implements OnApplicationBootstrap {
           normalized.code === "MODEL_CAPABILITY"
         )
           this.catalogues.delete(provider.id);
-        const backgroundDegraded =
-          normalized.code === "QUOTA_BACKGROUND_DEGRADED";
+        const backgroundQuotaGated =
+          normalized.code === "QUOTA_BACKGROUND_DEGRADED" ||
+          normalized.code === "QUOTA_BACKGROUND_STOPPED";
         await Promise.all([
           this.prisma.aiRun.update({
             where: { id: run.id },
@@ -1168,7 +1517,7 @@ export class AiGatewayService implements OnApplicationBootstrap {
               completedAt: new Date(),
             },
           }),
-          backgroundDegraded
+          backgroundQuotaGated
             ? Promise.resolve()
             : this.updateModelFailure(
                 provider.id,
@@ -1176,7 +1525,7 @@ export class AiGatewayService implements OnApplicationBootstrap {
                 request.task,
                 normalized,
               ),
-          !backgroundDegraded && normalized.providerWide
+          !backgroundQuotaGated && normalized.providerWide
             ? this.updateProviderFailure(provider.id, normalized)
             : Promise.resolve(),
         ]);
@@ -1192,6 +1541,9 @@ export class AiGatewayService implements OnApplicationBootstrap {
       Date.now() >= deadlineAt ||
       errors.some((error) => error.code === "GATEWAY_DEADLINE");
     const errorCodes = new Set(errors.map((error) => error.code));
+    const backgroundQuotaStopped =
+      errors.length > 0 &&
+      [...errorCodes].every((code) => code === "QUOTA_BACKGROUND_STOPPED");
     const backgroundQuotaDegraded =
       errors.length > 0 &&
       [...errorCodes].every((code) => code === "QUOTA_BACKGROUND_DEGRADED");
@@ -1211,26 +1563,32 @@ export class AiGatewayService implements OnApplicationBootstrap {
       );
     const terminalCode = deadlineExceeded
       ? "AI_GATEWAY_DEADLINE_EXCEEDED"
-      : backgroundQuotaDegraded
-        ? "AI_BACKGROUND_QUOTA_DEGRADED"
-        : catalogueUnavailable
-          ? "AI_GATEWAY_CATALOGUE_UNAVAILABLE"
-          : quotaOrCooldown
-            ? "AI_GATEWAY_CAPACITY_COOLDOWN"
-            : "AI_GATEWAY_UNAVAILABLE";
+      : backgroundQuotaStopped
+        ? "AI_BACKGROUND_QUOTA_STOPPED"
+        : backgroundQuotaDegraded
+          ? "AI_BACKGROUND_QUOTA_DEGRADED"
+          : catalogueUnavailable
+            ? "AI_GATEWAY_CATALOGUE_UNAVAILABLE"
+            : quotaOrCooldown
+              ? "AI_GATEWAY_CAPACITY_COOLDOWN"
+              : "AI_GATEWAY_UNAVAILABLE";
     const terminalMessage = deadlineExceeded
       ? "AI 模型池已达到本轮时间上限，请重试"
-      : backgroundQuotaDegraded
-        ? "每日额度已使用超过 80%，后台低优先级任务已降级延后，仅保留实时与高优先级任务"
-        : catalogueUnavailable
-          ? "模型目录暂时无法验证，系统已停止向未知模型发送请求"
-          : quotaOrCooldown
-            ? "免费额度或请求频率正在恢复，系统会在冷却结束后自动继续"
-            : "当前 AI 模型池均不可用，请稍后重试";
+      : backgroundQuotaStopped
+        ? "每日额度已使用超过 95%，后台与填充任务已暂停，仅保留实时任务至 UTC 0 点自动恢复"
+        : backgroundQuotaDegraded
+          ? "每日额度已使用超过 80%，后台低优先级任务已降速，仅保留实时与高优先级任务全速运行"
+          : catalogueUnavailable
+            ? "模型目录暂时无法验证，系统已停止向未知模型发送请求"
+            : quotaOrCooldown
+              ? "免费额度或请求频率正在恢复，系统会在冷却结束后自动继续"
+              : "当前 AI 模型池均不可用，请稍后重试";
     throw new ServiceUnavailableException({
       code: terminalCode,
       message: terminalMessage,
-      ...(backgroundQuotaDegraded ? { deferred: true } : {}),
+      ...(backgroundQuotaStopped || backgroundQuotaDegraded
+        ? { deferred: true, quotaResetAt: nextUtcDay().toISOString() }
+        : {}),
       retryable: true,
       deadlineMs: gatewayDeadlineMs,
       dataClass,
@@ -1566,12 +1924,14 @@ export class AiGatewayService implements OnApplicationBootstrap {
     model: string,
     request: AiGatewayRequest,
     priority: AiRequestPriority,
+    quotaState: GatewayQuotaState,
     candidateDeadlineAt: number,
     gatewayDeadlineAt: number,
   ) {
     const release = await this.acquireProviderSlot(
       provider.id,
       priority,
+      quotaState,
       Math.min(candidateDeadlineAt, gatewayDeadlineAt),
     );
     try {
@@ -1580,6 +1940,7 @@ export class AiGatewayService implements OnApplicationBootstrap {
         model,
         request,
         priority,
+        quotaState,
         candidateDeadlineAt,
         gatewayDeadlineAt,
       );
@@ -1593,6 +1954,7 @@ export class AiGatewayService implements OnApplicationBootstrap {
     model: string,
     request: AiGatewayRequest,
     priority: AiRequestPriority,
+    quotaState: GatewayQuotaState,
     candidateDeadlineAt: number,
     gatewayDeadlineAt: number,
   ) {
@@ -1631,7 +1993,12 @@ export class AiGatewayService implements OnApplicationBootstrap {
       let transientRetries = 0;
       for (;;) {
         const deadlineAt = Math.min(candidateDeadlineAt, gatewayDeadlineAt);
-        await this.waitForProviderRateSlot(provider.id, priority, deadlineAt);
+        await this.waitForProviderRateSlot(
+          provider.id,
+          priority,
+          quotaState,
+          deadlineAt,
+        );
         const remainingMs = deadlineAt - Date.now();
         if (remainingMs <= 0)
           throw gatewayDeadlineAt <= Date.now()
@@ -2097,12 +2464,13 @@ export class AiGatewayService implements OnApplicationBootstrap {
   private async waitForProviderRateSlot(
     provider: AiProvider,
     priority: AiRequestPriority,
+    quotaState: GatewayQuotaState,
     deadlineAt: number,
   ) {
     for (;;) {
       const now = Date.now();
       if (now >= deadlineAt) throw this.deadlineError();
-      const attempt = this.tokenBucket.tryAcquire(priority, now);
+      const attempt = this.tokenBucket.tryAcquire(priority, now, quotaState);
       if (attempt.acquired) break;
       if (now + attempt.waitMs >= deadlineAt) throw this.deadlineError();
       await sleep(attempt.waitMs);
@@ -2124,26 +2492,52 @@ export class AiGatewayService implements OnApplicationBootstrap {
     }
   }
 
+  private canStartInConcurrencyGate(
+    provider: AiProvider,
+    gate: ProviderConcurrencyGate,
+    priority: AiRequestPriority,
+    quotaState: GatewayQuotaState,
+  ) {
+    const limit = concurrencyLimitForProvider(provider);
+    if (gate.active >= limit) return false;
+    if (provider === "megaseek" && priority === "background") {
+      const bgLimit =
+        quotaState === "degraded"
+          ? MEGASEEK_DEGRADED_BACKGROUND_MAX_CONCURRENCY
+          : MEGASEEK_BACKGROUND_MAX_CONCURRENCY;
+      return gate.activeBackground < Math.min(bgLimit, limit);
+    }
+    return true;
+  }
+
+  private priorityRank(priority: AiRequestPriority) {
+    return priority === "realtime" ? 0 : priority === "high" ? 1 : 2;
+  }
+
   private acquireProviderSlot(
     provider: AiProvider,
     priority: AiRequestPriority,
+    quotaState: GatewayQuotaState,
     deadlineAt: number,
   ): Promise<() => void> {
-    const limit = concurrencyLimitForProvider(provider);
     let gate = this.providerConcurrencyGates.get(provider);
     if (!gate) {
-      gate = { active: 0, waiters: [] };
+      gate = { active: 0, activeBackground: 0, waiters: [] };
       this.providerConcurrencyGates.set(provider, gate);
     }
-    if (gate.active < limit) {
+    if (this.canStartInConcurrencyGate(provider, gate, priority, quotaState)) {
       gate.active += 1;
-      return Promise.resolve(this.providerSlotRelease(provider, gate));
+      if (priority === "background") gate.activeBackground += 1;
+      return Promise.resolve(
+        this.providerSlotRelease(provider, gate, priority),
+      );
     }
     const remainingMs = deadlineAt - Date.now();
     if (remainingMs <= 0) return Promise.reject(this.deadlineError());
     return new Promise<() => void>((resolve, reject) => {
       const waiter: ProviderSlotWaiter = {
         priority,
+        quotaState,
         resolve,
         reject,
         timer: setTimeout(() => {
@@ -2154,36 +2548,50 @@ export class AiGatewayService implements OnApplicationBootstrap {
           reject(this.deadlineError());
         }, remainingMs),
       };
-      if (priority === "realtime") {
-        const firstNonRealtime = gate!.waiters.findIndex(
-          (entry) => entry.priority !== "realtime",
-        );
-        if (firstNonRealtime >= 0)
-          gate!.waiters.splice(firstNonRealtime, 0, waiter);
-        else gate!.waiters.push(waiter);
-      } else {
-        gate!.waiters.push(waiter);
-      }
+      const rank = this.priorityRank(priority);
+      const insertAt = gate!.waiters.findIndex(
+        (entry) => this.priorityRank(entry.priority) > rank,
+      );
+      if (insertAt >= 0) gate!.waiters.splice(insertAt, 0, waiter);
+      else gate!.waiters.push(waiter);
     });
   }
 
   private providerSlotRelease(
     provider: AiProvider,
     gate: ProviderConcurrencyGate,
+    priority: AiRequestPriority,
   ) {
     let released = false;
     return () => {
       if (released) return;
       released = true;
       gate.active = Math.max(0, gate.active - 1);
-      const waiter = gate.waiters.shift();
-      if (waiter) {
-        clearTimeout(waiter.timer);
-        gate.active += 1;
-        waiter.resolve(this.providerSlotRelease(provider, gate));
-        return;
+      if (priority === "background") {
+        gate.activeBackground = Math.max(0, gate.activeBackground - 1);
       }
-      if (gate.active === 0) this.providerConcurrencyGates.delete(provider);
+      const nextIndex = gate.waiters.findIndex((entry) =>
+        this.canStartInConcurrencyGate(
+          provider,
+          gate,
+          entry.priority,
+          entry.quotaState,
+        ),
+      );
+      if (nextIndex >= 0) {
+        const [waiter] = gate.waiters.splice(nextIndex, 1);
+        if (waiter) {
+          clearTimeout(waiter.timer);
+          gate.active += 1;
+          if (waiter.priority === "background") gate.activeBackground += 1;
+          waiter.resolve(
+            this.providerSlotRelease(provider, gate, waiter.priority),
+          );
+          return;
+        }
+      }
+      if (gate.active === 0 && gate.waiters.length === 0)
+        this.providerConcurrencyGates.delete(provider);
     };
   }
 
@@ -2216,7 +2624,7 @@ export class AiGatewayService implements OnApplicationBootstrap {
     request: AiGatewayRequest,
     runId?: string,
     priority: AiRequestPriority = resolveRequestPriority(request),
-  ) {
+  ): Promise<{ reservation: number; quotaState: GatewayQuotaState }> {
     if (provider.id === "megaseek") {
       const policy = megaseekResourcePolicy();
       if (!policy.dailyTokenLimit)
@@ -2248,14 +2656,17 @@ export class AiGatewayService implements OnApplicationBootstrap {
         const todayUsed = Number(today._sum.quotaReservation ?? 0);
         const remaining = policy.dailyTokenLimit - todayUsed;
         const resetAt = nextUtcDay(new Date());
-        if (
-          priority === "background" &&
-          todayUsed >=
-            policy.dailyTokenLimit * policy.backgroundDegradeThresholdRatio
-        ) {
+        const quotaState = resolveDailyQuotaState(
+          todayUsed,
+          policy.dailyTokenLimit,
+          policy.backgroundDegradeThresholdRatio,
+          policy.backgroundStopThresholdRatio,
+        );
+        this.lastKnownQuotaState = quotaState;
+        if (priority === "background" && quotaState === "stopped") {
           throw new ModelCallError(
-            "MegaSeek 当日额度已使用 80%，后台低优先级任务已降级延后",
-            "QUOTA_BACKGROUND_DEGRADED",
+            "MegaSeek 当日额度已使用 95%，后台与填充任务已暂停，仅保留实时任务至 UTC 0 点重置",
+            "QUOTA_BACKGROUND_STOPPED",
             false,
             false,
             {
@@ -2282,7 +2693,7 @@ export class AiGatewayService implements OnApplicationBootstrap {
           where: { id: runId },
           data: { quotaReservation: estimated, quotaGroup: policy.group },
         });
-        return estimated;
+        return { reservation: estimated, quotaState };
       });
     }
     if (provider.id === "zhipu") {
@@ -2311,7 +2722,7 @@ export class AiGatewayService implements OnApplicationBootstrap {
         request.maxTokens,
         request.imageUrls?.length ?? 0,
       );
-      return this.prisma.$transaction(async (tx) => {
+      const reservation = await this.prisma.$transaction(async (tx) => {
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(610092000)`;
         const day = new Date();
         day.setUTCHours(0, 0, 0, 0);
@@ -2345,8 +2756,9 @@ export class AiGatewayService implements OnApplicationBootstrap {
         });
         return estimated;
       });
+      return { reservation, quotaState: "normal" };
     }
-    return 0;
+    return { reservation: 0, quotaState: "normal" };
   }
 
   private deadlineError() {
@@ -2590,11 +3002,6 @@ export class AiGatewayService implements OnApplicationBootstrap {
       // remain authoritative for cooldown and quota decisions.
       if (!isUniqueConflict(error)) throw error;
     }
-  }
-
-  private async modelCooldown(provider: AiProvider, model: string) {
-    const state = await this.modelState(provider, model);
-    return Boolean(state?.cooldownUntil && state.cooldownUntil > new Date());
   }
 
   private async updateModelFailure(

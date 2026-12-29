@@ -27,6 +27,7 @@ import { processMarketIntel } from "./market-intel.processor.js";
 import { processTitleTranslation } from "./title-translation.processor.js";
 import { processDetailTranslation } from "./detail-translation.processor.js";
 import { processAiOperations } from "./ai-operations.processor.js";
+import { processAiFiller } from "./ai-filler.processor.js";
 import { processChinaMarketComparison } from "./china-market/comparison.processor.js";
 import {
   configureAutomaticAiCoordination,
@@ -64,6 +65,14 @@ const titleTranslationRpm = positiveIntegerEnvironment(
 );
 const detailTranslationRpm = positiveIntegerEnvironment(
   "DETAIL_TRANSLATION_RPM",
+  2,
+);
+const aiFillerRpm = Math.min(
+  positiveIntegerEnvironment("AI_FILLER_RPM", 8),
+  9,
+);
+const aiFillerConcurrency = Math.min(
+  positiveIntegerEnvironment("AI_FILLER_CONCURRENCY", 2),
   2,
 );
 // Keep comparison work serial so provider requests and database writes never
@@ -156,6 +165,11 @@ const workers = [
     connection,
     concurrency: 1,
     limiter: { max: 1, duration: 60_000 },
+  }),
+  new Worker("ai-filler", () => processAiFiller(), {
+    connection,
+    concurrency: aiFillerConcurrency,
+    limiter: { max: aiFillerRpm, duration: 60_000 },
   }),
 ];
 

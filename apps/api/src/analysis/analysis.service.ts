@@ -16,6 +16,8 @@ import {
   type AiGatewayResult,
   type AiRequestPriority,
 } from "../ai/ai-gateway.service.js";
+import { executeSplittableBatch } from "../ai/ai-batch-runner.js";
+import { MEGASEEK_MAX_OUTPUT_TOKENS } from "../ai/ai-config.js";
 import { ProductAiService } from "../ai/product-ai.service.js";
 import type { AiCostPolicy } from "../ai/ai-router.js";
 import {
@@ -223,12 +225,14 @@ export function publicDetailFieldChunks(
 export function translationOutputTokenBudget(texts: readonly string[]) {
   const characters = texts.reduce((total, text) => total + text.length, 0);
   // JSON framing and one complete sentence per title consume a meaningful
-  // fixed budget even when the source strings are short. Without a per-row
-  // reserve, providers tend to return only the first few titles in a batch.
+  // fixed budget. Small batches keep the 6,000 ceiling; large multi-title
+  // batches (>12 titles) widen up to MEGASEEK_MAX_OUTPUT_TOKENS (16,384) so
+  // 50-100 titles are not truncated.
+  const ceiling = texts.length > 12 ? MEGASEEK_MAX_OUTPUT_TOKENS : 6_000;
   return Math.max(
     800,
-    Math.min(6_000, characters * 2, Number.MAX_SAFE_INTEGER),
-    Math.min(6_000, texts.length * 500),
+    Math.min(ceiling, characters * 2, Number.MAX_SAFE_INTEGER),
+    Math.min(ceiling, texts.length * 500),
   );
 }
 
@@ -605,19 +609,30 @@ export class AnalysisService {
     priority?: AiRequestPriority,
   ) {
     const texts = body.texts.map((text) => text.trim());
-    const execution = await this.executeTranslation(
+    let model = "";
+    let allCached = true;
+    const batch = await executeSplittableBatch(
       texts,
-      costPolicy,
-      priority,
+      async (slice) => {
+        const execution = await this.executeTranslation(
+          [...slice],
+          costPolicy,
+          priority,
+        );
+        model = execution.model;
+        if (!execution.cached) allCached = false;
+        const result = execution.data;
+        return Array.isArray(result.translations)
+          ? result.translations.map((value, index) =>
+              typeof value === "string" && value.trim()
+                ? value.trim()
+                : slice[index]!,
+            )
+          : [...slice];
+      },
+      { minBatchSize: 1, throwOnLeafFailure: true },
     );
-    const result = execution.data;
-    const translations = Array.isArray(result.translations)
-      ? result.translations.map((value, index) =>
-          typeof value === "string" && value.trim()
-            ? value.trim()
-            : texts[index],
-        )
-      : texts;
+    const translations = batch.results;
     if (body.itemIds?.length === translations.length) {
       await this.prisma.$transaction(
         body.itemIds.map((id, index) =>
@@ -628,7 +643,12 @@ export class AnalysisService {
         ),
       );
     }
-    return { translations, model: execution.model, cached: execution.cached };
+    return {
+      translations,
+      model,
+      cached: allCached,
+      ...(batch.splits > 0 ? { splits: batch.splits } : {}),
+    };
   }
 
   private async executeTranslation(

@@ -19,6 +19,9 @@ export const INTERNAL_RESPONSE_CONTRACTS = [
   "procurement_review",
   "automatic_classification",
   "advanced_classification",
+  "batch_item_enrichment",
+  "batch_duplicate_detection",
+  "market_content_brief",
 ] as const;
 
 export type InternalResponseContract =
@@ -31,6 +34,9 @@ export const INTERNAL_RESPONSE_SCHEMA_IDS = [
   "internal.procurement-review",
   "internal.automatic-classification",
   "internal.advanced-classification",
+  "internal.batch-item-enrichment",
+  "internal.batch-duplicate-detection",
+  "internal.market-content-brief",
 ] as const;
 
 export type InternalResponseSchemaId =
@@ -43,6 +49,9 @@ const CONTRACT_BY_SCHEMA_ID = {
   "internal.procurement-review": "procurement_review",
   "internal.automatic-classification": "automatic_classification",
   "internal.advanced-classification": "advanced_classification",
+  "internal.batch-item-enrichment": "batch_item_enrichment",
+  "internal.batch-duplicate-detection": "batch_duplicate_detection",
+  "internal.market-content-brief": "market_content_brief",
 } as const satisfies Record<InternalResponseSchemaId, InternalResponseContract>;
 
 function contractForSchema(id: string, version: number) {
@@ -644,12 +653,340 @@ const ADVANCED_CLASSIFICATION_SCHEMA = strictSchema(
   }),
 );
 
+export function batchItemEnrichmentSchema(expectedIds: readonly string[]) {
+  const allowed = expectedIdSet(expectedIds);
+  return strictSchema("internal.batch-item-enrichment", (record, issues) => {
+    const items = required(
+      record,
+      "items",
+      "items",
+      issues,
+      arrayValue(
+        (entry, path, entryIssues) => {
+          const row = recordValue(entry, path, entryIssues);
+          if (!row) return undefined;
+          const itemId = required(
+            row,
+            "itemId",
+            `${path}.itemId`,
+            entryIssues,
+            textValue(200),
+          );
+          if (itemId && !allowed.has(itemId))
+            issue(entryIssues, `${path}.itemId`, "not_allowed");
+          return {
+            itemId,
+            titleZh: required(
+              row,
+              "titleZh",
+              `${path}.titleZh`,
+              entryIssues,
+              textValue(1_000),
+            ),
+            descriptionZh: required(
+              row,
+              "descriptionZh",
+              `${path}.descriptionZh`,
+              entryIssues,
+              nullable(textValue(12_000, true)),
+            ),
+            conditionZh: required(
+              row,
+              "conditionZh",
+              `${path}.conditionZh`,
+              entryIssues,
+              nullable(textValue(1_000, true)),
+            ),
+            shippingZh: required(
+              row,
+              "shippingZh",
+              `${path}.shippingZh`,
+              entryIssues,
+              nullable(textValue(1_000, true)),
+            ),
+            normalizedTitle: required(
+              row,
+              "normalizedTitle",
+              `${path}.normalizedTitle`,
+              entryIssues,
+              nullable(textValue(500)),
+            ),
+            categoryIp: required(
+              row,
+              "categoryIp",
+              `${path}.categoryIp`,
+              entryIssues,
+              allowedValue(categoryIps),
+            ),
+            categoryToyType: required(
+              row,
+              "categoryToyType",
+              `${path}.categoryToyType`,
+              entryIssues,
+              allowedValue(toyTypes),
+            ),
+            manufacturer: required(
+              row,
+              "manufacturer",
+              `${path}.manufacturer`,
+              entryIssues,
+              allowedValue(manufacturers),
+            ),
+            conditionGrade: required(
+              row,
+              "conditionGrade",
+              `${path}.conditionGrade`,
+              entryIssues,
+              allowedValue(conditionGrades),
+            ),
+            quantityEst: required(
+              row,
+              "quantityEst",
+              `${path}.quantityEst`,
+              entryIssues,
+              integerValue(1, 500, true),
+            ),
+            sellingPointsZh: required(
+              row,
+              "sellingPointsZh",
+              `${path}.sellingPointsZh`,
+              entryIssues,
+              textValue(1_500),
+            ),
+            jianlouRationaleZh: required(
+              row,
+              "jianlouRationaleZh",
+              `${path}.jianlouRationaleZh`,
+              entryIssues,
+              textValue(1_500),
+            ),
+            priceComparisonZh: required(
+              row,
+              "priceComparisonZh",
+              `${path}.priceComparisonZh`,
+              entryIssues,
+              textValue(1_500),
+            ),
+            conditionSummaryZh: required(
+              row,
+              "conditionSummaryZh",
+              `${path}.conditionSummaryZh`,
+              entryIssues,
+              textValue(1_000),
+            ),
+            confidence: required(
+              row,
+              "confidence",
+              `${path}.confidence`,
+              entryIssues,
+              numberValue(0, 1),
+            ),
+          };
+        },
+        { minimum: allowed.size, maximum: allowed.size },
+      ),
+    );
+    if (Array.isArray(items)) {
+      const ids = items.map((entry) => entry.itemId);
+      if (new Set(ids).size !== ids.length) issue(issues, "items", "duplicate");
+      for (const id of allowed)
+        if (!ids.includes(id)) issue(issues, `items[${id}]`, "missing");
+    }
+    return { items };
+  });
+}
+
+export function batchDuplicateDetectionSchema(expectedGroupIds: readonly string[]) {
+  const allowed = expectedIdSet(expectedGroupIds);
+  return strictSchema(
+    "internal.batch-duplicate-detection",
+    (record, issues) => {
+      const groups = required(
+        record,
+        "groups",
+        "groups",
+        issues,
+        arrayValue(
+          (entry, path, entryIssues) => {
+            const row = recordValue(entry, path, entryIssues);
+            if (!row) return undefined;
+            const groupId = required(
+              row,
+              "groupId",
+              `${path}.groupId`,
+              entryIssues,
+              textValue(200),
+            );
+            if (groupId && !allowed.has(groupId))
+              issue(entryIssues, `${path}.groupId`, "not_allowed");
+            return {
+              groupId,
+              sameProduct: required(
+                row,
+                "sameProduct",
+                `${path}.sameProduct`,
+                entryIssues,
+                booleanValue,
+              ),
+              confidence: required(
+                row,
+                "confidence",
+                `${path}.confidence`,
+                entryIssues,
+                numberValue(0, 1),
+              ),
+              canonicalTitleZh: required(
+                row,
+                "canonicalTitleZh",
+                `${path}.canonicalTitleZh`,
+                entryIssues,
+                textValue(500),
+              ),
+              canonicalItemId: required(
+                row,
+                "canonicalItemId",
+                `${path}.canonicalItemId`,
+                entryIssues,
+                nullable(textValue(200)),
+              ),
+              duplicateItemIds: required(
+                row,
+                "duplicateItemIds",
+                `${path}.duplicateItemIds`,
+                entryIssues,
+                arrayValue(textValue(200), { minimum: 0, maximum: 20, unique: true }),
+              ),
+              reasonZh: required(
+                row,
+                "reasonZh",
+                `${path}.reasonZh`,
+                entryIssues,
+                textValue(1_000),
+              ),
+            };
+          },
+          { minimum: allowed.size, maximum: allowed.size },
+        ),
+      );
+      if (Array.isArray(groups)) {
+        const ids = groups.map((entry) => entry.groupId);
+        if (new Set(ids).size !== ids.length)
+          issue(issues, "groups", "duplicate");
+        for (const id of allowed)
+          if (!ids.includes(id)) issue(issues, `groups[${id}]`, "missing");
+      }
+      return { groups };
+    },
+  );
+}
+
+export const MARKET_CONTENT_BRIEF_SCHEMA = strictSchema(
+  "internal.market-content-brief",
+  (record, issues) => ({
+    kind: required(
+      record,
+      "kind",
+      "kind",
+      issues,
+      allowedValue(["price_guide", "weekly_report"] as const),
+    ),
+    segmentKey: required(
+      record,
+      "segmentKey",
+      "segmentKey",
+      issues,
+      textValue(120),
+    ),
+    titleZh: required(record, "titleZh", "titleZh", issues, textValue(400)),
+    summaryZh: required(
+      record,
+      "summaryZh",
+      "summaryZh",
+      issues,
+      textValue(3_000),
+    ),
+    priceGuide: required(
+      record,
+      "priceGuide",
+      "priceGuide",
+      issues,
+      arrayValue(
+        (entry, path, entryIssues) => {
+          const row = recordValue(entry, path, entryIssues);
+          return row
+            ? {
+                subCategoryZh: required(
+                  row,
+                  "subCategoryZh",
+                  `${path}.subCategoryZh`,
+                  entryIssues,
+                  textValue(200),
+                ),
+                priceBandJpy: required(
+                  row,
+                  "priceBandJpy",
+                  `${path}.priceBandJpy`,
+                  entryIssues,
+                  textValue(200),
+                ),
+                jianlouThresholdJpy: required(
+                  row,
+                  "jianlouThresholdJpy",
+                  `${path}.jianlouThresholdJpy`,
+                  entryIssues,
+                  textValue(200),
+                ),
+                notesZh: required(
+                  row,
+                  "notesZh",
+                  `${path}.notesZh`,
+                  entryIssues,
+                  textValue(800),
+                ),
+              }
+            : undefined;
+        },
+        { minimum: 1, maximum: 20 },
+      ),
+    ),
+    weeklyHighlightsZh: required(
+      record,
+      "weeklyHighlightsZh",
+      "weeklyHighlightsZh",
+      issues,
+      strings(1, 15, 600),
+    ),
+    risksZh: required(
+      record,
+      "risksZh",
+      "risksZh",
+      issues,
+      strings(1, 15, 600),
+    ),
+    suggestedKeywords: required(
+      record,
+      "suggestedKeywords",
+      "suggestedKeywords",
+      issues,
+      strings(1, 20, 120),
+    ),
+    confidence: required(
+      record,
+      "confidence",
+      "confidence",
+      issues,
+      numberValue(0, 1),
+    ),
+  }),
+);
+
 const STATIC_SCHEMAS = {
   market_intel_translation: MARKET_INTEL_TRANSLATION_SCHEMA,
   china_search_keywords: CHINA_SEARCH_KEYWORDS_SCHEMA,
   procurement_review: PROCUREMENT_REVIEW_SCHEMA,
   automatic_classification: AUTOMATIC_CLASSIFICATION_SCHEMA,
   advanced_classification: ADVANCED_CLASSIFICATION_SCHEMA,
+  market_content_brief: MARKET_CONTENT_BRIEF_SCHEMA,
 } as const;
 
 const PRODUCT_CONTRACTS: Record<
@@ -658,14 +995,15 @@ const PRODUCT_CONTRACTS: Record<
 > = {
   product_identification: ["china_candidate_decisions"],
   image_analysis: ["china_candidate_decisions"],
-  price_judgement: [],
+  price_judgement: ["market_content_brief"],
   procurement_filter: ["procurement_review"],
-  title_parsing: ["china_search_keywords"],
+  title_parsing: ["china_search_keywords", "batch_duplicate_detection"],
   automatic_classification: [
     "automatic_classification",
     "advanced_classification",
+    "batch_item_enrichment",
   ],
-  translation: [],
+  translation: ["batch_item_enrichment"],
 };
 
 export function internalGatewayResponseSchema(
@@ -674,9 +1012,11 @@ export function internalGatewayResponseSchema(
   schemaVersion: number,
 ) {
   const contract = contractForSchema(schemaId, schemaVersion);
-  if (task !== "translation" || contract !== "market_intel_translation")
-    throw new BadRequestException("Response schema is not allowed for task");
-  return STATIC_SCHEMAS.market_intel_translation;
+  if (task === "translation" && contract === "market_intel_translation")
+    return STATIC_SCHEMAS.market_intel_translation;
+  if (task === "market_analysis" && contract === "market_content_brief")
+    return STATIC_SCHEMAS.market_content_brief;
+  throw new BadRequestException("Response schema is not allowed for task");
 }
 
 export function internalProductResponseSchema(
@@ -698,6 +1038,10 @@ export function internalProductResponseSchema(
     );
   if (contract === "china_candidate_decisions")
     return chinaCandidateDecisionsSchema(expectedIds ?? []);
+  if (contract === "batch_item_enrichment")
+    return batchItemEnrichmentSchema(expectedIds ?? []);
+  if (contract === "batch_duplicate_detection")
+    return batchDuplicateDetectionSchema(expectedIds ?? []);
   if (expectedIds !== undefined)
     throw new BadRequestException("Invalid response schema context");
   const schema = STATIC_SCHEMAS[contract as keyof typeof STATIC_SCHEMAS];
