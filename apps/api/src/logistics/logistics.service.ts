@@ -213,7 +213,6 @@ export class LogisticsService {
             descriptionZh: item.descriptionZh,
             listingPriceYen: item.priceCurrent,
             listingShippingYen: item.shippingFee,
-            purchaseAmountYen: item.purchaseRecord?.purchaseAmount ?? null,
             imageCount: item.images.length,
           }),
         },

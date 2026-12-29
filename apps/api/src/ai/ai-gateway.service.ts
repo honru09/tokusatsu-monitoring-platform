@@ -7,7 +7,28 @@ import {
 } from "@nestjs/common";
 import { Prisma } from "@tokusatsu/db";
 import { createHash } from "node:crypto";
+import { Redis } from "ioredis";
 import { PrismaService } from "../prisma.service.js";
+import {
+  buildRuntimeBaselineSummary,
+  buildUsageFunnel24h,
+} from "./ai-baseline.js";
+import { evaluateExternalEgress } from "./ai-egress-guard.js";
+import {
+  GlobalAiAdmissionController,
+  type AdmissionRedisClient,
+  type GlobalAdmissionLease,
+} from "./ai-global-admission.js";
+import { readAiOpsSwitches } from "./ai-ops-switches.js";
+import { extractSingleJsonObject } from "./ai-quality-contract.js";
+import {
+  AccountQuotaLedger,
+  classify429Response,
+  extractActualUsageTokens,
+  parseUpstreamQuotaHeaders,
+  utcDayKey,
+  type UpstreamQuotaHeaders,
+} from "./ai-quota-ledger.js";
 import {
   conservativeTextTokenReservation,
   megaseekResourcePolicy,
@@ -144,9 +165,11 @@ type ChatPayload = {
   }>;
   output_text?: unknown;
   usage?: {
+    total_tokens?: number;
     prompt_tokens?: number;
     completion_tokens?: number;
   };
+  __upstreamHeaders?: UpstreamQuotaHeaders;
 };
 
 type AttemptError = {
@@ -554,15 +577,7 @@ class ModelCallError extends Error {
   }
 }
 
-function cleanJson(content: string) {
-  const stripped = content
-    .trim()
-    .replace(/^```(?:json)?\s*/i, "")
-    .replace(/\s*```$/, "");
-  const start = stripped.indexOf("{");
-  const end = stripped.lastIndexOf("}");
-  return start >= 0 && end > start ? stripped.slice(start, end + 1) : stripped;
-}
+// cleanJson removed in K06: replaced by strict single-JSON extractor extractSingleJsonObject().
 
 /**
  * OpenAI-compatible providers do not agree on the shape of message content.
@@ -605,6 +620,10 @@ const NON_PROBE_COOLDOWN_CODES = new Set([
   "AUTH",
   "CREDITS",
   "RATE_LIMIT",
+  "INSUFFICIENT_QUOTA",
+  "UNKNOWN_RATE_LIMIT",
+  "AI_ADMISSION_REDIS_UNAVAILABLE",
+  "AI_GATEWAY_DATA_POLICY_BLOCKED",
   "FREE_QUOTA_BUDGET",
   "FREE_RESOURCE_EXPIRED",
   "QUOTA_BACKGROUND_DEGRADED",
@@ -768,17 +787,54 @@ export class AiGatewayService implements OnApplicationBootstrap {
     60_000,
     Date.now(),
     {
-      idleBorrowEnabled: true,
+      idleBorrowEnabled: !readAiOpsSwitches().sprintDisabled,
       realtimeIdleWindowMs: MEGASEEK_REALTIME_IDLE_WINDOW_MS,
       idleRealtimeReserve: MEGASEEK_IDLE_REALTIME_RESERVE,
       degradedBackgroundCapacity: MEGASEEK_DEGRADED_BACKGROUND_RPM_LIMIT,
       hardRpmLimit: MEGASEEK_HARD_RPM_LIMIT,
     },
   );
+  readonly quotaLedger = new AccountQuotaLedger({
+    accountId: megaseekResourcePolicy().group,
+    configuredLimit: megaseekResourcePolicy().dailyTokenLimit,
+  });
+  readonly globalAdmission = new GlobalAiAdmissionController({
+    accountKey: megaseekResourcePolicy().group,
+    hardRpmLimit: MEGASEEK_HARD_RPM_LIMIT,
+    totalRpmLimit: MEGASEEK_RPM_LIMIT,
+    backgroundRpmLimit: MEGASEEK_BACKGROUND_RPM_LIMIT,
+    degradedBackgroundRpmLimit: MEGASEEK_DEGRADED_BACKGROUND_RPM_LIMIT,
+    maxConcurrency: MEGASEEK_MAX_CONCURRENCY,
+    backgroundMaxConcurrency: readAiOpsSwitches().backgroundMaxConcurrency,
+    degradedBackgroundMaxConcurrency: MEGASEEK_DEGRADED_BACKGROUND_MAX_CONCURRENCY,
+    redisRequired: readAiOpsSwitches().globalAdmissionRedisRequired,
+  });
+  private admissionRedis?: Redis;
   private lastKnownQuotaState: GatewayQuotaState = "normal";
   constructor(private readonly prisma: PrismaService) {}
 
+  setAdmissionRedisClient(
+    client: AdmissionRedisClient | undefined,
+    required = Boolean(client),
+  ) {
+    this.globalAdmission.setRedisClient(client, required);
+  }
+
   async onApplicationBootstrap() {
+    if (
+      process.env.REDIS_URL?.trim() &&
+      process.env.NODE_ENV?.trim().toLowerCase() !== "test" &&
+      !this.admissionRedis
+    ) {
+      this.admissionRedis = new Redis(process.env.REDIS_URL.trim(), {
+        maxRetriesPerRequest: 1,
+        enableOfflineQueue: false,
+      });
+      this.globalAdmission.setRedisClient(
+        this.admissionRedis as unknown as AdmissionRedisClient,
+        true,
+      );
+    }
     const recovered = await this.reconcileInterruptedRuns();
     if (recovered.count > 0)
       this.logger.warn(`Recovered ${recovered.count} interrupted AI runs`);
@@ -958,6 +1014,16 @@ export class AiGatewayService implements OnApplicationBootstrap {
         ? projectedDailyTokens / policy.dailyTokenLimit
         : 0;
     const tokenBucket = this.tokenBucket.snapshot(now.getTime(), quotaState);
+    const switches = readAiOpsSwitches();
+    this.quotaLedger.syncFromDatabase({
+      utcDay: utcDayKey(now),
+      settledTokens: todayTokens,
+      uncertainTokens: 0,
+    });
+    const ledger = this.quotaLedger.snapshot({ now });
+    const exhausted = this.quotaLedger.isExhausted(now);
+    const baseline = buildRuntimeBaselineSummary(process.env, now);
+    const admission = this.globalAdmission.localDiagnostics(now.getTime());
     return {
       ...policy,
       expiresAt: null,
@@ -968,15 +1034,51 @@ export class AiGatewayService implements OnApplicationBootstrap {
       remainingLocalBudget: remainingDailyBudget,
       remainingDailyBudget,
       dailyUsageRatio,
-      quotaState,
+      quotaState: exhausted.exhausted ? ("stopped" as const) : quotaState,
       backgroundDegraded,
-      backgroundStopped,
+      backgroundStopped: backgroundStopped || exhausted.exhausted || switches.backgroundDisabled,
       todayTokensByTask,
       projectedDailyTokens,
       projectedDailyRatio,
       tokenBucket,
-      available: this.configured() && todayTokens < policy.dailyTokenLimit,
+      switches,
+      ledger,
+      admission,
+      baseline,
+      available:
+        this.configured() &&
+        !switches.egressDisabled &&
+        !exhausted.exhausted &&
+        todayTokens < policy.dailyTokenLimit,
       note: "MegaSeek 每日 1 亿 token 免费额度（UTC 0 点重置）；80% 后台降速、95% 后台暂停并仅保留实时任务，UTC 午夜自动恢复。",
+    };
+  }
+
+  async baselineStatus(now = new Date()) {
+    const policy = megaseekResourcePolicy();
+    const day = new Date(
+      Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()),
+    );
+    const today = await this.prisma.aiRun
+      .aggregate({
+        where: { quotaGroup: policy.group, startedAt: { gte: day } },
+        _sum: { quotaReservation: true },
+      })
+      .catch(() => ({ _sum: { quotaReservation: 0 } }));
+    const todayTokens = Number(today._sum.quotaReservation ?? 0);
+    const baseline = buildRuntimeBaselineSummary(process.env, now);
+    const funnel24h = await buildUsageFunnel24h(this.prisma as never, {
+      now,
+      providerConfigured: this.configured(),
+      dailyUsedTokens: todayTokens,
+      dailyTokenLimit: policy.dailyTokenLimit,
+    });
+    return {
+      baseline,
+      funnel24h,
+      switches: baseline.switches,
+      ledger: this.quotaLedger.snapshot({ now }),
+      admission: this.globalAdmission.localDiagnostics(now.getTime()),
     };
   }
 
@@ -1006,6 +1108,17 @@ export class AiGatewayService implements OnApplicationBootstrap {
       });
 
     const priority = resolveRequestPriority(request);
+    const switches = readAiOpsSwitches();
+    if (priority === "background" && switches.backgroundDisabled) {
+      throw new ServiceUnavailableException({
+        code: "AI_BACKGROUND_DISABLED",
+        message: "后台 AI 开关已关闭，实时功能与本地业务不受影响",
+        deferred: true,
+        retryable: true,
+        dataClass,
+        costPolicy,
+      });
+    }
     const privacyEligible = configuredProviders.filter((provider) =>
       provider.allowsDataClass(dataClass),
     );
@@ -1019,11 +1132,34 @@ export class AiGatewayService implements OnApplicationBootstrap {
         dataClass,
         costPolicy,
       });
-    const input = {
+    // K02 unbypassable egress guard: verify whitelisted task, dataClass and deep payload hygiene
+    // before cache lookup or any upstream attempt.
+    const preEgressCheck = evaluateExternalEgress({
+      provider: "zhipu",
+      task: request.task,
+      dataClass,
       messages: request.messages,
-      imageUrls: request.imageUrls ?? [],
-      maxTokens: request.maxTokens,
-      temperature: request.temperature ?? 0.1,
+    });
+    if (!preEgressCheck.allowed) {
+      throw new ServiceUnavailableException({
+        code: "AI_GATEWAY_DATA_POLICY_BLOCKED",
+        message: preEgressCheck.reason,
+        deferred: true,
+        retryable: false,
+        dataClass,
+        costPolicy,
+        violations: preEgressCheck.violations.map((v) => v.code),
+      });
+    }
+    const sanitizedRequest: AiGatewayRequest<T> = {
+      ...request,
+      messages: preEgressCheck.sanitizedMessages,
+    };
+    const input = {
+      messages: sanitizedRequest.messages,
+      imageUrls: sanitizedRequest.imageUrls ?? [],
+      maxTokens: sanitizedRequest.maxTokens,
+      temperature: sanitizedRequest.temperature ?? 0.1,
       dataClass,
       costPolicy,
       responseSchema: responseSchemaIdentity(
@@ -1039,10 +1175,10 @@ export class AiGatewayService implements OnApplicationBootstrap {
       .update(`${request.task}:${inputHash}:${routeRevision}`)
       .digest("hex");
 
-    if (!request.bypassCache && dataClass === "public_market") {
+    if (!sanitizedRequest.bypassCache && dataClass === "public_market") {
       const cachedResult = await this.cachedResult<T>(
         cacheKey,
-        request,
+        sanitizedRequest,
         input,
         inputHash,
         routeRevision,
@@ -1051,6 +1187,17 @@ export class AiGatewayService implements OnApplicationBootstrap {
         costPolicy,
       );
       if (cachedResult) return cachedResult;
+    }
+
+    if (switches.egressDisabled) {
+      throw new ServiceUnavailableException({
+        code: "AI_EGRESS_DISABLED",
+        message: "AI 外发总开关已关闭，仅允许缓存命中与本地规则运行",
+        deferred: true,
+        retryable: true,
+        dataClass,
+        costPolicy,
+      });
     }
 
     // A validated public-market cache remains usable while its upstream is in
@@ -1346,10 +1493,11 @@ export class AiGatewayService implements OnApplicationBootstrap {
       let providerBudgetReservation = 0;
       let quotaState: GatewayQuotaState = "normal";
       const candidateRequest: AiGatewayRequest<T> =
-        request.imageUrls?.length &&
+        sanitizedRequest.imageUrls?.length &&
         !modelAcceptsImages(provider.id, candidate.model)
-          ? { ...request, imageUrls: undefined }
-          : request;
+          ? { ...sanitizedRequest, imageUrls: undefined }
+          : sanitizedRequest;
+      let requestDispatchedToUpstream = false;
       try {
         const reserved = await this.reserveProviderBudget(
           provider,
@@ -1368,16 +1516,24 @@ export class AiGatewayService implements OnApplicationBootstrap {
           quotaState,
           candidateDeadlineAt,
           deadlineAt,
+          () => {
+            requestDispatchedToUpstream = true;
+          },
         );
         if (providerBudgetReservation > 0) {
+          const actualUsage = extractActualUsageTokens(response.usage);
           const inputTokens = finiteNonnegative(response.usage?.prompt_tokens);
           const outputTokens = finiteNonnegative(
             response.usage?.completion_tokens,
           );
-          const usage =
-            inputTokens !== undefined && outputTokens !== undefined
-              ? Math.ceil(inputTokens + outputTokens)
-              : providerBudgetReservation;
+          const usage = actualUsage ?? providerBudgetReservation;
+          if (provider.id === "megaseek") {
+            this.quotaLedger.settle({
+              attemptId: run.id,
+              actualTokens: actualUsage,
+              upstreamHeaders: response.__upstreamHeaders,
+            });
+          }
           await this.prisma.aiRun.update({
             where: { id: run.id },
             data: { quotaReservation: usage, inputTokens, outputTokens },
@@ -1387,19 +1543,17 @@ export class AiGatewayService implements OnApplicationBootstrap {
         if (!content)
           throw new ModelCallError("模型返回为空", "EMPTY_RESPONSE", true);
 
-        let parsed: Record<string, unknown>;
-        try {
-          const value = JSON.parse(cleanJson(content)) as unknown;
-          if (!value || typeof value !== "object" || Array.isArray(value))
-            throw new Error("JSON root must be an object");
-          parsed = value as Record<string, unknown>;
-        } catch {
+        const extracted = extractSingleJsonObject(content);
+        if (!extracted.ok) {
           throw new ModelCallError(
-            "模型返回的 JSON 无法解析",
-            "INVALID_JSON",
+            extracted.message,
+            extracted.code === "EMPTY_RESPONSE"
+              ? "EMPTY_RESPONSE"
+              : "INVALID_JSON",
             true,
           );
         }
+        const parsed = extracted.value;
 
         let validation: ResponseValidationResult<T>;
         try {
@@ -1491,6 +1645,12 @@ export class AiGatewayService implements OnApplicationBootstrap {
         };
       } catch (error) {
         const normalized = this.normalizeError(error);
+        if (provider.id === "megaseek" && providerBudgetReservation > 0) {
+          this.quotaLedger.settle({
+            attemptId: run.id,
+            failedBeforeSend: !requestDispatchedToUpstream,
+          });
+        }
         errors.push({
           provider: provider.id,
           model: candidate.model,
@@ -1550,39 +1710,55 @@ export class AiGatewayService implements OnApplicationBootstrap {
     const catalogueUnavailable =
       errors.length > 0 &&
       [...errorCodes].every((code) => code === "CATALOGUE_UNAVAILABLE");
+    const dataPolicyBlocked =
+      errors.length > 0 &&
+      [...errorCodes].every((code) => code === "AI_GATEWAY_DATA_POLICY_BLOCKED");
+    const redisAdmissionUnavailable =
+      errors.length > 0 &&
+      [...errorCodes].every((code) => code === "AI_ADMISSION_REDIS_UNAVAILABLE");
     const quotaOrCooldown =
       errors.length > 0 &&
       [...errorCodes].every((code) =>
         [
           "RATE_LIMIT",
+          "INSUFFICIENT_QUOTA",
+          "UNKNOWN_RATE_LIMIT",
           "FREE_QUOTA_BUDGET",
           "MODEL_COOLDOWN",
           "CREDENTIAL_COOLDOWN",
           "CREDITS",
         ].includes(code),
       );
-    const terminalCode = deadlineExceeded
-      ? "AI_GATEWAY_DEADLINE_EXCEEDED"
-      : backgroundQuotaStopped
-        ? "AI_BACKGROUND_QUOTA_STOPPED"
-        : backgroundQuotaDegraded
-          ? "AI_BACKGROUND_QUOTA_DEGRADED"
-          : catalogueUnavailable
-            ? "AI_GATEWAY_CATALOGUE_UNAVAILABLE"
-            : quotaOrCooldown
-              ? "AI_GATEWAY_CAPACITY_COOLDOWN"
-              : "AI_GATEWAY_UNAVAILABLE";
-    const terminalMessage = deadlineExceeded
-      ? "AI 模型池已达到本轮时间上限，请重试"
-      : backgroundQuotaStopped
-        ? "每日额度已使用超过 95%，后台与填充任务已暂停，仅保留实时任务至 UTC 0 点自动恢复"
-        : backgroundQuotaDegraded
-          ? "每日额度已使用超过 80%，后台低优先级任务已降速，仅保留实时与高优先级任务全速运行"
-          : catalogueUnavailable
-            ? "模型目录暂时无法验证，系统已停止向未知模型发送请求"
-            : quotaOrCooldown
-              ? "免费额度或请求频率正在恢复，系统会在冷却结束后自动继续"
-              : "当前 AI 模型池均不可用，请稍后重试";
+    const terminalCode = dataPolicyBlocked
+      ? "AI_GATEWAY_DATA_POLICY_BLOCKED"
+      : redisAdmissionUnavailable
+        ? "AI_ADMISSION_REDIS_UNAVAILABLE"
+        : deadlineExceeded
+          ? "AI_GATEWAY_DEADLINE_EXCEEDED"
+          : backgroundQuotaStopped
+            ? "AI_BACKGROUND_QUOTA_STOPPED"
+            : backgroundQuotaDegraded
+              ? "AI_BACKGROUND_QUOTA_DEGRADED"
+              : catalogueUnavailable
+                ? "AI_GATEWAY_CATALOGUE_UNAVAILABLE"
+                : quotaOrCooldown
+                  ? "AI_GATEWAY_CAPACITY_COOLDOWN"
+                  : "AI_GATEWAY_UNAVAILABLE";
+    const terminalMessage = dataPolicyBlocked
+      ? "请求包含受禁止的私有或敏感数据，已被出口策略硬隔离"
+      : redisAdmissionUnavailable
+        ? "全局 Redis 准入服务暂不可用，已按安全策略暂停新外发请求"
+        : deadlineExceeded
+          ? "AI 模型池已达到本轮时间上限，请重试"
+          : backgroundQuotaStopped
+            ? "每日额度已使用超过 95%，后台与填充任务已暂停，仅保留实时任务至 UTC 0 点自动恢复"
+            : backgroundQuotaDegraded
+              ? "每日额度已使用超过 80%，后台低优先级任务已降速，仅保留实时与高优先级任务全速运行"
+              : catalogueUnavailable
+                ? "模型目录暂时无法验证，系统已停止向未知模型发送请求"
+                : quotaOrCooldown
+                  ? "免费额度或请求频率正在恢复，系统会在冷却结束后自动继续"
+                  : "当前 AI 模型池均不可用，请稍后重试";
     throw new ServiceUnavailableException({
       code: terminalCode,
       message: terminalMessage,
@@ -1919,6 +2095,51 @@ export class AiGatewayService implements OnApplicationBootstrap {
     return DEFAULT_RATE_LIMIT_RETRY_DELAY_MS;
   }
 
+  private async acquireGlobalAdmissionLease(
+    provider: AiProvider,
+    priority: AiRequestPriority,
+    quotaState: GatewayQuotaState,
+    deadlineAt: number,
+  ): Promise<GlobalAdmissionLease | undefined> {
+    if (provider !== "megaseek") return undefined;
+    const switches = readAiOpsSwitches();
+    this.globalAdmission.setBackgroundMaxConcurrency(
+      switches.backgroundMaxConcurrency,
+    );
+    for (;;) {
+      const now = Date.now();
+      if (now >= deadlineAt) throw this.deadlineError();
+      const decision = await this.globalAdmission.tryAcquire({
+        priority,
+        quotaState,
+      });
+      if (decision.granted) return decision.lease;
+      if (decision.reason === "redis_unavailable") {
+        throw new ModelCallError(
+          "全局 Redis 准入不可用，已按安全策略暂停外发",
+          "AI_ADMISSION_REDIS_UNAVAILABLE",
+          false,
+          true,
+        );
+      }
+      if (decision.reason === "quota_stopped") {
+        throw new ModelCallError(
+          "MegaSeek 当日额度已触发停止线，后台任务暂停",
+          "QUOTA_BACKGROUND_STOPPED",
+          false,
+          false,
+        );
+      }
+      const waitCap =
+        decision.reason === "concurrency_full" ||
+        decision.reason === "background_concurrency_full"
+          ? Math.min(decision.waitMs, 25)
+          : decision.waitMs;
+      if (now + waitCap >= deadlineAt) throw this.deadlineError();
+      await sleep(Math.min(waitCap, Math.max(1, deadlineAt - now)));
+    }
+  }
+
   private async callModel(
     provider: ProviderRuntime,
     model: string,
@@ -1927,26 +2148,18 @@ export class AiGatewayService implements OnApplicationBootstrap {
     quotaState: GatewayQuotaState,
     candidateDeadlineAt: number,
     gatewayDeadlineAt: number,
+    onDispatched?: () => void,
   ) {
-    const release = await this.acquireProviderSlot(
-      provider.id,
+    return this.callModelWithoutConcurrencyGate(
+      provider,
+      model,
+      request,
       priority,
       quotaState,
-      Math.min(candidateDeadlineAt, gatewayDeadlineAt),
+      candidateDeadlineAt,
+      gatewayDeadlineAt,
+      onDispatched,
     );
-    try {
-      return await this.callModelWithoutConcurrencyGate(
-        provider,
-        model,
-        request,
-        priority,
-        quotaState,
-        candidateDeadlineAt,
-        gatewayDeadlineAt,
-      );
-    } finally {
-      release();
-    }
   }
 
   private async callModelWithoutConcurrencyGate(
@@ -1957,10 +2170,27 @@ export class AiGatewayService implements OnApplicationBootstrap {
     quotaState: GatewayQuotaState,
     candidateDeadlineAt: number,
     gatewayDeadlineAt: number,
+    onDispatched?: () => void,
   ) {
-    const messages: Array<Record<string, unknown>> = request.messages.map(
-      (message) => ({ ...message }),
-    );
+    // K02 unbypassable egress check right before shaping/dispatching to upstream
+    const egressCheck = evaluateExternalEgress({
+      provider: provider.id,
+      task: request.task,
+      dataClass: request.dataClass ?? "user_private",
+      messages: request.messages,
+      imageUrls: request.imageUrls,
+    });
+    if (!egressCheck.allowed) {
+      throw new ModelCallError(
+        egressCheck.reason,
+        "AI_GATEWAY_DATA_POLICY_BLOCKED",
+        false,
+        true,
+      );
+    }
+
+    const messages: Array<Record<string, unknown>> =
+      egressCheck.sanitizedMessages.map((message) => ({ ...message }));
     if (request.imageUrls?.length && modelAcceptsImages(provider.id, model)) {
       const lastUser = [...messages]
         .reverse()
@@ -1993,46 +2223,183 @@ export class AiGatewayService implements OnApplicationBootstrap {
       let transientRetries = 0;
       for (;;) {
         const deadlineAt = Math.min(candidateDeadlineAt, gatewayDeadlineAt);
-        await this.waitForProviderRateSlot(
-          provider.id,
-          priority,
-          quotaState,
-          deadlineAt,
-        );
-        const remainingMs = deadlineAt - Date.now();
-        if (remainingMs <= 0)
-          throw gatewayDeadlineAt <= Date.now()
-            ? this.deadlineError()
-            : new ModelCallError("模型请求超时", "TIMEOUT", true);
-        const perAttemptTimeoutMs = modelTimeoutForTask(request.task);
-        const timeoutMs = Math.max(1, Math.min(perAttemptTimeoutMs, remainingMs));
-        const limitedByGatewayDeadline =
-          candidateDeadlineAt >= gatewayDeadlineAt &&
-          remainingMs <= perAttemptTimeoutMs;
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), timeoutMs);
+        // Acquire in-flight slot + global admission ONLY for the HTTP attempt;
+        // release BEFORE any retry sleep so backoff NEVER holds concurrency slots (K04/K05).
+        let pendingRetryDelayMs: number | undefined;
+        let releaseLocalSlot: (() => void) | undefined;
+        let globalLease: GlobalAdmissionLease | undefined;
+        let timeout: ReturnType<typeof setTimeout> | undefined;
         try {
-          const body = provider.normalizeRequestBody({
-            model,
-            messages,
-            max_tokens: request.maxTokens,
-            temperature: request.temperature ?? 0.1,
-          });
-          const response = await fetch(`${provider.apiUrl}/chat/completions`, {
-            method: "POST",
-            headers: provider.headers(true, request.task, credentialId),
-            body: JSON.stringify(body),
-            redirect: "error",
-            signal: controller.signal,
-          });
-          const responseText = await response.text().catch(() => "");
-          if (!response.ok) {
-            const normalized = this.responseError(
-              provider,
-              response.status,
-              responseText,
-              response.headers,
-            );
+          globalLease = await this.acquireGlobalAdmissionLease(
+            provider.id,
+            priority,
+            quotaState,
+            deadlineAt,
+          );
+          releaseLocalSlot = await this.acquireProviderSlot(
+            provider.id,
+            priority,
+            quotaState,
+            deadlineAt,
+          );
+          await this.waitForProviderRateSlot(
+            provider.id,
+            priority,
+            quotaState,
+            deadlineAt,
+          );
+          const remainingMs = deadlineAt - Date.now();
+          if (remainingMs <= 0)
+            throw gatewayDeadlineAt <= Date.now()
+              ? this.deadlineError()
+              : new ModelCallError("模型请求超时", "TIMEOUT", true);
+          const perAttemptTimeoutMs = modelTimeoutForTask(request.task);
+          const timeoutMs = Math.max(
+            1,
+            Math.min(perAttemptTimeoutMs, remainingMs),
+          );
+          const limitedByGatewayDeadline =
+            candidateDeadlineAt >= gatewayDeadlineAt &&
+            remainingMs <= perAttemptTimeoutMs;
+          const controller = new AbortController();
+          timeout = setTimeout(() => controller.abort(), timeoutMs);
+          try {
+            const body = provider.normalizeRequestBody({
+              model,
+              messages,
+              max_tokens: request.maxTokens,
+              temperature: request.temperature ?? 0.1,
+            });
+            onDispatched?.();
+            const response = await fetch(`${provider.apiUrl}/chat/completions`, {
+              method: "POST",
+              headers: provider.headers(true, request.task, credentialId),
+              body: JSON.stringify(body),
+              redirect: "error",
+              signal: controller.signal,
+            });
+            const responseText = await response.text().catch(() => "");
+            const upstreamHeaders = parseUpstreamQuotaHeaders(response.headers);
+            if (!response.ok) {
+              const normalized = this.responseError(
+                provider,
+                response.status,
+                responseText,
+                response.headers,
+              );
+              if (
+                provider.id === "megaseek" &&
+                normalized.code === "INSUFFICIENT_QUOTA"
+              ) {
+                const resetAt =
+                  normalized.rate.quotaResetAt ?? nextUtcDay(new Date());
+                this.quotaLedger.markQuotaExhausted(resetAt);
+                await this.globalAdmission
+                  .setCooldown(resetAt.getTime())
+                  .catch(() => undefined);
+                // K04 invariant: 0 retries on insufficient_quota before UTC reset!
+                throw normalized;
+              }
+              if (
+                this.shouldFailoverCredential(
+                  provider,
+                  normalized,
+                  allCredentialIds.length,
+                )
+              ) {
+                this.cooldownCredentialScope(
+                  provider,
+                  credentialId,
+                  allCredentialIds,
+                  normalized,
+                );
+                lastError = normalized;
+                moveToNextCredential = true;
+                break;
+              }
+              if (normalized.code === "RATE_LIMIT") {
+                const delayMs = this.rateLimitRetryDelayMs(response.headers);
+                if (provider.id === "megaseek") {
+                  const cooldownTarget =
+                    process.env.AI_429_RETRY_DELAY_MS !== undefined
+                      ? Date.now() + delayMs
+                      : (normalized.rate.cooldownUntil?.getTime() ??
+                        Date.now() + delayMs);
+                  await this.globalAdmission
+                    .recordRateLimitBackoff({
+                      cooldownUntilMs: cooldownTarget,
+                      throttleMultiplier: 0.8,
+                      dropBackgroundSlot: true,
+                    })
+                    .catch(() => undefined);
+                }
+                if (rateLimitRetries < retryPolicy.maxRateLimitRetries) {
+                  rateLimitRetries += 1;
+                  lastError = normalized;
+                  if (Date.now() + delayMs >= deadlineAt) throw normalized;
+                  pendingRetryDelayMs = delayMs;
+                } else {
+                  throw normalized;
+                }
+              } else {
+                const isTransient5xx = normalized.code === "PROVIDER_ERROR";
+                if (
+                  !normalized.retryable ||
+                  (!isTransient5xx && normalized.providerWide) ||
+                  transientRetries >= retryPolicy.maxTransientRetries
+                )
+                  throw normalized;
+                transientRetries += 1;
+                lastError = normalized;
+                const delayMs = httpRetryDelayMs(transientRetries);
+                if (Date.now() + delayMs >= deadlineAt)
+                  throw deadlineAt >= gatewayDeadlineAt
+                    ? this.deadlineError()
+                    : new ModelCallError("模型请求超时", "TIMEOUT", true);
+                pendingRetryDelayMs = delayMs;
+              }
+            } else {
+              if (!responseText.trim())
+                throw new ModelCallError(
+                  "模型返回空响应体",
+                  "EMPTY_RESPONSE",
+                  true,
+                );
+              try {
+                const payload = JSON.parse(responseText) as ChatPayload;
+                payload.__upstreamHeaders = upstreamHeaders;
+                this.clearCredentialCooldown(provider.id, credentialId);
+                return payload;
+              } catch {
+                throw new ModelCallError(
+                  "模型返回了无法解析的响应体",
+                  "INVALID_PROVIDER_JSON",
+                  true,
+                );
+              }
+            }
+          } catch (error) {
+            const abortedAtGatewayBoundary =
+              error instanceof Error &&
+              (error.name === "AbortError" || error.name === "TimeoutError") &&
+              limitedByGatewayDeadline;
+            const normalized =
+              Date.now() >= gatewayDeadlineAt || abortedAtGatewayBoundary
+                ? this.deadlineError()
+                : error instanceof AiSdkHttpError && error.statusCode
+                  ? error.statusCode >= 200 && error.statusCode < 300
+                    ? new ModelCallError(
+                        "模型返回了无法解析的响应体",
+                        "INVALID_PROVIDER_JSON",
+                        true,
+                      )
+                    : this.responseError(
+                        provider,
+                        error.statusCode,
+                        error.responseBody,
+                        error.responseHeaders,
+                      )
+                  : this.normalizeError(error);
             if (
               this.shouldFailoverCredential(
                 provider,
@@ -2054,114 +2421,38 @@ export class AiGatewayService implements OnApplicationBootstrap {
               if (rateLimitRetries < retryPolicy.maxRateLimitRetries) {
                 rateLimitRetries += 1;
                 lastError = normalized;
-                const delayMs = this.rateLimitRetryDelayMs(response.headers);
+                const delayMs = this.rateLimitRetryDelayMs();
                 if (Date.now() + delayMs >= deadlineAt) throw normalized;
-                await sleep(delayMs);
-                continue;
+                pendingRetryDelayMs = delayMs;
+              } else {
+                throw normalized;
               }
-              throw normalized;
-            }
-            const isTransient5xx = normalized.code === "PROVIDER_ERROR";
-            if (
-              !normalized.retryable ||
-              (!isTransient5xx && normalized.providerWide) ||
-              transientRetries >= retryPolicy.maxTransientRetries
-            )
-              throw normalized;
-            transientRetries += 1;
-            lastError = normalized;
-            const delayMs = httpRetryDelayMs(transientRetries);
-            if (Date.now() + delayMs >= deadlineAt)
-              throw deadlineAt >= gatewayDeadlineAt
-                ? this.deadlineError()
-                : new ModelCallError("模型请求超时", "TIMEOUT", true);
-            await sleep(delayMs);
-            continue;
-          }
-          if (!responseText.trim())
-            throw new ModelCallError(
-              "模型返回空响应体",
-              "EMPTY_RESPONSE",
-              true,
-            );
-          try {
-            const payload = JSON.parse(responseText) as ChatPayload;
-            this.clearCredentialCooldown(provider.id, credentialId);
-            return payload;
-          } catch {
-            throw new ModelCallError(
-              "模型返回了无法解析的响应体",
-              "INVALID_PROVIDER_JSON",
-              true,
-            );
-          }
-        } catch (error) {
-          const abortedAtGatewayBoundary =
-            error instanceof Error &&
-            (error.name === "AbortError" || error.name === "TimeoutError") &&
-            limitedByGatewayDeadline;
-          const normalized =
-            Date.now() >= gatewayDeadlineAt || abortedAtGatewayBoundary
-              ? this.deadlineError()
-              : error instanceof AiSdkHttpError && error.statusCode
-                ? error.statusCode >= 200 && error.statusCode < 300
-                  ? new ModelCallError(
-                      "模型返回了无法解析的响应体",
-                      "INVALID_PROVIDER_JSON",
-                      true,
-                    )
-                  : this.responseError(
-                      provider,
-                      error.statusCode,
-                      error.responseBody,
-                      error.responseHeaders,
-                    )
-                : this.normalizeError(error);
-          if (
-            this.shouldFailoverCredential(
-              provider,
-              normalized,
-              allCredentialIds.length,
-            )
-          ) {
-            this.cooldownCredentialScope(
-              provider,
-              credentialId,
-              allCredentialIds,
-              normalized,
-            );
-            lastError = normalized;
-            moveToNextCredential = true;
-            break;
-          }
-          if (normalized.code === "RATE_LIMIT") {
-            if (rateLimitRetries < retryPolicy.maxRateLimitRetries) {
-              rateLimitRetries += 1;
+            } else {
+              const isTransient5xx = normalized.code === "PROVIDER_ERROR";
+              if (
+                !normalized.retryable ||
+                (!isTransient5xx && normalized.providerWide) ||
+                transientRetries >= retryPolicy.maxTransientRetries
+              )
+                throw normalized;
+              transientRetries += 1;
               lastError = normalized;
-              const delayMs = this.rateLimitRetryDelayMs();
-              if (Date.now() + delayMs >= deadlineAt) throw normalized;
-              await sleep(delayMs);
-              continue;
+              const delayMs = httpRetryDelayMs(transientRetries);
+              if (Date.now() + delayMs >= candidateDeadlineAt)
+                throw candidateDeadlineAt >= gatewayDeadlineAt
+                  ? this.deadlineError()
+                  : new ModelCallError("模型请求超时", "TIMEOUT", true);
+              pendingRetryDelayMs = delayMs;
             }
-            throw normalized;
           }
-          const isTransient5xx = normalized.code === "PROVIDER_ERROR";
-          if (
-            !normalized.retryable ||
-            (!isTransient5xx && normalized.providerWide) ||
-            transientRetries >= retryPolicy.maxTransientRetries
-          )
-            throw normalized;
-          transientRetries += 1;
-          lastError = normalized;
-          const delayMs = httpRetryDelayMs(transientRetries);
-          if (Date.now() + delayMs >= candidateDeadlineAt)
-            throw candidateDeadlineAt >= gatewayDeadlineAt
-              ? this.deadlineError()
-              : new ModelCallError("模型请求超时", "TIMEOUT", true);
-          await sleep(delayMs);
         } finally {
-          clearTimeout(timeout);
+          if (timeout) clearTimeout(timeout);
+          releaseLocalSlot?.();
+          await globalLease?.release();
+        }
+        if (pendingRetryDelayMs !== undefined) {
+          await sleep(pendingRetryDelayMs);
+          continue;
         }
       }
       if (moveToNextCredential) continue;
@@ -2352,47 +2643,51 @@ export class AiGatewayService implements OnApplicationBootstrap {
         false,
       );
     if (status === 429) {
-      // A 429 is only credential-scoped when the provider explicitly says so.
-      // Account/project/organization and unknown scopes are shared buckets;
-      // trying another alias would merely bypass the provider's limit and can
-      // violate its terms.  The registry carries the conservative scope so
-      // this decision does not depend on an error body being descriptive.
-      const retryAfterMs = durationMilliseconds(headers.get("retry-after"));
-      const resetRequestsMs = durationMilliseconds(
-        firstHeader(headers, [
-          "x-ratelimit-reset-requests",
-          "x-ratelimit-reset-requests-day",
-          "x-ratelimit-reset-requests-month",
-        ]),
-      );
-      const resetTokensMs = durationMilliseconds(
-        firstHeader(headers, [
-          "x-ratelimit-reset-tokens",
-          "x-ratelimit-reset-tokens-minute",
-          "x-ratelimit-reset-tokens-day",
-        ]),
-      );
-      const resetMs = Math.max(
-        retryAfterMs ?? 0,
-        resetRequestsMs ?? 0,
-        resetTokensMs ?? 0,
-      );
-      // The registry carries the conservative quota scope for the runtime:
-      // anything wider than a single credential means a 429 cools the whole
-      // provider instead of inviting a retry on another alias.
+      // K04: Split HTTP 429 into insufficient_quota (hard stop until UTC reset,
+      // 0 retries) vs rate_limit_error (Retry-After + positive jitter) vs unknown_429.
+      const classified = classify429Response({ responseText, headers });
       const providerWide = provider.quotaScope !== "credential";
-      const fallbackCooldown = providerWide ? 60_000 : 5 * 60_000;
-      const cooldownUntil = new Date(
-        Date.now() + Math.max(resetMs, fallbackCooldown),
-      );
+      const parsedQuota = parseUpstreamQuotaHeaders(headers);
+      if (classified.kind === "insufficient_quota") {
+        return new ModelCallError(
+          `${provider.label} 当日免费额度已耗尽，停止外发直至 UTC 重置`,
+          "INSUFFICIENT_QUOTA",
+          false,
+          true,
+          {
+            cooldownUntil: classified.cooldownUntil,
+            quotaResetAt: classified.quotaResetAt,
+            remainingTokens: 0,
+            remainingRequests: finiteInteger(
+              firstHeader(headers, [
+                "x-ratelimit-remaining-requests",
+                "x-ratelimit-remaining-requests-day",
+              ]),
+            ),
+          },
+        );
+      }
+      if (classified.kind === "unknown_429") {
+        return new ModelCallError(
+          `${provider.label} 返回未知类型 429，已保守暂停核对`,
+          "UNKNOWN_RATE_LIMIT",
+          false,
+          providerWide,
+          {
+            cooldownUntil: classified.cooldownUntil,
+            quotaResetAt: parsedQuota.quotaResetAt,
+            remainingTokens: parsedQuota.quotaRemaining,
+          },
+        );
+      }
       return new ModelCallError(
-        `${provider.label} 请求频率或免费额度已达限制`,
+        `${provider.label} 请求频率触发限流（rate_limit_error）`,
         "RATE_LIMIT",
         false,
         providerWide,
         {
-          cooldownUntil,
-          quotaResetAt: resetMs ? new Date(Date.now() + resetMs) : undefined,
+          cooldownUntil: classified.cooldownUntil,
+          quotaResetAt: parsedQuota.quotaResetAt,
           remainingRequests: finiteInteger(
             firstHeader(headers, [
               "x-ratelimit-remaining-requests",
@@ -2400,13 +2695,15 @@ export class AiGatewayService implements OnApplicationBootstrap {
               "x-ratelimit-remaining-requests-month",
             ]),
           ),
-          remainingTokens: finiteInteger(
-            firstHeader(headers, [
-              "x-ratelimit-remaining-tokens",
-              "x-ratelimit-remaining-tokens-minute",
-              "x-ratelimit-remaining-tokens-day",
-            ]),
-          ),
+          remainingTokens:
+            parsedQuota.quotaRemaining ??
+            finiteInteger(
+              firstHeader(headers, [
+                "x-ratelimit-remaining-tokens",
+                "x-ratelimit-remaining-tokens-minute",
+                "x-ratelimit-remaining-tokens-day",
+              ]),
+            ),
         },
       );
     }
@@ -2627,6 +2924,17 @@ export class AiGatewayService implements OnApplicationBootstrap {
   ): Promise<{ reservation: number; quotaState: GatewayQuotaState }> {
     if (provider.id === "megaseek") {
       const policy = megaseekResourcePolicy();
+      const exhausted = this.quotaLedger.isExhausted();
+      if (exhausted.exhausted) {
+        const resetAt = exhausted.resetAt ?? nextUtcDay(new Date());
+        throw new ModelCallError(
+          "MegaSeek 当日额度已耗尽，UTC 重置前禁止重试",
+          "INSUFFICIENT_QUOTA",
+          false,
+          true,
+          { cooldownUntil: resetAt, quotaResetAt: resetAt, remainingTokens: 0 },
+        );
+      }
       if (!policy.dailyTokenLimit)
         throw new ModelCallError(
           "MegaSeek 每日额度规则无效，AI 调用已暂停",
@@ -2645,7 +2953,7 @@ export class AiGatewayService implements OnApplicationBootstrap {
         request.messages,
         request.maxTokens,
       );
-      return this.prisma.$transaction(async (tx) => {
+      const result = await this.prisma.$transaction(async (tx) => {
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(610092001)`;
         const day = new Date();
         day.setUTCHours(0, 0, 0, 0);
@@ -2695,6 +3003,8 @@ export class AiGatewayService implements OnApplicationBootstrap {
         });
         return { reservation: estimated, quotaState };
       });
+      this.quotaLedger.reserve(runId, result.reservation);
+      return result;
     }
     if (provider.id === "zhipu") {
       const policy = zhipuResourcePolicy();

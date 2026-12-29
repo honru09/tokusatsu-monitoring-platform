@@ -116,7 +116,7 @@ describe("AI provider registry", () => {
     expect(shaped).not.toHaveProperty("reasoning_effort");
   });
 
-  it("keeps MegaSeek private and sensitive data blocked by default unless explicitly authorized", () => {
+  it("hard-blocks MegaSeek private and sensitive data even when MEGASEEK_PRIVATE_DATA_AUTHORIZED=true (K02)", () => {
     process.env.MEGASEEK_API_KEY = "test-megaseek-secret";
 
     expect(
@@ -129,10 +129,15 @@ describe("AI provider registry", () => {
     process.env.MEGASEEK_PRIVATE_DATA_AUTHORIZED = "true";
     expect(
       configuredProviderRuntimes()[0]?.allowsDataClass("user_private"),
-    ).toBe(true);
+    ).toBe(false);
     expect(
       configuredProviderRuntimes()[0]?.allowsDataClass("sensitive_image"),
-    ).toBe(true);
+    ).toBe(false);
+    const status = providerConfigurationStatuses().find(
+      (entry) => entry.provider === "megaseek",
+    );
+    expect(status?.privateDataAllowed).toBe(false);
+    expect(status?.configConflicts.length).toBeGreaterThan(0);
   });
 
   it("enforces the api.megaseek.dev domain whitelist and canonical /v1 path", () => {
@@ -200,7 +205,7 @@ describe("AI provider registry", () => {
     });
   });
 
-  it("keeps Zhipu private data behind its explicit authorization", () => {
+  it("hard-blocks Zhipu private data even when ZHIPU_PRIVATE_DATA_AUTHORIZED=true (K02)", () => {
     process.env.ZHIPU_API_KEY = "test-zhipu-secret";
 
     expect(
@@ -213,10 +218,15 @@ describe("AI provider registry", () => {
     process.env.ZHIPU_PRIVATE_DATA_AUTHORIZED = "true";
     expect(
       configuredProviderRuntimes()[0]?.allowsDataClass("user_private"),
-    ).toBe(true);
+    ).toBe(false);
     expect(
       configuredProviderRuntimes()[0]?.allowsDataClass("sensitive_image"),
-    ).toBe(true);
+    ).toBe(false);
+    const status = providerConfigurationStatuses().find(
+      (entry) => entry.provider === "zhipu",
+    );
+    expect(status?.privateDataAllowed).toBe(false);
+    expect(status?.configConflicts.length).toBeGreaterThan(0);
   });
 
   it("registers no runtime without MegaSeek or Zhipu credentials", () => {

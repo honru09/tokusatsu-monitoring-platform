@@ -22,6 +22,14 @@ import {
   MEGASEEK_DAILY_GROUP,
   MEGASEEK_MAX_OUTPUT_TOKENS,
 } from "./ai-config.js";
+import { readAiOpsSwitches } from "./ai-ops-switches.js";
+import {
+  buildTaskIdempotencyKey,
+  commitVersionedAiResult,
+  computeTaskInputDigest,
+  readItemVersioningState,
+  writeItemVersioningState,
+} from "./ai-result-versioning.js";
 import {
   MARKET_CONTENT_BRIEF_SCHEMA,
   batchDuplicateDetectionSchema,
@@ -691,6 +699,7 @@ export class AiFillerService {
   } = {}): Promise<FillerRunResult> {
     const requestedKind = options.kind ?? "auto";
     const cfg = this.config();
+    const opsSwitches = readAiOpsSwitches();
     const status = await this.gateway.resourceStatus();
     const quotaState: GatewayQuotaState =
       "quotaState" in status &&
@@ -702,11 +711,54 @@ export class AiFillerService {
           ? "normal"
           : "stopped";
 
+    if (opsSwitches.egressDisabled) {
+      return {
+        kind: requestedKind,
+        skipped: "egress_disabled",
+        stopped: true,
+        quotaState,
+        processed: 0,
+        failed: 0,
+        splits: 0,
+        requests: 0,
+        interrupted: false,
+      };
+    }
+
+    if (opsSwitches.backgroundDisabled) {
+      return {
+        kind: requestedKind,
+        skipped: "background_disabled",
+        stopped: true,
+        quotaState,
+        processed: 0,
+        failed: 0,
+        splits: 0,
+        requests: 0,
+        interrupted: false,
+      };
+    }
+
     if (!cfg.enabled) {
       return {
         kind: requestedKind,
         skipped: "filler_disabled",
         quotaState,
+        processed: 0,
+        failed: 0,
+        splits: 0,
+        requests: 0,
+        interrupted: false,
+      };
+    }
+
+    if (quotaState === "degraded" && opsSwitches.sprintDisabled) {
+      return {
+        kind: requestedKind,
+        skipped: "quota_80_sprint_disabled",
+        stopped: true,
+        quotaState,
+        quotaResetAt: "resetAt" in status ? String(status.resetAt ?? "") : undefined,
         processed: 0,
         failed: 0,
         splits: 0,
@@ -1074,7 +1126,7 @@ export class AiFillerService {
   ) {
     const canUpgradeClassification =
       enriched.confidence >= 0.75 || item.confidence < 0.7;
-    const itemUpdate: Prisma.ItemUpdateInput = {
+    const proposedFields: Record<string, unknown> = {
       titleZh: item.titleZh || enriched.titleZh,
       descriptionZh:
         item.descriptionZh ?? enriched.descriptionZh ?? item.descriptionRaw,
@@ -1082,15 +1134,82 @@ export class AiFillerService {
         item.conditionZh ?? enriched.conditionZh ?? item.conditionRaw,
       shippingZh: item.shippingZh ?? enriched.shippingZh,
       normalizedTitle: item.normalizedTitle || enriched.normalizedTitle,
-      translationStatus: "completed",
-      translatedAt: now,
-      detailsZh: mergeDeepAnalysisDetailsZh(
-        item.detailsZh,
-        enriched,
-      ) as Prisma.InputJsonValue,
-      extractionEvidence: mergeJsonObject(item.extractionEvidence, {
+      detailsZh: mergeDeepAnalysisDetailsZh(item.detailsZh, enriched),
+    };
+
+    if (canUpgradeClassification) {
+      if (
+        item.categoryIp === CategoryIp.unknown &&
+        enriched.categoryIp !== CategoryIp.unknown
+      )
+        proposedFields.categoryIp = enriched.categoryIp;
+      if (
+        item.categoryToyType === ToyType.unknown &&
+        enriched.categoryToyType !== ToyType.unknown
+      )
+        proposedFields.categoryToyType = enriched.categoryToyType;
+      if (
+        item.manufacturer === Manufacturer.unknown &&
+        enriched.manufacturer !== Manufacturer.unknown
+      )
+        proposedFields.manufacturer = enriched.manufacturer;
+      if (
+        item.conditionGrade === ConditionGrade.unknown &&
+        enriched.conditionGrade !== ConditionGrade.unknown
+      )
+        proposedFields.conditionGrade = enriched.conditionGrade;
+      if (item.quantityEst == null && enriched.quantityEst != null)
+        proposedFields.quantityEst = enriched.quantityEst;
+    }
+
+    const versioningState = readItemVersioningState(item.extractionEvidence);
+    const taskKind = mode === "backfill" ? "backfill" : "deep_analysis";
+    const inputDigest = computeTaskInputDigest(taskKind, {
+      titleRaw: item.titleRaw,
+      descriptionRaw: item.descriptionRaw,
+      conditionRaw: item.conditionRaw,
+      sourceKey: item.source.key,
+    });
+    const idempotencyKey = buildTaskIdempotencyKey({
+      subjectId: item.id,
+      task: taskKind,
+      inputDigest,
+      snapshotVersion: versioningState.snapshotVersion,
+      contractVersion: "batch_item_enrichment@1",
+    });
+
+    const commit = commitVersionedAiResult(versioningState, {
+      task: taskKind,
+      attemptId: `${mode}:${item.id}:${now.getTime()}`,
+      idempotencyKey,
+      inputDigest,
+      currentInputDigest: inputDigest,
+      expectedSnapshotVersion: versioningState.snapshotVersion,
+      contractVersion: "batch_item_enrichment@1",
+      modelVersion,
+      currentItemValues: {
+        titleZh: item.titleZh,
+        descriptionZh: item.descriptionZh,
+        conditionZh: item.conditionZh,
+        shippingZh: item.shippingZh,
+        categoryIp: item.categoryIp,
+        categoryToyType: item.categoryToyType,
+        manufacturer: item.manufacturer,
+        conditionGrade: item.conditionGrade,
+        quantityEst: item.quantityEst,
+        normalizedTitle: item.normalizedTitle,
+        detailsZh: item.detailsZh,
+      },
+      proposedFields,
+      now,
+    });
+
+    const nextExtractionEvidence = writeItemVersioningState(
+      mergeJsonObject(item.extractionEvidence, {
         deepAnalysis: {
           version: 1,
+          versionId: commit.versionId,
+          status: commit.status,
           analyzedAt: now.toISOString(),
           model: modelVersion,
           sellingPointsZh: enriched.sellingPointsZh,
@@ -1100,35 +1219,24 @@ export class AiFillerService {
           confidence: enriched.confidence,
         },
       }),
-    };
+      commit.nextState,
+    ) as Prisma.InputJsonValue;
 
-    if (canUpgradeClassification) {
-      if (
-        item.categoryIp === CategoryIp.unknown &&
-        enriched.categoryIp !== CategoryIp.unknown
-      )
-        itemUpdate.categoryIp = enriched.categoryIp;
-      if (
-        item.categoryToyType === ToyType.unknown &&
-        enriched.categoryToyType !== ToyType.unknown
-      )
-        itemUpdate.categoryToyType = enriched.categoryToyType;
-      if (
-        item.manufacturer === Manufacturer.unknown &&
-        enriched.manufacturer !== Manufacturer.unknown
-      )
-        itemUpdate.manufacturer = enriched.manufacturer;
-      if (
-        item.conditionGrade === ConditionGrade.unknown &&
-        enriched.conditionGrade !== ConditionGrade.unknown
-      )
-        itemUpdate.conditionGrade = enriched.conditionGrade;
-      if (item.quantityEst == null && enriched.quantityEst != null)
-        itemUpdate.quantityEst = enriched.quantityEst;
-      if (enriched.confidence > item.confidence) {
-        itemUpdate.confidence = enriched.confidence;
-        if (enriched.confidence >= 0.85) itemUpdate.needsReview = false;
-      }
+    const itemUpdate: Prisma.ItemUpdateInput = {
+      ...(commit.itemPatch as Prisma.ItemUpdateInput),
+      extractionEvidence: nextExtractionEvidence,
+    };
+    if (commit.appliedFields.includes("titleZh")) {
+      itemUpdate.translationStatus = "completed";
+      itemUpdate.translatedAt = now;
+    }
+    if (
+      canUpgradeClassification &&
+      commit.appliedFields.length > 0 &&
+      enriched.confidence > item.confidence
+    ) {
+      itemUpdate.confidence = enriched.confidence;
+      if (enriched.confidence >= 0.85) itemUpdate.needsReview = false;
     }
 
     const classificationsToCreate: Prisma.ItemClassificationCreateManyInput[] = [
@@ -1137,6 +1245,11 @@ export class AiFillerService {
         classifierType: FILLER_CLASSIFIER_TYPES.deep_analysis,
         modelVersion,
         result: {
+          versionId: commit.versionId,
+          status: commit.status,
+          appliedFields: commit.appliedFields,
+          skippedLockedFields: commit.skippedLockedFields,
+          skippedDisabledFields: commit.skippedDisabledFields,
           sellingPointsZh: enriched.sellingPointsZh,
           jianlouRationaleZh: enriched.jianlouRationaleZh,
           priceComparisonZh: enriched.priceComparisonZh,
@@ -1152,6 +1265,8 @@ export class AiFillerService {
         classifierType: FILLER_CLASSIFIER_TYPES.backfill,
         modelVersion,
         result: {
+          versionId: commit.versionId,
+          status: commit.status,
           categoryIp: enriched.categoryIp,
           categoryToyType: enriched.categoryToyType,
           manufacturer: enriched.manufacturer,

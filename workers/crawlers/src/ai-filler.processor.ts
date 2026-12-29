@@ -22,6 +22,11 @@ export type FillerApiResponse = {
 export function aiFillerWorkerEnabled(
   env: Record<string, string | undefined> = process.env,
 ) {
+  const egressOff = env.AI_EGRESS_DISABLED?.trim().toLowerCase();
+  if (egressOff === "true" || egressOff === "1" || egressOff === "on")
+    return false;
+  const bgOff = env.AI_BACKGROUND_DISABLED?.trim().toLowerCase();
+  if (bgOff === "true" || bgOff === "1" || bgOff === "on") return false;
   const raw = env.AI_FILLER_ENABLED?.trim().toLowerCase();
   if (raw === "false" || raw === "0" || raw === "off") return false;
   return automaticBackgroundAiEnabled();
