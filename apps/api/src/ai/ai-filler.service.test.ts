@@ -526,4 +526,86 @@ describe("AiFillerService", () => {
     expect(groups[0]?.items.map((i) => i.id)).toEqual(["1", "2"]);
     expect(singletons.map((i) => i.id)).toEqual(["3"]);
   });
+
+  it("K08/K09: yields on foreground preemption & surge, preserves trailing negation during pruning, and keeps needsReview=true on 箱のみ/本体なし", async () => {
+    const gateway = {
+      resourceStatus: vi.fn().mockResolvedValue({
+        configured: true,
+        available: true,
+        quotaState: "normal",
+      }),
+      executeJson: vi.fn(),
+    };
+    const productAi = { execute: vi.fn() };
+    const prisma = createPrismaMock();
+    const service = new AiFillerService(
+      prisma as never,
+      gateway as never,
+      productAi as never,
+    );
+
+    // Foreground preemption pauses filler immediately
+    const preempted = await service.runFillerCycle({
+      kind: "backfill",
+      foregroundActive: true,
+    });
+    expect(preempted.skipped).toBe("foreground_preempted");
+    expect(productAi.execute).not.toHaveBeenCalled();
+
+    // 300-item surge pauses filler immediately
+    const surgePaused = await service.runFillerCycle({
+      kind: "backfill",
+      freshPendingCount: 300,
+    });
+    expect(surgePaused.skipped).toBe("spike_surge_pause_backlog");
+    expect(productAi.execute).not.toHaveBeenCalled();
+
+    // Long description with trailing "本体なし・箱のみ" keeps tail & forces needsReview=true
+    const longRiskItem = makePublicItem({
+      id: "risk-tail-1",
+      titleRaw: "CSM ファイズドライバー",
+      descriptionRaw: `ご覧いただきありがとうございます。\n${"通常の説明文です。".repeat(280)}\n※本体なし・箱のみ`,
+      needsReview: false,
+      confidence: 0.5,
+    });
+    prisma.item.findMany
+      .mockResolvedValueOnce([longRiskItem])
+      .mockResolvedValueOnce([{ priceCurrent: 15000 }]);
+    productAi.execute.mockImplementation(
+      async (_op: string, input: { messages: Array<{ content: string }> }) => {
+        const parsed = JSON.parse(input.messages[1]!.content) as {
+          items: Array<{
+            itemId: string;
+            descriptionRaw: string;
+            deterministicFacts: { riskFlags: string[] };
+          }>;
+        };
+        // Tail negation MUST survive pruning into the prompt payload
+        expect(parsed.items[0]?.descriptionRaw).toContain("本体なし・箱のみ");
+        expect(parsed.items[0]?.deterministicFacts.riskFlags).toContain("box_only");
+        expect(parsed.items[0]?.deterministicFacts.riskFlags).toContain(
+          "main_body_missing",
+        );
+        return {
+          model: "deepseek-v4.1-flash",
+          data: {
+            items: [{ ...makeEnrichment("risk-tail-1"), confidence: 0.96 }],
+          },
+        };
+      },
+    );
+
+    const res = await service.runFillerCycle({ kind: "backfill" });
+    expect(res.processed).toBe(1);
+    expect(res.details?.batchTelemetry).toBeDefined();
+    // Even though AI returned confidence 0.96, K09 guard MUST keep needsReview = true!
+    expect(prisma.item.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: "risk-tail-1" },
+        data: expect.objectContaining({
+          needsReview: true,
+        }),
+      }),
+    );
+  });
 });

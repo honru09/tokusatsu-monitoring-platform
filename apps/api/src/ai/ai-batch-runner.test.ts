@@ -1,6 +1,7 @@
 import { ServiceUnavailableException } from "@nestjs/common";
 import { describe, expect, it, vi } from "vitest";
 import {
+  executePartialFailureBatch,
   executeSplittableBatch,
   isSplittableBatchError,
   packBatchesByBudget,
@@ -113,5 +114,60 @@ describe("executeSplittableBatch", () => {
     expect(result.results).toEqual(["ok:1", "ok:2"]);
     expect(result.interrupted).toBe(true);
     expect(executeSlice).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("executePartialFailureBatch (K08)", () => {
+  it("retains verified items and retries ONLY bad items on partial quality failure", async () => {
+    const calls: string[][] = [];
+    let attempt = 0;
+    const result = await executePartialFailureBatch(
+      ["item-1", "item-bad", "item-3"],
+      async (slice) => {
+        attempt += 1;
+        calls.push([...slice]);
+        if (attempt === 1) {
+          return ["ok:item-1", "BAD", "ok:item-3"];
+        }
+        return slice.map((item) => `fixed:${item}`);
+      },
+      (_item, value) =>
+        value === "BAD"
+          ? { ok: false, reason: "negation_fact_missing" }
+          : { ok: true, value },
+      { maxBadItemRetries: 1 },
+    );
+
+    expect(result.orderedResults).toEqual([
+      "ok:item-1",
+      "fixed:item-bad",
+      "ok:item-3",
+    ]);
+    expect(result.passedCount).toBe(3);
+    expect(result.failedItems).toEqual([]);
+    expect(result.retriedBadItems).toBe(1);
+    expect(calls).toEqual([["item-1", "item-bad", "item-3"], ["item-bad"]]);
+  });
+
+  it("splits immediately without re-running full slice when JSON boundary is unparseable", async () => {
+    const calls: string[][] = [];
+    const result = await executePartialFailureBatch(
+      ["a", "b", "c", "d"],
+      async (slice) => {
+        calls.push([...slice]);
+        if (slice.length > 2) throw new SyntaxError("Unexpected end of JSON");
+        return slice.map((s) => `zh:${s}`);
+      },
+      (_item, value) => ({ ok: true, value }),
+    );
+
+    expect(result.orderedResults).toEqual(["zh:a", "zh:b", "zh:c", "zh:d"]);
+    expect(result.splits).toBe(1);
+    expect(result.requests).toBe(3);
+    expect(calls).toEqual([
+      ["a", "b", "c", "d"],
+      ["a", "b"],
+      ["c", "d"],
+    ]);
   });
 });

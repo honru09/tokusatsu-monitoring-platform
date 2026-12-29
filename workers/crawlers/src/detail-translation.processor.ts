@@ -1,5 +1,13 @@
 import { ItemStatus, prisma, Prisma, ToyType } from "@tokusatsu/db";
-import { normalizeHttpBaseUrl } from "@tokusatsu/shared";
+import {
+  BatchTelemetryRecorder,
+  normalizeHttpBaseUrl,
+  planUnifiedBatches,
+  unifiedBatcherConfigFromEnv,
+  type BatchGroupMetrics,
+  type SurgePolicyDecision,
+  type UnifiedBatcherConfig,
+} from "@tokusatsu/shared";
 import {
   automaticBackgroundAiEnabled,
   isAutomaticAiUnavailable,
@@ -11,15 +19,33 @@ type TranslationFetch = (
   init?: RequestInit,
 ) => Promise<Response>;
 
+export type PendingDetailItem = {
+  id: string;
+  titleRaw?: string;
+  descriptionRaw?: string | null;
+  detectedAt?: Date | string | null;
+  auctionEndAt?: Date | string | null;
+  priorityHint?: "realtime" | "high" | "background";
+  sourceKey?: string;
+  alreadyCached?: boolean;
+};
+
 type BatchDependencies = {
-  findPending: (limit: number) => Promise<Array<{ id: string }>>;
+  findPending: (limit: number) => Promise<Array<PendingDetailItem>>;
   countPending: () => Promise<number>;
   /** Re-read one item immediately before its AI call; false skips it. */
-  revalidateItem?: (item: { id: string }) => Promise<boolean>;
+  revalidateItem?: (item: PendingDetailItem) => Promise<boolean>;
   fetcher?: TranslationFetch;
   apiBaseUrl?: string;
   batchSize?: number;
   wait?: (milliseconds: number) => Promise<void>;
+  nowMs?: number;
+  foregroundActive?: boolean;
+  foregroundPendingCount?: number;
+  freshPendingCountOverride?: number;
+  maxBadItemRetries?: number;
+  config?: UnifiedBatcherConfig;
+  includeTelemetry?: boolean;
 };
 
 export class DetailTranslationUnavailableError extends Error {
@@ -56,11 +82,14 @@ async function unavailableCode(response: Response) {
         "AI_GATEWAY_NO_FREE_MODEL",
         "AI_BACKGROUND_QUOTA_DEGRADED",
         "AI_BACKGROUND_QUOTA_STOPPED",
+        "AI_EGRESS_DISABLED",
+        "AI_BACKGROUND_DISABLED",
+        "AI_ADMISSION_REDIS_UNAVAILABLE",
       ].includes(payload.code)
     )
       return "AI_GATEWAY_UNAVAILABLE";
   } catch {}
-  if (/AI Gateway|B\.AI|模型路由均不可用/i.test(body))
+  if (/AI Gateway|MegaSeek|模型路由均不可用/i.test(body))
     return "AI_GATEWAY_UNAVAILABLE";
   return undefined;
 }
@@ -74,12 +103,16 @@ export async function fetchTranslationWithRetry(
   fetcher: TranslationFetch = fetch,
   wait: (milliseconds: number) => Promise<void> = sleep,
   attempts = 4,
+  priority?: "realtime" | "high" | "background",
 ) {
   let lastError: unknown;
+  const headers: Record<string, string> = { accept: "application/json" };
+  if (priority) headers["x-ai-priority"] = priority;
+
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     try {
       const response = await fetcher(url, {
-        headers: { accept: "application/json" },
+        headers,
         signal: AbortSignal.timeout(
           Math.max(
             250_000,
@@ -97,19 +130,7 @@ export async function fetchTranslationWithRetry(
           "AI Gateway unavailable",
           blockingCode,
         );
-      if (response.status !== 429 && response.status < 500) {
-        throw new Error(`Detail translation API ${response.status}`);
-      }
-      lastError = new Error(`Detail translation API ${response.status}`);
-      await response.arrayBuffer().catch(() => undefined);
-      if (attempt < attempts) {
-        const retryAfter = Number(response.headers.get("retry-after"));
-        await wait(
-          Number.isFinite(retryAfter)
-            ? Math.max(2_000, retryAfter * 1_000)
-            : Math.min(30_000, 2_000 * 2 ** (attempt - 1)),
-        );
-      }
+      throw new Error(`Detail translation API ${response.status}`);
     } catch (error) {
       if (error instanceof DetailTranslationUnavailableError) throw error;
       lastError = error;
@@ -128,49 +149,195 @@ export async function processDetailTranslationBatch(
   const rawBatchSize = dependencies.batchSize ?? 8;
   const batchSize = Math.max(
     1,
-    Math.min(12, Number.isFinite(rawBatchSize) ? Math.floor(rawBatchSize) : 8),
+    Math.min(
+      50,
+      Number.isFinite(rawBatchSize) ? Math.floor(rawBatchSize) : 8,
+    ),
   );
   const items = await dependencies.findPending(batchSize);
   if (items.length === 0) return { translated: 0, failed: 0, remaining: 0 };
 
+  const config = dependencies.config ?? unifiedBatcherConfigFromEnv();
   const baseUrl = normalizeHttpBaseUrl(dependencies.apiBaseUrl);
-  const results = await Promise.allSettled(
-    items.map(async (item) => {
-      // The shared AI guard can hold a call while a status refresh or an
-      // operator action moves the item; re-check it before spending one.
-      if (
-        dependencies.revalidateItem &&
-        !(await dependencies.revalidateItem(item))
-      )
-        return null;
-      const response = await runAutomaticAiTask(
-        `detail:${item.id}`,
-        () =>
-          fetchTranslationWithRetry(
-            `${baseUrl}/analysis/item/${encodeURIComponent(item.id)}?costPolicy=free_only`,
-            dependencies.fetcher ?? fetch,
-            dependencies.wait ?? sleep,
-          ),
-        undefined,
-        { authorization: "free" },
-      );
-      const payload = (await response.json()) as { translation?: unknown };
-      if (!payload.translation)
-        throw new Error(`Detail translation returned no item for ${item.id}`);
-      return item.id;
-    }),
+  const fetcher = dependencies.fetcher ?? fetch;
+  const wait = dependencies.wait ?? sleep;
+  const maxBadItemRetries = Math.max(
+    0,
+    Math.min(2, dependencies.maxBadItemRetries ?? 0),
   );
-  const translated = results.filter(
-    (result) => result.status === "fulfilled" && result.value != null,
-  ).length;
-  const skippedItems = results.filter(
-    (result) => result.status === "fulfilled" && result.value == null,
-  ).length;
-  const failed = results.length - translated - skippedItems;
-  const unavailable = results.find(
-    (result) =>
-      result.status === "rejected" && isAutomaticAiUnavailable(result.reason),
+  const recorder = new BatchTelemetryRecorder();
+
+  const plan = planUnifiedBatches(
+    items.map((item) => ({
+      id: item.id,
+      text: `${item.titleRaw ?? ""}\n${item.descriptionRaw ?? ""}`.trim(),
+      payload: item,
+      detectedAt: item.detectedAt,
+      auctionEndAt: item.auctionEndAt,
+      priorityHint: item.priorityHint,
+      sourceKey: item.sourceKey,
+      alreadyCached: item.alreadyCached,
+    })),
+    {
+      task: "detail",
+      nowMs: dependencies.nowMs,
+      foregroundActive: dependencies.foregroundActive,
+      foregroundPendingCount: dependencies.foregroundPendingCount,
+      freshPendingCountOverride: dependencies.freshPendingCountOverride,
+      backlogBatchSizeOverride: Math.min(12, batchSize),
+      pruneDetailMaxChars: 4_500,
+      config,
+    },
   );
+
+  const batchesToRun =
+    !config.enabled || config.shadowMode
+      ? [
+          {
+            batchId: "legacy:detail#1",
+            groupKey: "detail:legacy:mixed:short:normal:any",
+            task: "detail" as const,
+            deadlineBucket: "backlog" as const,
+            language: "mixed" as const,
+            lengthTier: "short" as const,
+            riskTier: "normal" as const,
+            priority: "background" as const,
+            targetBatchSize: items.length,
+            estimatedChars: 0,
+            isolatedUltraLong: false,
+            items: plan.batches.flatMap((batch) => batch.items),
+          },
+        ]
+      : plan.batches;
+
+  let translated = plan.cachedItems.length;
+  let skippedItems = 0;
+  let failed = 0;
+  let retriedBadItems = 0;
+  let unavailable = false;
+  const batchSizes: number[] = [];
+
+  const executeOne = async (
+    item: PendingDetailItem,
+    priority: "realtime" | "high" | "background",
+    isRetry = false,
+  ): Promise<{ id: string; cached?: boolean } | null> => {
+    // The shared AI guard can hold a call while a status refresh or an
+    // operator action moves the item; re-check it before spending one.
+    if (
+      dependencies.revalidateItem &&
+      !(await dependencies.revalidateItem(item))
+    )
+      return null;
+    const response = await runAutomaticAiTask(
+      `detail:${isRetry ? "retry:" : ""}${item.id}`,
+      () =>
+        fetchTranslationWithRetry(
+          `${baseUrl}/analysis/item/${encodeURIComponent(item.id)}?costPolicy=free_only`,
+          fetcher,
+          wait,
+          isRetry ? 1 : 4,
+          priority === "background" ? undefined : priority,
+        ),
+      undefined,
+      { authorization: "free" },
+    );
+    const payload = (await response.json()) as {
+      translation?: unknown;
+      cached?: boolean;
+    };
+    if (!payload.translation)
+      throw new Error(`Detail translation returned no item for ${item.id}`);
+    return { id: item.id, cached: Boolean(payload.cached) };
+  };
+
+  for (const batch of batchesToRun) {
+    const startedAt = Date.now();
+    const sliceItems = batch.items.map((entry) => entry.payload);
+    batchSizes.push(sliceItems.length);
+
+    const results = await Promise.allSettled(
+      sliceItems.map((item) => executeOne(item, batch.priority, false)),
+    );
+
+    let batchPassed = 0;
+    let batchFailed = 0;
+    let batchCacheHits = 0;
+    let batchRetried = 0;
+    const retryableBadItems: PendingDetailItem[] = [];
+
+    for (let i = 0; i < results.length; i += 1) {
+      const result = results[i]!;
+      const item = sliceItems[i]!;
+      if (result.status === "fulfilled") {
+        if (result.value == null) {
+          skippedItems += 1;
+        } else {
+          batchPassed += 1;
+          if (result.value.cached) batchCacheHits += 1;
+        }
+      } else if (isAutomaticAiUnavailable(result.reason)) {
+        unavailable = true;
+        batchFailed += 1;
+      } else if (maxBadItemRetries > 0) {
+        retryableBadItems.push(item);
+      } else {
+        batchFailed += 1;
+      }
+    }
+
+    // Partial failure: keep all verified sibling items and retry ONLY bad items.
+    if (!unavailable && retryableBadItems.length > 0) {
+      for (const badItem of retryableBadItems) {
+        let recovered = false;
+        for (let retry = 0; retry < maxBadItemRetries; retry += 1) {
+          batchRetried += 1;
+          retriedBadItems += 1;
+          try {
+            const retried = await executeOne(badItem, batch.priority, true);
+            if (retried == null) {
+              skippedItems += 1;
+              recovered = true;
+              break;
+            }
+            batchPassed += 1;
+            if (retried.cached) batchCacheHits += 1;
+            recovered = true;
+            break;
+          } catch (retryErr) {
+            if (isAutomaticAiUnavailable(retryErr)) {
+              unavailable = true;
+              break;
+            }
+          }
+        }
+        if (!recovered) batchFailed += 1;
+        if (unavailable) break;
+      }
+    }
+
+    translated += batchPassed;
+    failed += batchFailed;
+
+    recorder.record({
+      groupKey: batch.groupKey,
+      task: "detail",
+      deadlineBucket: batch.deadlineBucket,
+      language: batch.language,
+      lengthTier: batch.lengthTier,
+      riskTier: batch.riskTier,
+      plannedItems: sliceItems.length,
+      sentItems: sliceItems.length,
+      passedItems: batchPassed,
+      failedItems: batchFailed,
+      retriedBadItems: batchRetried,
+      cacheHits: batchCacheHits,
+      truncatedItems: batch.items.filter((entry) => entry.pruned?.truncated)
+        .length,
+      durationMs: Date.now() - startedAt,
+    });
+  }
+
   const remaining = await dependencies.countPending();
   if (failed > 0)
     console.warn(
@@ -182,13 +349,36 @@ export async function processDetailTranslationBatch(
         remaining,
       }),
     );
-  return {
+
+  const baseResult: {
+    translated: number;
+    failed: number;
+    remaining: number;
+    skippedItems?: number;
+    deferred?: boolean;
+    deferredBacklogCount?: number;
+    retriedBadItems?: number;
+    cachedHits?: number;
+    batchSizes?: number[];
+    surgePolicy?: SurgePolicyDecision;
+    telemetry?: BatchGroupMetrics[];
+  } = {
     translated,
     failed,
     remaining,
     ...(skippedItems ? { skippedItems } : {}),
     ...(unavailable ? { deferred: true } : {}),
   };
+
+  if (dependencies.includeTelemetry) {
+    baseResult.deferredBacklogCount = plan.deferredBacklogItems.length;
+    baseResult.retriedBadItems = retriedBadItems;
+    baseResult.cachedHits = plan.cachedItems.length;
+    baseResult.batchSizes = batchSizes;
+    baseResult.surgePolicy = plan.surgePolicy;
+    baseResult.telemetry = recorder.snapshot();
+  }
+  return baseResult;
 }
 
 /**
@@ -221,21 +411,31 @@ async function itemStillEligibleForDetailTranslation(itemId: string) {
   return row != null;
 }
 
-async function findPendingHistoricalItems(limit: number) {
+async function findPendingHistoricalItems(
+  limit: number,
+): Promise<PendingDetailItem[]> {
   const commonWhere = detailTranslationItemWhere;
+  const select = {
+    id: true,
+    titleRaw: true,
+    descriptionRaw: true,
+    detectedAt: true,
+    auctionEndAt: true,
+  } satisfies Prisma.ItemSelect;
+
   const pending = await prisma.item.findMany({
     where: {
       ...commonWhere,
       translationStatus: "pending",
     },
-    select: { id: true },
+    select,
     orderBy: [{ detectedAt: "asc" }, { id: "asc" }],
     take: limit,
   });
   if (pending.length >= limit) return pending;
   const failed = await prisma.item.findMany({
     where: { ...commonWhere, translationStatus: "failed" },
-    select: { id: true },
+    select,
     orderBy: [{ updatedAt: "asc" }, { id: "asc" }],
     take: limit - pending.length,
   });
@@ -249,7 +449,7 @@ async function findPendingHistoricalItems(limit: number) {
       translationStatus: "processing",
       updatedAt: { lt: new Date(Date.now() - 15 * 60_000) },
     },
-    select: { id: true },
+    select,
     orderBy: [{ updatedAt: "asc" }, { id: "asc" }],
     take: limit - pending.length - failed.length,
   });
@@ -265,7 +465,10 @@ async function countPendingHistoricalItems() {
   });
 }
 
-export async function processDetailTranslation() {
+export async function processDetailTranslation(options?: {
+  foregroundActive?: boolean;
+  includeTelemetry?: boolean;
+}) {
   return processDetailTranslationBatch({
     findPending: findPendingHistoricalItems,
     countPending: countPendingHistoricalItems,
@@ -273,5 +476,8 @@ export async function processDetailTranslation() {
     fetcher: fetch,
     apiBaseUrl: normalizeHttpBaseUrl(process.env.API_INTERNAL_URL),
     batchSize: Number(process.env.DETAIL_TRANSLATION_BATCH_SIZE ?? 8),
+    maxBadItemRetries: 1,
+    foregroundActive: options?.foregroundActive,
+    includeTelemetry: options?.includeTelemetry,
   });
 }

@@ -156,4 +156,25 @@ describe("ai-filler worker processor", () => {
     await processAiFiller({ fetcher, now: () => now });
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
+
+  it("K08: pauses immediately on foreground preemption or 90/300-item fresh surges without calling API", async () => {
+    vi.stubEnv("BACKGROUND_AI_FREE_AUTOMATION_ENABLED", "true");
+    vi.stubEnv("AI_FILLER_ENABLED", "true");
+    vi.stubEnv("AI_INTERNAL_TOKEN", "secret-token");
+    const fetcher = vi.fn();
+
+    await expect(
+      processAiFiller({ fetcher, foregroundActive: true }),
+    ).resolves.toEqual({
+      skipped: "foreground_preempted",
+      deferred: true,
+    });
+    await expect(
+      processAiFiller({ fetcher, freshPendingCount: 90 }),
+    ).resolves.toEqual({
+      skipped: "fresh_surge_pause_backlog",
+      deferred: true,
+    });
+    expect(fetcher).not.toHaveBeenCalled();
+  });
 });

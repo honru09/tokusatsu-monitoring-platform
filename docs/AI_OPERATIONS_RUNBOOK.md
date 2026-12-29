@@ -40,3 +40,13 @@ Each switch is independent and can be toggled in `.env` + container restart with
 1. Verify 24h baseline via `GET /ai/baseline`: zero `RATE_LIMIT` 429s, `reconciliationDriftRatio <= 0.01`, healthy Redis admission.
 2. Set `BACKGROUND_AI_MAX_CONCURRENCY=2` in `.env` and restart `api` and `worker`.
 3. Roll back immediately to `BACKGROUND_AI_MAX_CONCURRENCY=1` if 15-minute `RATE_LIMIT` count >= 2 or API p95 degrades > 20%.
+
+### 3.5 K08 Unified Batcher & K09 Structured Extraction Rollout / Rollback (K19)
+| Variable | Default | Scope / Effect |
+|---|---:|---|
+| `AI_UNIFIED_BATCHER_ENABLED` | `true` | Enables homogeneous batching by language, length, risk and deadline (`1/3/8` fresh micro-batches vs `15/30/50` title / `8/12` detail backlog). Set `false` to revert instantly to legacy FIFO batching. |
+| `AI_UNIFIED_BATCHER_SHADOW` | `false` | Computes and logs unified batch plans without altering legacy dispatch order. |
+| `TITLE_TRANSLATION_REALTIME_BATCH_SIZE` / `TITLE_TRANSLATION_BACKLOG_BATCH_SIZE` | `3` / `30` | Independent fresh micro-batch vs backlog batch tiers for titles (realtime never waits for 30). |
+| `DETAIL_TRANSLATION_REALTIME_BATCH_SIZE` / `DETAIL_TRANSLATION_BACKLOG_BATCH_SIZE` | `3` / `8` | Independent fresh micro-batch vs backlog batch tiers for details (ultra-long Japanese >4,500 chars always isolated to 1). |
+| `AI_STRUCTURED_EXTRACTION_ENABLED` | `true` | Enables deterministic K09 version/lot/main-body/accessories/condition/functionality/shipping/pickup/visual-evidence extraction. Set `false` to stop writing `structuredExtraction`. |
+| `AI_STRUCTURED_EXTRACTION_SHADOW` | `false` | Writes `structuredExtraction` with `shadowOnly: true` into `extractionEvidence` without forcing `needsReview` or adding review queue reasons. |

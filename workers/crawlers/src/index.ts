@@ -151,12 +151,12 @@ const workers = [
     concurrency: 1,
     limiter: { max: chinaComparisonRpm, duration: 60_000 },
   }),
-  new Worker("title-translation", processTitleTranslation, {
+  new Worker("title-translation", () => processTitleTranslation(), {
     connection,
     concurrency: 1,
     limiter: { max: titleTranslationRpm, duration: 60_000 },
   }),
-  new Worker("item-detail-translation", processDetailTranslation, {
+  new Worker("item-detail-translation", () => processDetailTranslation(), {
     connection,
     concurrency: 1,
     limiter: { max: detailTranslationRpm, duration: 60_000 },

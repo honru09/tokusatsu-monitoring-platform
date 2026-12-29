@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { normalizeCatalogText, resolveCatalogEntry } from "./index.js";
+import {
+  lookupBilingualCatalog,
+  normalizeCatalogText,
+  resolveCatalogEntry,
+} from "./index.js";
 
 describe("product dictionary", () => {
   it("normalizes full-width and multilingual aliases", () => {
@@ -42,6 +46,30 @@ describe("product dictionary", () => {
     ).toBe("SUPER_SENTAI");
     expect(resolveCatalogEntry("franchise", "ゴジラ ソフビ")?.value.key).toBe(
       "GODZILLA",
+    );
+  });
+
+  it("supports bidirectional JA/ZH/EN alias lookup for series and edition lines (K09)", () => {
+    expect(lookupBilingualCatalog("假面骑士空我")[0]?.entry.key).toBe(
+      "KAMEN_RIDER_KUUGA",
+    );
+    expect(lookupBilingualCatalog("真骨雕", "edition_line")[0]?.entry.key).toBe(
+      "shf_shinkocchou",
+    );
+    expect(lookupBilingualCatalog("真骨彫製法", "edition_line")[0]?.entry.key).toBe(
+      "shf_shinkocchou",
+    );
+    expect(lookupBilingualCatalog("CSM", "edition_line")[0]?.entry.key).toBe(
+      "csm",
+    );
+    expect(lookupBilingualCatalog("再版", "edition_line")[0]?.entry.key).toBe(
+      "reissue_edition",
+    );
+    expect(lookupBilingualCatalog("初版", "edition_line")[0]?.entry.key).toBe(
+      "first_edition",
+    );
+    expect(lookupBilingualCatalog("魂限", "edition_line")[0]?.entry.key).toBe(
+      "tamashii_web",
     );
   });
 });

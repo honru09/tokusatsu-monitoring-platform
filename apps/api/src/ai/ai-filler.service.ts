@@ -7,6 +7,15 @@ import {
   Prisma,
   ToyType,
 } from "@tokusatsu/db";
+import {
+  BatchTelemetryRecorder,
+  evaluateSurgeAndPreemption,
+  extractStructuredProductFacts,
+  planUnifiedBatches,
+  productExtractionConfigFromEnv,
+  pruneDetailTextForBatch,
+  unifiedBatcherConfigFromEnv,
+} from "@tokusatsu/shared";
 import { PrismaService } from "../prisma.service.js";
 import {
   AiGatewayService,
@@ -696,6 +705,8 @@ export class AiFillerService {
     kind?: FillerWorkloadKind | "auto";
     maxBatches?: number;
     shouldContinue?: () => boolean;
+    foregroundActive?: boolean;
+    freshPendingCount?: number;
   } = {}): Promise<FillerRunResult> {
     const requestedKind = options.kind ?? "auto";
     const cfg = this.config();
@@ -710,6 +721,26 @@ export class AiFillerService {
         : status.available
           ? "normal"
           : "stopped";
+
+    if (options.foregroundActive || (options.freshPendingCount ?? 0) >= 50) {
+      const surgePolicy = evaluateSurgeAndPreemption({
+        freshPendingCount: options.freshPendingCount ?? 0,
+        foregroundActive: options.foregroundActive,
+      });
+      if (surgePolicy.pauseBacklog) {
+        return {
+          kind: requestedKind,
+          skipped: surgePolicy.reason,
+          quotaState,
+          processed: 0,
+          failed: 0,
+          splits: 0,
+          requests: 0,
+          interrupted: false,
+          details: { surgePolicy },
+        };
+      }
+    }
 
     if (opsSwitches.egressDisabled) {
       return {
@@ -992,37 +1023,104 @@ export class AiFillerService {
     }
 
     const peerStats = await this.peerStatsByBucket(items);
-    const promptPayloads = items.map((item) => ({
-      item,
-      payload: {
-        itemId: item.id,
-        titleRaw: item.titleRaw,
-        descriptionRaw: item.descriptionRaw?.slice(0, 1_800) ?? null,
-        conditionRaw: item.conditionRaw?.slice(0, 300) ?? null,
-        priceCurrentJpy: item.priceCurrent,
-        shippingFeeJpy: item.shippingFee,
-        priceTotalEstJpy: item.priceTotalEst,
-        quantityEst: item.quantityEst,
-        listingType: item.listingType,
-        platform: item.source.displayName,
-        currentClassification: {
-          categoryIp: item.categoryIp,
-          categoryToyType: item.categoryToyType,
-          manufacturer: item.manufacturer,
-          conditionGrade: item.conditionGrade,
-          confidence: item.confidence,
+    const extractionCfg = productExtractionConfigFromEnv();
+    const batcherCfg = unifiedBatcherConfigFromEnv();
+    const promptPayloads = items.map((item) => {
+      const prunedDescription = item.descriptionRaw
+        ? pruneDetailTextForBatch(item.descriptionRaw, 1_800)
+        : null;
+      const structured = extractionCfg.enabled
+        ? extractStructuredProductFacts({
+            id: item.id,
+            titleRaw: item.titleRaw,
+            descriptionRaw: item.descriptionRaw,
+            conditionRaw: item.conditionRaw,
+            shippingFee: item.shippingFee,
+            sourceKey: item.source.key,
+          })
+        : null;
+      return {
+        item,
+        prunedDescription,
+        structured,
+        payload: {
+          itemId: item.id,
+          titleRaw: item.titleRaw,
+          descriptionRaw: prunedDescription?.text ?? null,
+          descriptionIncompleteRiskEvidence:
+            prunedDescription?.incompleteRiskEvidence ?? false,
+          conditionRaw: item.conditionRaw?.slice(0, 300) ?? null,
+          priceCurrentJpy: item.priceCurrent,
+          shippingFeeJpy: item.shippingFee,
+          priceTotalEstJpy: item.priceTotalEst,
+          quantityEst: item.quantityEst,
+          listingType: item.listingType,
+          platform: item.source.displayName,
+          currentClassification: {
+            categoryIp: item.categoryIp,
+            categoryToyType: item.categoryToyType,
+            manufacturer: item.manufacturer,
+            conditionGrade: item.conditionGrade,
+            confidence: item.confidence,
+          },
+          ...(structured
+            ? {
+                deterministicFacts: {
+                  versionLine: structured.version.productLine,
+                  releaseEdition: structured.version.releaseEdition,
+                  saleStructure: structured.lot.saleStructure,
+                  mainBodyStatus: structured.mainBody.status,
+                  functionalityStatus: structured.functionality.status,
+                  riskFlags: structured.riskFlags,
+                },
+              }
+            : {}),
+          peerPriceStatsJpy:
+            peerStats.get(`${item.categoryIp}:${item.categoryToyType}`) ?? null,
         },
-        peerPriceStatsJpy:
-          peerStats.get(`${item.categoryIp}:${item.categoryToyType}`) ?? null,
-      },
-    }));
+      };
+    });
 
-    const batches = packBatchesByBudget(
-      promptPayloads,
-      (entry) => JSON.stringify(entry.payload).length,
-      { maxItems: batchSize, maxChars: cfg.batchCharBudget },
+    const unifiedPlan = planUnifiedBatches(
+      promptPayloads.map((entry) => ({
+        id: entry.item.id,
+        text: `${entry.item.titleRaw}\n${entry.item.descriptionRaw ?? ""}`,
+        payload: entry,
+        priorityHint: "background",
+        sourceKey: entry.item.source.key,
+      })),
+      {
+        task: "enrichment",
+        backlogBatchSizeOverride: batchSize,
+        maxBatchChars: cfg.batchCharBudget,
+        config: batcherCfg,
+      },
     );
 
+    const batches =
+      batcherCfg.enabled && !batcherCfg.shadowMode
+        ? unifiedPlan.batches.map((planned) => ({
+            groupKey: planned.groupKey,
+            deadlineBucket: planned.deadlineBucket,
+            language: planned.language,
+            lengthTier: planned.lengthTier,
+            riskTier: planned.riskTier,
+            entries: planned.items.map((item) => item.payload),
+          }))
+        : packBatchesByBudget(
+            promptPayloads,
+            (entry) => JSON.stringify(entry.payload).length,
+            { maxItems: batchSize, maxChars: cfg.batchCharBudget },
+          ).map((entries) => ({
+            groupKey: "enrichment:legacy:mixed:medium:normal:any",
+            deadlineBucket: "backlog" as const,
+            language: "mixed" as const,
+            lengthTier: "medium" as const,
+            riskTier: "normal" as const,
+            entries,
+          }));
+
+    const recorder = new BatchTelemetryRecorder();
     let processed = 0;
     let failed = 0;
     let splits = 0;
@@ -1034,8 +1132,9 @@ export class AiFillerService {
         interrupted = true;
         break;
       }
+      const startedAt = Date.now();
       const outcome = await executeSplittableBatch(
-        batch,
+        batch.entries,
         async (slice) => {
           const expectedIds = slice.map((entry) => entry.item.id);
           const operation =
@@ -1052,7 +1151,7 @@ export class AiFillerService {
               {
                 role: "system",
                 content:
-                  '你是日本特摄中古商品批量翻译与深度采购分析引擎。一次请求内对输入的全部公开商品逐条完成：1) 完整中文翻译（titleZh/descriptionZh/conditionZh/shippingZh，保留数字、数量、角色、版本、缺件与瑕疵）；2) 规范化名称 normalizedTitle 与枚举分类（categoryIp/categoryToyType/manufacturer/conditionGrade/quantityEst）；3) 深度分析（sellingPointsZh 核心卖点、jianlouRationaleZh 捡漏评分理由、priceComparisonZh 严格依据输入 peerPriceStatsJpy 的同类比价结论、conditionSummaryZh 成色与风险简评）。严禁编造输入中不存在的价格、数量、运费或配件；peerPriceStatsJpy 为 null 或 count<3 时 priceComparisonZh 必须明确写“同类样本不足”。必须覆盖全部 itemId 且顺序一致，只输出严格 JSON：{"items":[{"itemId":"...","titleZh":"...","descriptionZh":"...|null","conditionZh":"...|null","shippingZh":"...|null","normalizedTitle":"...|null","categoryIp":"...","categoryToyType":"...","manufacturer":"...","conditionGrade":"...","quantityEst":整数或null,"sellingPointsZh":"...","jianlouRationaleZh":"...","priceComparisonZh":"...","conditionSummaryZh":"...","confidence":0到1}]}。',
+                  '你是日本特摄中古商品批量翻译与深度采购分析引擎。一次请求内对输入的全部公开商品逐条完成：1) 完整中文翻译（titleZh/descriptionZh/conditionZh/shippingZh，保留数字、数量、角色、版本、缺件与瑕疵）；2) 规范化名称 normalizedTitle 与枚举分类（categoryIp/categoryToyType/manufacturer/conditionGrade/quantityEst）；3) 深度分析（sellingPointsZh 核心卖点、jianlouRationaleZh 捡漏评分理由、priceComparisonZh 严格依据输入 peerPriceStatsJpy 的同类比价结论、conditionSummaryZh 成色与风险简评）。严禁编造输入中不存在的价格、数量、运费或配件；peerPriceStatsJpy 为 null 或 count<3 时 priceComparisonZh 必须明确写“同类样本不足”。若 deterministicFacts 提示空箱/本体缺失/任选其一/ジャンク，绝不可写为完整品捡漏。必须覆盖全部 itemId 且顺序一致，只输出严格 JSON：{"items":[{"itemId":"...","titleZh":"...","descriptionZh":"...|null","conditionZh":"...|null","shippingZh":"...|null","normalizedTitle":"...|null","categoryIp":"...","categoryToyType":"...","manufacturer":"...","conditionGrade":"...","quantityEst":整数或null,"sellingPointsZh":"...","jianlouRationaleZh":"...","priceComparisonZh":"...","conditionSummaryZh":"...","confidence":0到1}]}。',
               },
               {
                 role: "user",
@@ -1100,6 +1199,24 @@ export class AiFillerService {
       failed += outcome.failedItems.length;
       splits += outcome.splits;
       requests += outcome.requests;
+      recorder.record({
+        groupKey: batch.groupKey,
+        task: "enrichment",
+        deadlineBucket: batch.deadlineBucket,
+        language: batch.language,
+        lengthTier: batch.lengthTier,
+        riskTier: batch.riskTier,
+        plannedItems: batch.entries.length,
+        sentItems: batch.entries.length,
+        passedItems: outcome.results.length,
+        failedItems: outcome.failedItems.length,
+        retriedBadItems: 0,
+        cacheHits: 0,
+        truncatedItems: batch.entries.filter(
+          (entry) => entry.prunedDescription?.truncated,
+        ).length,
+        durationMs: Date.now() - startedAt,
+      });
       if (outcome.interrupted) {
         interrupted = true;
         break;
@@ -1114,6 +1231,9 @@ export class AiFillerService {
       splits,
       requests,
       interrupted,
+      details: {
+        batchTelemetry: recorder.snapshot(),
+      },
     };
   }
 
@@ -1204,8 +1324,28 @@ export class AiFillerService {
       now,
     });
 
+    const extractionCfg = productExtractionConfigFromEnv();
+    const structuredExtraction = extractionCfg.enabled
+      ? extractStructuredProductFacts({
+          id: item.id,
+          titleRaw: item.titleRaw,
+          descriptionRaw: item.descriptionRaw,
+          conditionRaw: item.conditionRaw,
+          shippingFee: item.shippingFee,
+          sourceKey: item.source.key,
+        })
+      : null;
+
     const nextExtractionEvidence = writeItemVersioningState(
       mergeJsonObject(item.extractionEvidence, {
+        ...(structuredExtraction
+          ? {
+              structuredExtraction: {
+                ...structuredExtraction,
+                shadowOnly: extractionCfg.shadowMode,
+              },
+            }
+          : {}),
         deepAnalysis: {
           version: 1,
           versionId: commit.versionId,
@@ -1236,7 +1376,21 @@ export class AiFillerService {
       enriched.confidence > item.confidence
     ) {
       itemUpdate.confidence = enriched.confidence;
-      if (enriched.confidence >= 0.85) itemUpdate.needsReview = false;
+      if (
+        enriched.confidence >= 0.85 &&
+        (!structuredExtraction ||
+          extractionCfg.shadowMode ||
+          !structuredExtraction.requiresManualReview)
+      ) {
+        itemUpdate.needsReview = false;
+      }
+    }
+    if (
+      structuredExtraction &&
+      !extractionCfg.shadowMode &&
+      structuredExtraction.requiresManualReview
+    ) {
+      itemUpdate.needsReview = true;
     }
 
     const classificationsToCreate: Prisma.ItemClassificationCreateManyInput[] = [

@@ -18,6 +18,12 @@ vi.mock("@tokusatsu/db", () => ({
       upsert: db.productUpsert,
       findMany: vi.fn(),
     },
+    franchise: { upsert: vi.fn().mockResolvedValue({ id: "franchise-1" }) },
+    series: { upsert: vi.fn().mockResolvedValue({ id: "series-1" }) },
+    productManufacturer: {
+      upsert: vi.fn().mockResolvedValue({ id: "manufacturer-1" }),
+    },
+    productToyType: { upsert: vi.fn().mockResolvedValue({ id: "toy-type-1" }) },
     reviewQueue: { upsert: db.reviewUpsert },
     $queryRaw: db.queryRaw,
   },
@@ -31,6 +37,7 @@ vi.mock("@tokusatsu/db", () => ({
 }));
 
 import {
+  lookupBilingualCatalog,
   matchOrCreateProduct,
   mergeExtractionEvidence,
   resolveProductCatalogReferences,
@@ -129,6 +136,51 @@ describe("matchOrCreateProduct evidence retention", () => {
             text,
             productMatch: null,
           }),
+        }),
+      }),
+    );
+  });
+
+  it("resolves editionLine and persists K09 structuredExtraction & risk review reasons", async () => {
+    const refs = resolveProductCatalogReferences(
+      "S.H.Figuarts 真骨彫製法 仮面ライダークウガ 再販",
+      null,
+    );
+    expect(refs.editionLine?.value.key).toBe("shf_shinkocchou");
+    expect(lookupBilingualCatalog("真骨雕", "edition_line")[0]?.entry.key).toBe(
+      "shf_shinkocchou",
+    );
+
+    db.itemFindUnique.mockResolvedValue({
+      id: "item-risk-1",
+      titleRaw: "CSM ファイズドライバー 箱のみ 本体なし",
+      descriptionRaw: "外箱のみ",
+      manufacturer: "bandai",
+      categoryToyType: "dx_belt",
+      conditionGrade: "used",
+      confidence: 0.95,
+      quantityEst: 1,
+      needsReview: false,
+      extractionEvidence: null,
+    });
+
+    const result = await matchOrCreateProduct("item-risk-1", {
+      structuredExtraction: {
+        mainBody: { status: "missing" },
+        riskFlags: ["box_only", "main_body_missing"],
+      },
+      extraReviewReasons: ["mainBody:本体缺失", "mainBody:仅外箱/空箱"],
+    });
+
+    expect(result.matchDecision).toBe("review_required");
+    expect(result.reasons).toContain("mainBody:本体缺失");
+    expect(result.extractionEvidence).toEqual(
+      expect.objectContaining({
+        editionLine: expect.objectContaining({
+          value: expect.objectContaining({ key: "csm" }),
+        }),
+        structuredExtraction: expect.objectContaining({
+          riskFlags: ["box_only", "main_body_missing"],
         }),
       }),
     );

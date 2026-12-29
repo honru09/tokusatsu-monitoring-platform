@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   classifyImages,
+  classifyImagesWithRiskAudit,
   ImageAnalysisError,
   isNonRetryableImageAnalysisError,
   selectImageAnalysisUrls,
@@ -192,5 +193,71 @@ describe("classifyImages gateway errors", () => {
 
     expect(error).toBeInstanceOf(ImageAnalysisError);
     expect(isNonRetryableImageAnalysisError(error)).toBe(false);
+  });
+});
+
+describe("classifyImagesWithRiskAudit (K09)", () => {
+  it("flags image_missing when imageUrls is empty without calling external vision", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+
+    const audit = await classifyImagesWithRiskAudit({
+      itemId: "item-no-img",
+      title: "CSM ファイズドライバー 動作未確認",
+      description: "画像のものが全てです。",
+      imageUrls: [],
+    });
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(audit.missingImages).toBe(true);
+    expect(audit.visualConflicts).toContain("image_missing");
+    expect(audit.structuredExtraction.riskFlags).toContain("image_missing");
+    expect(audit.structuredExtraction.riskFlags).toContain(
+      "untested_functionality",
+    );
+  });
+
+  it("detects text-vs-vision condition and completeness conflicts", async () => {
+    process.env.AI_INTERNAL_TOKEN = "classification-token";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        Response.json({
+          model: "vision-model",
+          data: {
+            franchise: { value: "kamen_rider", confidence: 0.95, evidence: ["rider"] },
+            series: { value: null, confidence: 0, evidence: [] },
+            characters: { value: null, confidence: 0, evidence: [] },
+            toyTypes: { value: ["dx_belt"], confidence: 0.9, evidence: ["belt"] },
+            manufacturers: { value: ["bandai"], confidence: 0.9, evidence: ["bandai"] },
+            quantity: { value: 1, confidence: 0.9, evidence: ["1"] },
+            sealedCount: { value: null, confidence: 0, evidence: [] },
+            packaging: { value: "opened", confidence: 0.9, evidence: ["opened"] },
+            condition: { value: "stained_or_damaged", confidence: 0.92, evidence: ["heavy scratch"] },
+            visibleDamage: { value: ["crack"], confidence: 0.9, evidence: ["crack"] },
+            missingParts: { value: ["belt_stopper"], confidence: 0.9, evidence: ["missing stopper"] },
+            backMarkings: { value: null, confidence: 0, evidence: [] },
+            year: { value: null, confidence: 0, evidence: [] },
+            modelNumber: { value: null, confidence: 0, evidence: [] },
+            copyrightText: { value: null, confidence: 0, evidence: [] },
+            confidence: 0.91,
+          },
+        }),
+      ),
+    );
+
+    const audit = await classifyImagesWithRiskAudit({
+      itemId: "item-conflict",
+      title: "DX ファイズドライバー 新品未開封 完品",
+      imageUrls: ["https://images.example.test/1.jpg"],
+    });
+
+    expect(audit.missingImages).toBe(false);
+    expect(audit.visualConflicts).toContain(
+      "text_image_condition_conflict:new_sealed_vs_stained_or_damaged",
+    );
+    expect(audit.visualConflicts).toContain(
+      "text_image_accessories_conflict:claimed_complete_but_vision_missing",
+    );
   });
 });

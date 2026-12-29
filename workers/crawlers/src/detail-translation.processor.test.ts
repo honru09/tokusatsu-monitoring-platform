@@ -217,4 +217,186 @@ describe("historical item detail translation", () => {
     expect(fetcher).toHaveBeenCalledTimes(1);
     expect(waits).toEqual([]);
   });
+
+  it("K08: packs fresh micro-batches ahead of backlog, isolates ultra-long Japanese, and reports per-group telemetry", async () => {
+    vi.stubEnv("BACKGROUND_AI_FREE_AUTOMATION_ENABLED", "true");
+    const now = Date.parse("2026-12-29T12:00:00.000Z");
+    const callOrder: Array<{ url: string; priority: string | null }> = [];
+    const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      callOrder.push({ url, priority: headers.get("x-ai-priority") });
+      return new Response(JSON.stringify({ translation: { id: url }, cached: false }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    const ultraLongDesc = `仮面ライダーDX説明文\n${"通常説明テキスト。".repeat(600)}\n※本体なし・箱のみ`;
+    const result = await processDetailTranslationBatch({
+      findPending: async () => [
+        {
+          id: "stock-1",
+          titleRaw: "ウルトラマン ソフビ",
+          descriptionRaw: "中古美品",
+          detectedAt: new Date(now - 5 * 60 * 60_000),
+        },
+        {
+          id: "fresh-urgent-1",
+          titleRaw: "CSM ファイズドライバー 箱のみ",
+          descriptionRaw: "外箱のみ",
+          detectedAt: new Date(now - 60_000),
+        },
+        {
+          id: "ultra-1",
+          titleRaw: "仮面ライダー DX ベルト",
+          descriptionRaw: ultraLongDesc,
+          detectedAt: new Date(now - 5 * 60 * 60_000),
+        },
+      ],
+      countPending: async () => 0,
+      fetcher,
+      apiBaseUrl: "http://api:3001",
+      batchSize: 8,
+      nowMs: now,
+      includeTelemetry: true,
+      wait: async () => undefined,
+    });
+
+    expect(result).toMatchObject({
+      translated: 3,
+      failed: 0,
+      remaining: 0,
+    });
+    // Fresh high-risk item runs FIRST with realtime priority
+    expect(callOrder[0]?.url).toContain("/analysis/item/fresh-urgent-1");
+    expect(callOrder[0]?.priority).toBe("realtime");
+    // Telemetry has per-group passRate = 1
+    expect("telemetry" in result && result.telemetry?.length).toBeGreaterThanOrEqual(2);
+    if ("telemetry" in result && result.telemetry) {
+      expect(result.telemetry.every((g) => g.passRate === 1)).toBe(true);
+    }
+  });
+
+  it("K08: pauses backlog under foreground preemption and 90/300-item surges while disclosing delay", async () => {
+    vi.stubEnv("BACKGROUND_AI_FREE_AUTOMATION_ENABLED", "true");
+    const now = Date.parse("2026-12-29T12:00:00.000Z");
+    const fetcher = vi.fn(
+      async () =>
+        new Response(JSON.stringify({ translation: { id: "ok" } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+
+    const preempted = await processDetailTranslationBatch({
+      findPending: async () => [
+        {
+          id: "rt-1",
+          titleRaw: "CSM ダブルドライバー",
+          priorityHint: "realtime",
+        },
+        {
+          id: "bg-1",
+          titleRaw: "ソフビ 中古",
+          detectedAt: new Date(now - 6 * 60 * 60_000),
+        },
+      ],
+      countPending: async () => 1,
+      fetcher,
+      apiBaseUrl: "http://api:3001",
+      nowMs: now,
+      foregroundActive: true,
+      includeTelemetry: true,
+      wait: async () => undefined,
+    });
+
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(preempted).toMatchObject({
+      translated: 1,
+      deferredBacklogCount: 1,
+    });
+    if ("surgePolicy" in preempted) {
+      expect(preempted.surgePolicy?.foregroundPreempted).toBe(true);
+    }
+
+    // 300-item spike pauses backlog and surfaces explicit delay notice
+    const spike = await processDetailTranslationBatch({
+      findPending: async () => [
+        {
+          id: "fresh-1",
+          titleRaw: "DX ゼロワン",
+          detectedAt: new Date(now - 30_000),
+        },
+        {
+          id: "bg-2",
+          titleRaw: "ウルトラマン 中古",
+          detectedAt: new Date(now - 6 * 60 * 60_000),
+        },
+      ],
+      countPending: async () => 299,
+      fetcher,
+      apiBaseUrl: "http://api:3001",
+      nowMs: now,
+      freshPendingCountOverride: 300,
+      includeTelemetry: true,
+      wait: async () => undefined,
+    });
+
+    expect(spike).toMatchObject({
+      translated: 1,
+      deferredBacklogCount: 1,
+    });
+    if ("surgePolicy" in spike) {
+      expect(spike.surgePolicy?.state).toBe("spike_surge");
+      expect(spike.surgePolicy?.publicDelayNoticeZh).toContain("已暂停存量回填");
+    }
+  });
+
+  it("K08: on partial detail failure, retains verified siblings and retries ONLY the bad item", async () => {
+    vi.stubEnv("BACKGROUND_AI_FREE_AUTOMATION_ENABLED", "true");
+    let badItemAttempts = 0;
+    const calls: string[] = [];
+    const fetcher = vi.fn(async (url: string) => {
+      calls.push(url);
+      if (url.includes("item-bad")) {
+        badItemAttempts += 1;
+        if (badItemAttempts === 1) {
+          // Non-outage malformed payload for only this item
+          return new Response(JSON.stringify({}), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+      }
+      return new Response(JSON.stringify({ translation: { id: url } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    const result = await processDetailTranslationBatch({
+      findPending: async () => [
+        { id: "item-good-1", titleRaw: "仮面ライダー クウガ" },
+        { id: "item-bad", titleRaw: "仮面ライダー アギト" },
+        { id: "item-good-2", titleRaw: "仮面ライダー 龍騎" },
+      ],
+      countPending: async () => 0,
+      fetcher,
+      apiBaseUrl: "http://api:3001",
+      batchSize: 8,
+      maxBadItemRetries: 1,
+      includeTelemetry: true,
+      wait: async () => undefined,
+    });
+
+    expect(result).toMatchObject({
+      translated: 3,
+      failed: 0,
+      retriedBadItems: 1,
+    });
+    // Good items called once each, ONLY item-bad called twice
+    expect(calls.filter((u) => u.includes("item-good-1"))).toHaveLength(1);
+    expect(calls.filter((u) => u.includes("item-good-2"))).toHaveLength(1);
+    expect(calls.filter((u) => u.includes("item-bad"))).toHaveLength(2);
+  });
 });

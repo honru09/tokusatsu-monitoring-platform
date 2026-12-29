@@ -935,6 +935,82 @@ describe("translationOutputTokenBudget", () => {
     });
     expect(execute).toHaveBeenCalledTimes(3);
   });
+
+  it("K08: reuses shared canonical translation cache across legacy & new batches and retries ONLY bad items", async () => {
+    const calls: string[][] = [];
+    let callIdx = 0;
+    const execute = vi.fn(
+      async (_op: string, input: { messages: Array<{ content: string }> }) => {
+        callIdx += 1;
+        const parsed = JSON.parse(input.messages[1]!.content) as {
+          texts: string[];
+        };
+        calls.push(parsed.texts);
+        if (callIdx === 1) {
+          return {
+            model: "deepseek-v4.1-flash",
+            cached: false,
+            data: { translations: ["假面骑士空我"] },
+          };
+        }
+        if (callIdx === 2) {
+          // 1 good + 1 bad (drops trailing 箱のみ)
+          return {
+            model: "deepseek-v4.1-flash",
+            cached: false,
+            data: {
+              translations: [
+                "假面骑士555驱动器", // good
+                "CSM W驱动器", // bad: dropped 箱のみ
+              ],
+            },
+          };
+        }
+        // Retry sends ONLY the 1 bad item
+        return {
+          model: "deepseek-v4.1-flash",
+          cached: false,
+          data: { translations: ["CSM W驱动器 仅外盒"] },
+        };
+      },
+    );
+    const service = new AnalysisService(
+      {} as never,
+      { configured: () => true, executeJson: vi.fn() } as never,
+      { execute } as never,
+    );
+
+    const first = await service.translate({ texts: ["仮面ライダークウガ"] });
+    expect(first.translations).toEqual(["假面骑士空我"]);
+
+    // Second call includes the previously cached title + 2 new titles
+    const second = await service.translate({
+      texts: [
+        "仮面ライダークウガ",
+        "仮面ライダー555 ドライバー",
+        "CSM ダブルドライバー 箱のみ",
+      ],
+    });
+    expect(second.translations).toEqual([
+      "假面骑士空我",
+      "假面骑士555驱动器",
+      "CSM W驱动器 仅外盒",
+    ]);
+    expect(second.cachedHits).toBe(1);
+    expect(second.retriedBadItems).toBe(1);
+    expect(second.telemetry).toMatchObject({
+      totalItems: 3,
+      cachedHits: 1,
+      sentItems: 2,
+      verifiedPassed: 3,
+      passRate: 1,
+    });
+    expect(calls).toEqual([
+      ["仮面ライダークウガ"],
+      ["仮面ライダー555 ドライバー", "CSM ダブルドライバー 箱のみ"],
+      ["CSM ダブルドライバー 箱のみ"],
+    ]);
+  });
 });
 
 describe("negotiationFallback", () => {

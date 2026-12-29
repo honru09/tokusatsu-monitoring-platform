@@ -109,6 +109,16 @@ export class InternalFillerRunDto {
   @Min(1)
   @Max(4)
   maxBatches?: number;
+
+  @IsOptional()
+  @IsBoolean()
+  foregroundActive?: boolean;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(100_000)
+  freshPendingCount?: number;
 }
 
 export class InternalAiMessageDto {
