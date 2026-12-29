@@ -11,7 +11,7 @@ import {
 export class TranslateDto {
   @IsArray()
   @ArrayNotEmpty()
-  @ArrayMaxSize(80)
+  @ArrayMaxSize(120)
   @IsString({ each: true })
   // Product descriptions can be long. Keep the complete public text for AI
   // translation instead of silently truncating it at a keyword-sized limit.
@@ -20,7 +20,7 @@ export class TranslateDto {
 
   @IsOptional()
   @IsArray()
-  @ArrayMaxSize(80)
+  @ArrayMaxSize(120)
   @IsUUID("4", { each: true })
   itemIds?: string[];
 }

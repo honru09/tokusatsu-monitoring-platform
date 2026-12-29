@@ -1,6 +1,7 @@
 import { Module } from "@nestjs/common";
 import { PrismaService } from "../prisma.service.js";
 import { AiController } from "./ai.controller.js";
+import { AiFillerService } from "./ai-filler.service.js";
 import { AiGatewayService } from "./ai-gateway.service.js";
 import { AiSystemService } from "./ai-system.service.js";
 import { SystemContextService } from "./system-context.service.js";
@@ -14,6 +15,7 @@ import { ProductAiService } from "./product-ai.service.js";
     PrismaService,
     AiGatewayService,
     ProductAiService,
+    AiFillerService,
     SystemContextService,
     SystemToolRegistryService,
     AiSystemService,
@@ -22,6 +24,7 @@ import { ProductAiService } from "./product-ai.service.js";
   exports: [
     AiGatewayService,
     ProductAiService,
+    AiFillerService,
     AiSystemService,
     SystemContextService,
   ],

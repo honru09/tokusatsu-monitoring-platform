@@ -26,10 +26,14 @@ describe("MegaSeek resource policy", () => {
       resetBoundary: "utc_midnight",
       model: MEGASEEK_MODEL,
       rpmLimit: 9,
+      idleTotalRpmLimit: 9.5,
       backgroundRpmLimit: 7,
+      degradedBackgroundRpmLimit: 3,
       maxConcurrency: 3,
       backgroundDegradeThresholdRatio: 0.8,
+      backgroundStopThresholdRatio: 0.95,
       maxOutputTokens: MEGASEEK_MAX_OUTPUT_TOKENS,
+      maxContextChars: 180_000,
       paidFallback: false,
       backgroundAi: true,
     });
@@ -98,6 +102,24 @@ describe("MegaSeek resource policy", () => {
       messages: [{ role: "user", content: "市场分析" }],
     });
     expect(analysisFloor.maxTokens).toBe(6_144);
+
+    // Public-market bulk batches may use up to 180,000 chars while chat remains capped at 60,000.
+    const largePublicBatch = normalizeAiRequest({
+      task: "classification",
+      dataClass: "public_market",
+      maxTokens: 16_384,
+      messages: [{ role: "user", content: "x".repeat(100_000) }],
+    });
+    expect(largePublicBatch.maxTokens).toBe(16_384);
+
+    expect(() =>
+      normalizeAiRequest({
+        task: "assistant_chat",
+        dataClass: "public_market",
+        maxTokens: 4_096,
+        messages: [{ role: "user", content: "x".repeat(65_000) }],
+      }),
+    ).toThrow(/上下文过长/);
   });
 
   it("redacts secret-like tokens in messages and calculates conservative text reservations", () => {

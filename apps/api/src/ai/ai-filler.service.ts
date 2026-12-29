@@ -1,0 +1,1635 @@
+import { Injectable, Logger } from "@nestjs/common";
+import {
+  CategoryIp,
+  ConditionGrade,
+  ItemStatus,
+  Manufacturer,
+  Prisma,
+  ToyType,
+} from "@tokusatsu/db";
+import { PrismaService } from "../prisma.service.js";
+import {
+  AiGatewayService,
+  type GatewayQuotaState,
+} from "./ai-gateway.service.js";
+import { ProductAiService } from "./product-ai.service.js";
+import {
+  executeSplittableBatch,
+  extractGatewayErrorCode,
+  packBatchesByBudget,
+} from "./ai-batch-runner.js";
+import {
+  MEGASEEK_DAILY_GROUP,
+  MEGASEEK_MAX_OUTPUT_TOKENS,
+} from "./ai-config.js";
+import {
+  MARKET_CONTENT_BRIEF_SCHEMA,
+  batchDuplicateDetectionSchema,
+  batchItemEnrichmentSchema,
+} from "./ai-internal-response-contracts.js";
+
+export type FillerWorkloadKind =
+  | "backfill"
+  | "deep_analysis"
+  | "duplicate_detection"
+  | "market_content";
+
+export const FILLER_WORKLOAD_ORDER: readonly FillerWorkloadKind[] = [
+  "backfill",
+  "deep_analysis",
+  "duplicate_detection",
+  "market_content",
+];
+
+export const FILLER_CLASSIFIER_TYPES = {
+  backfill: "ai_backfill_enrichment",
+  deep_analysis: "ai_deep_analysis",
+  duplicate_detection: "ai_duplicate_detection",
+} as const;
+
+const DEEP_ANALYSIS_DETAIL_PATHS = new Set([
+  "ai.selling_points",
+  "ai.jianlou_rationale",
+  "ai.price_comparison",
+  "ai.condition_summary",
+]);
+
+export type FillerConfig = {
+  enabled: boolean;
+  switches: Record<FillerWorkloadKind, boolean>;
+  backfillBatchSize: number;
+  deepAnalysisBatchSize: number;
+  duplicateGroupBatchSize: number;
+  marketSegmentsPerCycle: number;
+  batchCharBudget: number;
+};
+
+function envFlag(
+  env: Record<string, string | undefined>,
+  name: string,
+  defaultValue: boolean,
+) {
+  const raw = env[name]?.trim().toLowerCase();
+  if (raw === "false" || raw === "0" || raw === "off") return false;
+  if (raw === "true" || raw === "1" || raw === "on") return true;
+  return defaultValue;
+}
+
+function envPositiveInt(
+  env: Record<string, string | undefined>,
+  name: string,
+  fallback: number,
+  min: number,
+  max: number,
+) {
+  const parsed = Number(env[name]);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.max(min, Math.min(max, Math.floor(parsed)));
+}
+
+export function fillerConfigFromEnv(
+  env: Record<string, string | undefined> = process.env,
+): FillerConfig {
+  const master = envFlag(env, "AI_FILLER_ENABLED", true);
+  return {
+    enabled: master,
+    switches: {
+      backfill: master && envFlag(env, "AI_FILLER_BACKFILL_ENABLED", true),
+      deep_analysis:
+        master && envFlag(env, "AI_FILLER_DEEP_ANALYSIS_ENABLED", true),
+      duplicate_detection:
+        master && envFlag(env, "AI_FILLER_DUPLICATE_DETECTION_ENABLED", true),
+      market_content:
+        master && envFlag(env, "AI_FILLER_MARKET_CONTENT_ENABLED", true),
+    },
+    backfillBatchSize: envPositiveInt(
+      env,
+      "AI_FILLER_BACKFILL_BATCH_SIZE",
+      24,
+      1,
+      60,
+    ),
+    deepAnalysisBatchSize: envPositiveInt(
+      env,
+      "AI_FILLER_DEEP_ANALYSIS_BATCH_SIZE",
+      28,
+      1,
+      60,
+    ),
+    duplicateGroupBatchSize: envPositiveInt(
+      env,
+      "AI_FILLER_DUPLICATE_GROUP_BATCH_SIZE",
+      20,
+      1,
+      40,
+    ),
+    marketSegmentsPerCycle: envPositiveInt(
+      env,
+      "AI_FILLER_MARKET_SEGMENTS_PER_CYCLE",
+      2,
+      1,
+      8,
+    ),
+    batchCharBudget: envPositiveInt(
+      env,
+      "AI_FILLER_BATCH_CHAR_BUDGET",
+      90_000,
+      8_000,
+      150_000,
+    ),
+  };
+}
+
+/**
+ * Strictly public market listings only. Never touches private purchase records,
+ * ledger bundles, inventory orders, manager notes, or user profiles.
+ */
+export function publicFillerItemWhere(): Prisma.ItemWhereInput {
+  return {
+    archivedAt: null,
+    deletedAt: null,
+    ignored: false,
+    purchaseRecord: null,
+    status: { in: [ItemStatus.active, ItemStatus.unknown] },
+    categoryToyType: { not: ToyType.card },
+  };
+}
+
+function backfillNeedsWorkWhere(): Prisma.ItemWhereInput {
+  return {
+    ...publicFillerItemWhere(),
+    OR: [
+      { titleZh: null },
+      { translationStatus: { not: "completed" } },
+      { categoryIp: CategoryIp.unknown },
+      { categoryToyType: ToyType.unknown },
+      { manufacturer: Manufacturer.unknown },
+      { conditionGrade: ConditionGrade.unknown },
+      { confidence: { lt: 0.7 } },
+      { needsReview: true },
+      { normalizedTitle: null },
+    ],
+  };
+}
+
+export type MarketSegmentSpec = {
+  key: string;
+  labelZh: string;
+  where: Prisma.ItemWhereInput;
+};
+
+export const MARKET_CONTENT_SEGMENTS: readonly MarketSegmentSpec[] = [
+  {
+    key: "kamen_rider",
+    labelZh: "假面骑士全品类",
+    where: { categoryIp: CategoryIp.kamen_rider },
+  },
+  {
+    key: "ultraman",
+    labelZh: "奥特曼全品类",
+    where: { categoryIp: CategoryIp.ultraman },
+  },
+  {
+    key: "super_sentai",
+    labelZh: "超级战队全品类",
+    where: { categoryIp: CategoryIp.super_sentai },
+  },
+  {
+    key: "godzilla",
+    labelZh: "哥斯拉全品类",
+    where: { categoryIp: CategoryIp.godzilla },
+  },
+  {
+    key: "shf",
+    labelZh: "S.H.Figuarts / 真骨彫系列",
+    where: { collectibleSeries: "shf" },
+  },
+  {
+    key: "dx_belt",
+    labelZh: "DX 变身腰带",
+    where: { categoryToyType: ToyType.dx_belt },
+  },
+  {
+    key: "sofubi",
+    labelZh: "特摄软胶 Sofubi",
+    where: { categoryToyType: ToyType.sofubi },
+  },
+  {
+    key: "gashapon",
+    labelZh: "特摄扭蛋与食玩",
+    where: { categoryToyType: { in: [ToyType.gashapon, ToyType.shokugan] } },
+  },
+];
+
+type PublicFillerItemRow = {
+  id: string;
+  titleRaw: string;
+  descriptionRaw: string | null;
+  conditionRaw: string | null;
+  priceCurrent: number;
+  shippingFee: number | null;
+  priceTotalEst: number;
+  quantityEst: number | null;
+  listingType: string;
+  categoryIp: CategoryIp;
+  categoryToyType: ToyType;
+  manufacturer: Manufacturer;
+  conditionGrade: ConditionGrade;
+  confidence: number;
+  needsReview: boolean;
+  normalizedTitle: string | null;
+  titleZh: string | null;
+  descriptionZh: string | null;
+  conditionZh: string | null;
+  shippingZh: string | null;
+  translationStatus: string;
+  detailsZh: Prisma.JsonValue | null;
+  extractionEvidence: Prisma.JsonValue | null;
+  source: { key: string; displayName: string };
+};
+
+type BatchEnrichmentEntry = {
+  itemId: string;
+  titleZh: string;
+  descriptionZh: string | null;
+  conditionZh: string | null;
+  shippingZh: string | null;
+  normalizedTitle: string | null;
+  categoryIp: CategoryIp;
+  categoryToyType: ToyType;
+  manufacturer: Manufacturer;
+  conditionGrade: ConditionGrade;
+  quantityEst: number | null;
+  sellingPointsZh: string;
+  jianlouRationaleZh: string;
+  priceComparisonZh: string;
+  conditionSummaryZh: string;
+  confidence: number;
+};
+
+type PeerPriceSummary = {
+  count: number;
+  minJpy: number;
+  p25Jpy: number;
+  medianJpy: number;
+  p75Jpy: number;
+  maxJpy: number;
+  avgJpy: number;
+};
+
+export function summarizePrices(prices: readonly number[]): PeerPriceSummary | null {
+  const valid = prices
+    .filter((value) => Number.isFinite(value) && value > 0)
+    .sort((left, right) => left - right);
+  if (valid.length === 0) return null;
+  const percentile = (ratio: number) => {
+    const index = Math.min(
+      valid.length - 1,
+      Math.max(0, Math.floor((valid.length - 1) * ratio)),
+    );
+    return valid[index]!;
+  };
+  const sum = valid.reduce((total, value) => total + value, 0);
+  return {
+    count: valid.length,
+    minJpy: valid[0]!,
+    p25Jpy: percentile(0.25),
+    medianJpy: percentile(0.5),
+    p75Jpy: percentile(0.75),
+    maxJpy: valid[valid.length - 1]!,
+    avgJpy: Math.round(sum / valid.length),
+  };
+}
+
+export function normalizeTitleForSimilarity(value: string) {
+  return value
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(
+      /(?:中古|美品|未開封|新品|即決|送料無料|送料込み|匿名配送|現状品|ジャンク|まとめ売り|セット|大量)/gu,
+      " ",
+    )
+    .replace(/[\p{P}\p{S}\s]+/gu, " ")
+    .trim();
+}
+
+function charTrigrams(value: string) {
+  const compact = value.replace(/\s+/g, "");
+  if (!compact) return new Set<string>();
+  if (compact.length < 3) return new Set([compact]);
+  const grams = new Set<string>();
+  for (let index = 0; index <= compact.length - 3; index += 1) {
+    grams.add(compact.slice(index, index + 3));
+  }
+  return grams;
+}
+
+export function titleSimilarity(left: string, right: string) {
+  const a = normalizeTitleForSimilarity(left);
+  const b = normalizeTitleForSimilarity(right);
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  const gramsA = charTrigrams(a);
+  const gramsB = charTrigrams(b);
+  if (gramsA.size === 0 || gramsB.size === 0) return 0;
+  let intersection = 0;
+  for (const gram of gramsA) if (gramsB.has(gram)) intersection += 1;
+  return intersection / Math.sqrt(gramsA.size * gramsB.size);
+}
+
+export type DuplicateCandidateItem = {
+  id: string;
+  titleRaw: string;
+  titleZh: string | null;
+  normalizedTitle: string | null;
+  descriptionRaw: string | null;
+  priceCurrent: number;
+  shippingFee: number | null;
+  conditionGrade: ConditionGrade;
+  categoryIp: CategoryIp;
+  categoryToyType: ToyType;
+  source: { key: string; displayName: string };
+};
+
+export type DuplicateCandidateGroup = {
+  groupId: string;
+  items: DuplicateCandidateItem[];
+  maxSimilarity: number;
+};
+
+/**
+ * Deterministic pre-clustering of public items with similar titles so MegaSeek
+ * only evaluates plausible same-product groups (2..8 items per cluster).
+ */
+export function buildSimilarTitleGroups(
+  items: readonly DuplicateCandidateItem[],
+  options: { threshold?: number; maxGroupSize?: number } = {},
+): {
+  groups: DuplicateCandidateGroup[];
+  singletons: DuplicateCandidateItem[];
+} {
+  const threshold = options.threshold ?? 0.45;
+  const maxGroupSize = Math.max(2, options.maxGroupSize ?? 8);
+  const visited = new Set<string>();
+  const groups: DuplicateCandidateGroup[] = [];
+  const singletons: DuplicateCandidateItem[] = [];
+
+  for (let i = 0; i < items.length; i += 1) {
+    const seed = items[i]!;
+    if (visited.has(seed.id)) continue;
+    const cluster: DuplicateCandidateItem[] = [seed];
+    let maxSim = 0;
+    for (let j = i + 1; j < items.length && cluster.length < maxGroupSize; j += 1) {
+      const candidate = items[j]!;
+      if (visited.has(candidate.id)) continue;
+      if (
+        seed.categoryIp !== CategoryIp.unknown &&
+        candidate.categoryIp !== CategoryIp.unknown &&
+        seed.categoryIp !== candidate.categoryIp
+      )
+        continue;
+      const similarity = titleSimilarity(
+        seed.normalizedTitle || seed.titleRaw,
+        candidate.normalizedTitle || candidate.titleRaw,
+      );
+      if (similarity >= threshold) {
+        cluster.push(candidate);
+        maxSim = Math.max(maxSim, similarity);
+      }
+    }
+    if (cluster.length >= 2) {
+      for (const member of cluster) visited.add(member.id);
+      groups.push({
+        groupId: `dup-${groups.length + 1}-${seed.id.slice(0, 8)}`,
+        items: cluster,
+        maxSimilarity: Number(maxSim.toFixed(3)),
+      });
+    } else {
+      visited.add(seed.id);
+      singletons.push(seed);
+    }
+  }
+  return { groups, singletons };
+}
+
+export function mergeDeepAnalysisDetailsZh(
+  existing: Prisma.JsonValue | null | undefined,
+  entry: Pick<
+    BatchEnrichmentEntry,
+    | "sellingPointsZh"
+    | "jianlouRationaleZh"
+    | "priceComparisonZh"
+    | "conditionSummaryZh"
+  >,
+): Array<{ path: string; labelZh?: string; valueZh: string }> {
+  const preserved: Array<{ path: string; labelZh?: string; valueZh: string }> =
+    [];
+  for (const row of Array.isArray(existing) ? existing : []) {
+    if (!row || typeof row !== "object" || Array.isArray(row)) continue;
+    const record = row as Record<string, unknown>;
+    if (
+      typeof record.path === "string" &&
+      !DEEP_ANALYSIS_DETAIL_PATHS.has(record.path) &&
+      typeof record.valueZh === "string"
+    ) {
+      preserved.push({
+        path: record.path,
+        ...(typeof record.labelZh === "string"
+          ? { labelZh: record.labelZh }
+          : {}),
+        valueZh: record.valueZh,
+      });
+    }
+  }
+  const deepRows = [
+    {
+      path: "ai.selling_points",
+      labelZh: "核心卖点",
+      valueZh: entry.sellingPointsZh,
+    },
+    {
+      path: "ai.jianlou_rationale",
+      labelZh: "捡漏理由",
+      valueZh: entry.jianlouRationaleZh,
+    },
+    {
+      path: "ai.price_comparison",
+      labelZh: "同类比价",
+      valueZh: entry.priceComparisonZh,
+    },
+    {
+      path: "ai.condition_summary",
+      labelZh: "成色简评",
+      valueZh: entry.conditionSummaryZh,
+    },
+  ];
+  return [...deepRows, ...preserved];
+}
+
+function mergeJsonObject(
+  existing: Prisma.JsonValue | null | undefined,
+  patch: Record<string, unknown>,
+): Prisma.InputJsonValue {
+  const base =
+    existing && typeof existing === "object" && !Array.isArray(existing)
+      ? (existing as Record<string, unknown>)
+      : {};
+  return { ...base, ...patch } as Prisma.InputJsonValue;
+}
+
+export function utcDayStart(now = new Date()) {
+  return new Date(
+    Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()),
+  );
+}
+
+export function utcWeekStart(now = new Date()) {
+  const day = now.getUTCDay(); // 0=Sun..6=Sat
+  const offsetToMonday = day === 0 ? -6 : 1 - day;
+  return new Date(
+    Date.UTC(
+      now.getUTCFullYear(),
+      now.getUTCMonth(),
+      now.getUTCDate() + offsetToMonday,
+    ),
+  );
+}
+
+export type FillerRunResult = {
+  kind: FillerWorkloadKind | "auto";
+  executedKind?: FillerWorkloadKind;
+  skipped?: string;
+  stopped?: boolean;
+  quotaState: GatewayQuotaState;
+  quotaResetAt?: string;
+  processed: number;
+  failed: number;
+  splits: number;
+  requests: number;
+  interrupted: boolean;
+  details?: Record<string, unknown>;
+};
+
+@Injectable()
+export class AiFillerService {
+  private readonly logger = new Logger(AiFillerService.name);
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly gateway: AiGatewayService,
+    private readonly productAi: ProductAiService,
+  ) {}
+
+  config(env: Record<string, string | undefined> = process.env): FillerConfig {
+    return fillerConfigFromEnv(env);
+  }
+
+  async fillerStatus(now = new Date()) {
+    const cfg = this.config();
+    const publicWhere = publicFillerItemWhere();
+    const dayStart = utcDayStart(now);
+    const weekStart = utcWeekStart(now);
+    const canQueryItem = typeof this.prisma.item?.count === "function";
+    const canQueryBrief = typeof this.prisma.aiBrief?.count === "function";
+    const canGroupRuns = typeof this.prisma.aiRun?.groupBy === "function";
+
+    const [
+      publicTotal,
+      backfillRemaining,
+      deepAnalysisDone,
+      duplicateDone,
+      priceGuidesToday,
+      weeklyReportsThisWeek,
+      todayTaskRuns,
+    ] = await Promise.all([
+      canQueryItem
+        ? this.prisma.item.count({ where: publicWhere }).catch(() => 0)
+        : Promise.resolve(0),
+      canQueryItem
+        ? this.prisma.item
+            .count({
+              where: {
+                ...backfillNeedsWorkWhere(),
+                classifications: {
+                  none: { classifierType: FILLER_CLASSIFIER_TYPES.backfill },
+                },
+              },
+            })
+            .catch(() => 0)
+        : Promise.resolve(0),
+      canQueryItem
+        ? this.prisma.item
+            .count({
+              where: {
+                ...publicWhere,
+                classifications: {
+                  some: {
+                    classifierType: FILLER_CLASSIFIER_TYPES.deep_analysis,
+                  },
+                },
+              },
+            })
+            .catch(() => 0)
+        : Promise.resolve(0),
+      canQueryItem
+        ? this.prisma.item
+            .count({
+              where: {
+                ...publicWhere,
+                classifications: {
+                  some: {
+                    classifierType: FILLER_CLASSIFIER_TYPES.duplicate_detection,
+                  },
+                },
+              },
+            })
+            .catch(() => 0)
+        : Promise.resolve(0),
+      canQueryBrief
+        ? this.prisma.aiBrief
+            .count({
+              where: {
+                period: { startsWith: "price_guide:" },
+                periodStart: dayStart,
+              },
+            })
+            .catch(() => 0)
+        : Promise.resolve(0),
+      canQueryBrief
+        ? this.prisma.aiBrief
+            .count({
+              where: {
+                period: { startsWith: "weekly_report:" },
+                periodStart: weekStart,
+              },
+            })
+            .catch(() => 0)
+        : Promise.resolve(0),
+      canGroupRuns
+        ? this.prisma.aiRun
+            .groupBy({
+              by: ["task"],
+              where: {
+                quotaGroup: MEGASEEK_DAILY_GROUP,
+                startedAt: { gte: dayStart },
+              },
+              _sum: { quotaReservation: true },
+              _count: { _all: true },
+            })
+            .catch(() => [])
+        : Promise.resolve([]),
+    ]);
+
+    const taskTokenMap = new Map<string, number>();
+    for (const row of todayTaskRuns as Array<{
+      task: string;
+      _sum?: { quotaReservation?: number | null };
+    }>) {
+      taskTokenMap.set(row.task, Number(row._sum?.quotaReservation ?? 0));
+    }
+
+    const totalMarketTargets = MARKET_CONTENT_SEGMENTS.length * 2;
+    const processedMarketTargets = Math.min(
+      totalMarketTargets,
+      priceGuidesToday + weeklyReportsThisWeek,
+    );
+    const backfillProcessed = Math.max(0, publicTotal - backfillRemaining);
+    const deepAnalysisRemaining = Math.max(0, publicTotal - deepAnalysisDone);
+    const duplicateRemaining = Math.max(0, publicTotal - duplicateDone);
+
+    const todayTokensByCategory = {
+      backfill:
+        (taskTokenMap.get("translation") ?? 0) +
+        (taskTokenMap.get("classification") ?? 0),
+      deep_analysis: taskTokenMap.get("bulk_filter") ?? 0,
+      duplicate_detection: taskTokenMap.get("cross_validation") ?? 0,
+      market_content: taskTokenMap.get("market_analysis") ?? 0,
+    };
+    const todayFillerTokens = Object.values(todayTokensByCategory).reduce(
+      (sum, value) => sum + value,
+      0,
+    );
+
+    return {
+      enabled: cfg.enabled,
+      switches: cfg.switches,
+      queues: {
+        backfill: {
+          enabled: cfg.switches.backfill,
+          total: publicTotal,
+          processed: backfillProcessed,
+          remaining: backfillRemaining,
+        },
+        deep_analysis: {
+          enabled: cfg.switches.deep_analysis,
+          total: publicTotal,
+          processed: deepAnalysisDone,
+          remaining: deepAnalysisRemaining,
+        },
+        duplicate_detection: {
+          enabled: cfg.switches.duplicate_detection,
+          total: publicTotal,
+          processed: duplicateDone,
+          remaining: duplicateRemaining,
+        },
+        market_content: {
+          enabled: cfg.switches.market_content,
+          total: totalMarketTargets,
+          processed: processedMarketTargets,
+          remaining: Math.max(0, totalMarketTargets - processedMarketTargets),
+        },
+      },
+      todayTokensByCategory,
+      todayFillerTokens,
+    };
+  }
+
+  async runFillerCycle(options: {
+    kind?: FillerWorkloadKind | "auto";
+    maxBatches?: number;
+    shouldContinue?: () => boolean;
+  } = {}): Promise<FillerRunResult> {
+    const requestedKind = options.kind ?? "auto";
+    const cfg = this.config();
+    const status = await this.gateway.resourceStatus();
+    const quotaState: GatewayQuotaState =
+      "quotaState" in status &&
+      (status.quotaState === "normal" ||
+        status.quotaState === "degraded" ||
+        status.quotaState === "stopped")
+        ? status.quotaState
+        : status.available
+          ? "normal"
+          : "stopped";
+
+    if (!cfg.enabled) {
+      return {
+        kind: requestedKind,
+        skipped: "filler_disabled",
+        quotaState,
+        processed: 0,
+        failed: 0,
+        splits: 0,
+        requests: 0,
+        interrupted: false,
+      };
+    }
+
+    if (!status.configured) {
+      return {
+        kind: requestedKind,
+        skipped: "ai_gateway_not_configured",
+        quotaState,
+        processed: 0,
+        failed: 0,
+        splits: 0,
+        requests: 0,
+        interrupted: false,
+      };
+    }
+
+    if (quotaState === "stopped") {
+      return {
+        kind: requestedKind,
+        skipped: "quota_95_stopped",
+        stopped: true,
+        quotaState,
+        quotaResetAt: "resetAt" in status ? String(status.resetAt ?? "") : undefined,
+        processed: 0,
+        failed: 0,
+        splits: 0,
+        requests: 0,
+        interrupted: false,
+      };
+    }
+
+    const candidates: FillerWorkloadKind[] =
+      requestedKind === "auto" ? [...FILLER_WORKLOAD_ORDER] : [requestedKind];
+    const maxBatches = Math.max(1, Math.min(4, Math.floor(options.maxBatches ?? 1)));
+
+    for (const kind of candidates) {
+      if (!cfg.switches[kind]) continue;
+      try {
+        const result = await this.runWorkload(
+          kind,
+          cfg,
+          quotaState,
+          maxBatches,
+          options.shouldContinue,
+        );
+        if (result.processed > 0 || result.requests > 0 || requestedKind !== "auto") {
+          return {
+            ...result,
+            kind: requestedKind,
+            executedKind: kind,
+          };
+        }
+      } catch (error) {
+        const code = extractGatewayErrorCode(error);
+        if (code === "AI_BACKGROUND_QUOTA_STOPPED") {
+          return {
+            kind: requestedKind,
+            executedKind: kind,
+            skipped: "quota_95_stopped",
+            stopped: true,
+            quotaState: "stopped",
+            quotaResetAt:
+              "resetAt" in status ? String(status.resetAt ?? "") : undefined,
+            processed: 0,
+            failed: 0,
+            splits: 0,
+            requests: 0,
+            interrupted: true,
+          };
+        }
+        throw error;
+      }
+    }
+
+    return {
+      kind: requestedKind,
+      skipped: "no_pending_filler_work",
+      quotaState,
+      processed: 0,
+      failed: 0,
+      splits: 0,
+      requests: 0,
+      interrupted: false,
+    };
+  }
+
+  private async runWorkload(
+    kind: FillerWorkloadKind,
+    cfg: FillerConfig,
+    quotaState: GatewayQuotaState,
+    maxBatches: number,
+    shouldContinue?: () => boolean,
+  ): Promise<FillerRunResult> {
+    if (kind === "backfill") {
+      return this.runBackfillOrDeepAnalysis(
+        "backfill",
+        cfg,
+        quotaState,
+        maxBatches,
+        shouldContinue,
+      );
+    }
+    if (kind === "deep_analysis") {
+      return this.runBackfillOrDeepAnalysis(
+        "deep_analysis",
+        cfg,
+        quotaState,
+        maxBatches,
+        shouldContinue,
+      );
+    }
+    if (kind === "duplicate_detection") {
+      return this.runDuplicateDetection(
+        cfg,
+        quotaState,
+        maxBatches,
+        shouldContinue,
+      );
+    }
+    return this.runMarketContent(cfg, quotaState, shouldContinue);
+  }
+
+  private async peerStatsByBucket(
+    items: readonly Pick<PublicFillerItemRow, "categoryIp" | "categoryToyType">[],
+  ) {
+    const bucketKeys = [
+      ...new Set(
+        items.map((item) => `${item.categoryIp}:${item.categoryToyType}`),
+      ),
+    ];
+    const stats = new Map<string, PeerPriceSummary | null>();
+    await Promise.all(
+      bucketKeys.map(async (bucket) => {
+        const [categoryIp, categoryToyType] = bucket.split(":") as [
+          CategoryIp,
+          ToyType,
+        ];
+        const peers = await this.prisma.item.findMany({
+          where: {
+            ...publicFillerItemWhere(),
+            categoryIp,
+            ...(categoryToyType !== ToyType.unknown
+              ? { categoryToyType }
+              : {}),
+          },
+          select: { priceCurrent: true },
+          take: 200,
+          orderBy: { detectedAt: "desc" },
+        });
+        stats.set(
+          bucket,
+          summarizePrices(peers.map((peer) => peer.priceCurrent)),
+        );
+      }),
+    );
+    return stats;
+  }
+
+  private async runBackfillOrDeepAnalysis(
+    mode: "backfill" | "deep_analysis",
+    cfg: FillerConfig,
+    quotaState: GatewayQuotaState,
+    maxBatches: number,
+    shouldContinue?: () => boolean,
+  ): Promise<FillerRunResult> {
+    const batchSize =
+      mode === "backfill" ? cfg.backfillBatchSize : cfg.deepAnalysisBatchSize;
+    const takeLimit = batchSize * maxBatches;
+    const where: Prisma.ItemWhereInput =
+      mode === "backfill"
+        ? {
+            ...backfillNeedsWorkWhere(),
+            classifications: {
+              none: { classifierType: FILLER_CLASSIFIER_TYPES.backfill },
+            },
+          }
+        : {
+            ...publicFillerItemWhere(),
+            classifications: {
+              none: { classifierType: FILLER_CLASSIFIER_TYPES.deep_analysis },
+            },
+          };
+
+    const items = (await this.prisma.item.findMany({
+      where,
+      select: {
+        id: true,
+        titleRaw: true,
+        descriptionRaw: true,
+        conditionRaw: true,
+        priceCurrent: true,
+        shippingFee: true,
+        priceTotalEst: true,
+        quantityEst: true,
+        listingType: true,
+        categoryIp: true,
+        categoryToyType: true,
+        manufacturer: true,
+        conditionGrade: true,
+        confidence: true,
+        needsReview: true,
+        normalizedTitle: true,
+        titleZh: true,
+        descriptionZh: true,
+        conditionZh: true,
+        shippingZh: true,
+        translationStatus: true,
+        detailsZh: true,
+        extractionEvidence: true,
+        source: { select: { key: true, displayName: true } },
+      },
+      orderBy: [{ detectedAt: "desc" }, { id: "asc" }],
+      take: takeLimit,
+    })) as PublicFillerItemRow[];
+
+    if (items.length === 0) {
+      return {
+        kind: mode,
+        quotaState,
+        processed: 0,
+        failed: 0,
+        splits: 0,
+        requests: 0,
+        interrupted: false,
+      };
+    }
+
+    const peerStats = await this.peerStatsByBucket(items);
+    const promptPayloads = items.map((item) => ({
+      item,
+      payload: {
+        itemId: item.id,
+        titleRaw: item.titleRaw,
+        descriptionRaw: item.descriptionRaw?.slice(0, 1_800) ?? null,
+        conditionRaw: item.conditionRaw?.slice(0, 300) ?? null,
+        priceCurrentJpy: item.priceCurrent,
+        shippingFeeJpy: item.shippingFee,
+        priceTotalEstJpy: item.priceTotalEst,
+        quantityEst: item.quantityEst,
+        listingType: item.listingType,
+        platform: item.source.displayName,
+        currentClassification: {
+          categoryIp: item.categoryIp,
+          categoryToyType: item.categoryToyType,
+          manufacturer: item.manufacturer,
+          conditionGrade: item.conditionGrade,
+          confidence: item.confidence,
+        },
+        peerPriceStatsJpy:
+          peerStats.get(`${item.categoryIp}:${item.categoryToyType}`) ?? null,
+      },
+    }));
+
+    const batches = packBatchesByBudget(
+      promptPayloads,
+      (entry) => JSON.stringify(entry.payload).length,
+      { maxItems: batchSize, maxChars: cfg.batchCharBudget },
+    );
+
+    let processed = 0;
+    let failed = 0;
+    let splits = 0;
+    let requests = 0;
+    let interrupted = false;
+
+    for (const batch of batches) {
+      if (shouldContinue && !shouldContinue()) {
+        interrupted = true;
+        break;
+      }
+      const outcome = await executeSplittableBatch(
+        batch,
+        async (slice) => {
+          const expectedIds = slice.map((entry) => entry.item.id);
+          const operation =
+            mode === "backfill" ? "automatic_classification" : "procurement_filter";
+          const execution = await this.productAi.execute<{
+            items?: unknown;
+          }>(operation, {
+            responseSchema: batchItemEnrichmentSchema(expectedIds),
+            dataClass: "public_market",
+            costPolicy: "free_only",
+            priority: "background",
+            maxTokens: MEGASEEK_MAX_OUTPUT_TOKENS,
+            messages: [
+              {
+                role: "system",
+                content:
+                  '你是日本特摄中古商品批量翻译与深度采购分析引擎。一次请求内对输入的全部公开商品逐条完成：1) 完整中文翻译（titleZh/descriptionZh/conditionZh/shippingZh，保留数字、数量、角色、版本、缺件与瑕疵）；2) 规范化名称 normalizedTitle 与枚举分类（categoryIp/categoryToyType/manufacturer/conditionGrade/quantityEst）；3) 深度分析（sellingPointsZh 核心卖点、jianlouRationaleZh 捡漏评分理由、priceComparisonZh 严格依据输入 peerPriceStatsJpy 的同类比价结论、conditionSummaryZh 成色与风险简评）。严禁编造输入中不存在的价格、数量、运费或配件；peerPriceStatsJpy 为 null 或 count<3 时 priceComparisonZh 必须明确写“同类样本不足”。必须覆盖全部 itemId 且顺序一致，只输出严格 JSON：{"items":[{"itemId":"...","titleZh":"...","descriptionZh":"...|null","conditionZh":"...|null","shippingZh":"...|null","normalizedTitle":"...|null","categoryIp":"...","categoryToyType":"...","manufacturer":"...","conditionGrade":"...","quantityEst":整数或null,"sellingPointsZh":"...","jianlouRationaleZh":"...","priceComparisonZh":"...","conditionSummaryZh":"...","confidence":0到1}]}。',
+              },
+              {
+                role: "user",
+                content: JSON.stringify({
+                  mode,
+                  items: slice.map((entry) => entry.payload),
+                }),
+              },
+            ],
+          });
+
+          const rawItems = Array.isArray(execution.data.items)
+            ? (execution.data.items as BatchEnrichmentEntry[])
+            : [];
+          const byId = new Map(
+            rawItems.map((entry) => [entry.itemId, entry]),
+          );
+          const now = new Date();
+          const persisted: BatchEnrichmentEntry[] = [];
+          for (const { item } of slice) {
+            const enriched = byId.get(item.id);
+            if (!enriched) continue;
+            await this.persistItemEnrichment(
+              item,
+              enriched,
+              execution.model,
+              mode,
+              now,
+            );
+            persisted.push(enriched);
+          }
+          return persisted;
+        },
+        {
+          minBatchSize: 1,
+          shouldContinue,
+          onSplit: (slice) =>
+            this.logger.warn(
+              `Splitting ${mode} batch of ${slice.length} items after parse/schema error`,
+            ),
+        },
+      );
+
+      processed += outcome.results.length;
+      failed += outcome.failedItems.length;
+      splits += outcome.splits;
+      requests += outcome.requests;
+      if (outcome.interrupted) {
+        interrupted = true;
+        break;
+      }
+    }
+
+    return {
+      kind: mode,
+      quotaState,
+      processed,
+      failed,
+      splits,
+      requests,
+      interrupted,
+    };
+  }
+
+  private async persistItemEnrichment(
+    item: PublicFillerItemRow,
+    enriched: BatchEnrichmentEntry,
+    modelVersion: string,
+    mode: "backfill" | "deep_analysis",
+    now: Date,
+  ) {
+    const canUpgradeClassification =
+      enriched.confidence >= 0.75 || item.confidence < 0.7;
+    const itemUpdate: Prisma.ItemUpdateInput = {
+      titleZh: item.titleZh || enriched.titleZh,
+      descriptionZh:
+        item.descriptionZh ?? enriched.descriptionZh ?? item.descriptionRaw,
+      conditionZh:
+        item.conditionZh ?? enriched.conditionZh ?? item.conditionRaw,
+      shippingZh: item.shippingZh ?? enriched.shippingZh,
+      normalizedTitle: item.normalizedTitle || enriched.normalizedTitle,
+      translationStatus: "completed",
+      translatedAt: now,
+      detailsZh: mergeDeepAnalysisDetailsZh(
+        item.detailsZh,
+        enriched,
+      ) as Prisma.InputJsonValue,
+      extractionEvidence: mergeJsonObject(item.extractionEvidence, {
+        deepAnalysis: {
+          version: 1,
+          analyzedAt: now.toISOString(),
+          model: modelVersion,
+          sellingPointsZh: enriched.sellingPointsZh,
+          jianlouRationaleZh: enriched.jianlouRationaleZh,
+          priceComparisonZh: enriched.priceComparisonZh,
+          conditionSummaryZh: enriched.conditionSummaryZh,
+          confidence: enriched.confidence,
+        },
+      }),
+    };
+
+    if (canUpgradeClassification) {
+      if (
+        item.categoryIp === CategoryIp.unknown &&
+        enriched.categoryIp !== CategoryIp.unknown
+      )
+        itemUpdate.categoryIp = enriched.categoryIp;
+      if (
+        item.categoryToyType === ToyType.unknown &&
+        enriched.categoryToyType !== ToyType.unknown
+      )
+        itemUpdate.categoryToyType = enriched.categoryToyType;
+      if (
+        item.manufacturer === Manufacturer.unknown &&
+        enriched.manufacturer !== Manufacturer.unknown
+      )
+        itemUpdate.manufacturer = enriched.manufacturer;
+      if (
+        item.conditionGrade === ConditionGrade.unknown &&
+        enriched.conditionGrade !== ConditionGrade.unknown
+      )
+        itemUpdate.conditionGrade = enriched.conditionGrade;
+      if (item.quantityEst == null && enriched.quantityEst != null)
+        itemUpdate.quantityEst = enriched.quantityEst;
+      if (enriched.confidence > item.confidence) {
+        itemUpdate.confidence = enriched.confidence;
+        if (enriched.confidence >= 0.85) itemUpdate.needsReview = false;
+      }
+    }
+
+    const classificationsToCreate: Prisma.ItemClassificationCreateManyInput[] = [
+      {
+        itemId: item.id,
+        classifierType: FILLER_CLASSIFIER_TYPES.deep_analysis,
+        modelVersion,
+        result: {
+          sellingPointsZh: enriched.sellingPointsZh,
+          jianlouRationaleZh: enriched.jianlouRationaleZh,
+          priceComparisonZh: enriched.priceComparisonZh,
+          conditionSummaryZh: enriched.conditionSummaryZh,
+        } as Prisma.InputJsonValue,
+        confidence: enriched.confidence,
+        conflict: false,
+      },
+    ];
+    if (mode === "backfill") {
+      classificationsToCreate.push({
+        itemId: item.id,
+        classifierType: FILLER_CLASSIFIER_TYPES.backfill,
+        modelVersion,
+        result: {
+          categoryIp: enriched.categoryIp,
+          categoryToyType: enriched.categoryToyType,
+          manufacturer: enriched.manufacturer,
+          conditionGrade: enriched.conditionGrade,
+          normalizedTitle: enriched.normalizedTitle,
+        } as Prisma.InputJsonValue,
+        confidence: enriched.confidence,
+        conflict: false,
+      });
+    }
+
+    await this.prisma.$transaction([
+      this.prisma.item.update({
+        where: { id: item.id },
+        data: itemUpdate,
+      }),
+      ...classificationsToCreate.map((row) =>
+        this.prisma.itemClassification.create({ data: row }),
+      ),
+    ]);
+  }
+
+  private async runDuplicateDetection(
+    cfg: FillerConfig,
+    quotaState: GatewayQuotaState,
+    maxBatches: number,
+    shouldContinue?: () => boolean,
+  ): Promise<FillerRunResult> {
+    const candidates = (await this.prisma.item.findMany({
+      where: {
+        ...publicFillerItemWhere(),
+        classifications: {
+          none: { classifierType: FILLER_CLASSIFIER_TYPES.duplicate_detection },
+        },
+      },
+      select: {
+        id: true,
+        titleRaw: true,
+        titleZh: true,
+        normalizedTitle: true,
+        descriptionRaw: true,
+        priceCurrent: true,
+        shippingFee: true,
+        conditionGrade: true,
+        categoryIp: true,
+        categoryToyType: true,
+        source: { select: { key: true, displayName: true } },
+      },
+      orderBy: [{ detectedAt: "desc" }, { id: "asc" }],
+      take: 300,
+    })) as DuplicateCandidateItem[];
+
+    if (candidates.length === 0) {
+      return {
+        kind: "duplicate_detection",
+        quotaState,
+        processed: 0,
+        failed: 0,
+        splits: 0,
+        requests: 0,
+        interrupted: false,
+      };
+    }
+
+    const { groups, singletons } = buildSimilarTitleGroups(candidates);
+    const selectedGroups = groups.slice(
+      0,
+      cfg.duplicateGroupBatchSize * maxBatches,
+    );
+
+    if (singletons.length > 0) {
+      await Promise.all(
+        singletons.map((item) =>
+          this.prisma.itemClassification.create({
+            data: {
+              itemId: item.id,
+              classifierType: FILLER_CLASSIFIER_TYPES.duplicate_detection,
+              modelVersion: "prefilter_no_similar_v1",
+              result: {
+                sameProduct: false,
+                reason: "no_similar_title_candidate",
+              } as Prisma.InputJsonValue,
+              confidence: 1,
+              conflict: false,
+            },
+          }),
+        ),
+      );
+    }
+
+    if (selectedGroups.length === 0) {
+      return {
+        kind: "duplicate_detection",
+        quotaState,
+        processed: singletons.length,
+        failed: 0,
+        splits: 0,
+        requests: 0,
+        interrupted: false,
+        details: { singletonsMarked: singletons.length, groupsEvaluated: 0 },
+      };
+    }
+
+    const groupBatches = packBatchesByBudget(
+      selectedGroups,
+      (group) =>
+        group.items.reduce(
+          (sum, item) =>
+            sum + item.titleRaw.length + (item.descriptionRaw?.length ?? 0),
+          120,
+        ),
+      {
+        maxItems: cfg.duplicateGroupBatchSize,
+        maxChars: cfg.batchCharBudget,
+      },
+    );
+
+    let processedItems = singletons.length;
+    let duplicatesFlagged = 0;
+    let failed = 0;
+    let splits = 0;
+    let requests = 0;
+    let interrupted = false;
+
+    for (const batch of groupBatches) {
+      if (shouldContinue && !shouldContinue()) {
+        interrupted = true;
+        break;
+      }
+      const outcome = await executeSplittableBatch(
+        batch,
+        async (slice) => {
+          const expectedGroupIds = slice.map((group) => group.groupId);
+          type DuplicateVerdict = {
+            groupId: string;
+            sameProduct: boolean;
+            confidence: number;
+            canonicalTitleZh: string;
+            canonicalItemId: string | null;
+            duplicateItemIds: string[];
+            reasonZh: string;
+          };
+          const execution = await this.gateway.executeJson<{
+            groups?: unknown;
+          }>({
+            task: "cross_validation",
+            dataClass: "public_market",
+            costPolicy: "free_only",
+            priority: "background",
+            maxTokens: MEGASEEK_MAX_OUTPUT_TOKENS,
+            responseSchema: batchDuplicateDetectionSchema(expectedGroupIds),
+            messages: [
+              {
+                role: "system",
+                content:
+                  '你是日本特摄中古商品同款归并审核员。输入是若干组标题相似的公开在售商品。逐组判断组内商品是否属于同一款具体商品（版本/系列/型号/单品vs打包一致），给出规范中文名 canonicalTitleZh、代表商品 canonicalItemId 与应归并的 duplicateItemIds（仅限输入中的 id，不含 canonicalItemId），以及中文判断理由 reasonZh。若仅是同IP不同型号/不同打包数量，sameProduct 必须为 false。只输出严格 JSON：{"groups":[{"groupId":"...","sameProduct":true或false,"confidence":0到1,"canonicalTitleZh":"...","canonicalItemId":"...|null","duplicateItemIds":["..."],"reasonZh":"..."}]}。',
+              },
+              {
+                role: "user",
+                content: JSON.stringify({
+                  groups: slice.map((group) => ({
+                    groupId: group.groupId,
+                    titleSimilarity: group.maxSimilarity,
+                    items: group.items.map((item) => ({
+                      id: item.id,
+                      titleRaw: item.titleRaw,
+                      titleZh: item.titleZh,
+                      priceCurrentJpy: item.priceCurrent,
+                      shippingFeeJpy: item.shippingFee,
+                      conditionGrade: item.conditionGrade,
+                      platform: item.source.displayName,
+                      descriptionSnippet:
+                        item.descriptionRaw?.slice(0, 400) ?? null,
+                    })),
+                  })),
+                }),
+              },
+            ],
+          });
+
+          const parsedGroups = Array.isArray(execution.data.groups)
+            ? (execution.data.groups as DuplicateVerdict[])
+            : [];
+          const byGroupId = new Map(
+            parsedGroups.map((entry) => [entry.groupId, entry]),
+          );
+          for (const group of slice) {
+            const verdict = byGroupId.get(group.groupId);
+            if (!verdict) continue;
+            const validIds = new Set(group.items.map((item) => item.id));
+            const canonicalId =
+              verdict.canonicalItemId && validIds.has(verdict.canonicalItemId)
+                ? verdict.canonicalItemId
+                : group.items[0]!.id;
+            const dupIds = verdict.duplicateItemIds.filter(
+              (id) => validIds.has(id) && id !== canonicalId,
+            );
+            const isConfirmedDuplicate =
+              verdict.sameProduct &&
+              verdict.confidence >= 0.8 &&
+              dupIds.length > 0;
+
+            for (const member of group.items) {
+              await this.prisma.itemClassification.create({
+                data: {
+                  itemId: member.id,
+                  classifierType: FILLER_CLASSIFIER_TYPES.duplicate_detection,
+                  modelVersion: execution.model,
+                  result: {
+                    groupId: group.groupId,
+                    sameProduct: verdict.sameProduct,
+                    canonicalItemId: canonicalId,
+                    canonicalTitleZh: verdict.canonicalTitleZh,
+                    duplicateItemIds: dupIds,
+                    reasonZh: verdict.reasonZh,
+                  } as Prisma.InputJsonValue,
+                  confidence: verdict.confidence,
+                  conflict: false,
+                },
+              });
+            }
+
+            if (isConfirmedDuplicate) {
+              await this.prisma.item.updateMany({
+                where: { id: { in: dupIds } },
+                data: { suspectedDuplicate: true },
+              });
+              await this.prisma.reviewQueue.upsert({
+                where: {
+                  itemId_status: { itemId: canonicalId, status: "pending" },
+                },
+                update: {
+                  reasons: ["ai:同款归并建议"],
+                  fieldConfidences: {
+                    duplicateMerge: verdict.confidence,
+                  } as Prisma.InputJsonValue,
+                  suggestedChanges: {
+                    duplicateMerge: {
+                      groupId: group.groupId,
+                      canonicalItemId: canonicalId,
+                      canonicalTitleZh: verdict.canonicalTitleZh,
+                      duplicateItemIds: dupIds,
+                      confidence: verdict.confidence,
+                      reasonZh: verdict.reasonZh,
+                    },
+                  } as Prisma.InputJsonValue,
+                },
+                create: {
+                  itemId: canonicalId,
+                  status: "pending",
+                  reasons: ["ai:同款归并建议"],
+                  fieldConfidences: {
+                    duplicateMerge: verdict.confidence,
+                  } as Prisma.InputJsonValue,
+                  suggestedChanges: {
+                    duplicateMerge: {
+                      groupId: group.groupId,
+                      canonicalItemId: canonicalId,
+                      canonicalTitleZh: verdict.canonicalTitleZh,
+                      duplicateItemIds: dupIds,
+                      confidence: verdict.confidence,
+                      reasonZh: verdict.reasonZh,
+                    },
+                  } as Prisma.InputJsonValue,
+                },
+              });
+              duplicatesFlagged += dupIds.length;
+            }
+            processedItems += group.items.length;
+          }
+          return parsedGroups;
+        },
+        { minBatchSize: 1, shouldContinue },
+      );
+
+      failed += outcome.failedItems.length;
+      splits += outcome.splits;
+      requests += outcome.requests;
+      if (outcome.interrupted) {
+        interrupted = true;
+        break;
+      }
+    }
+
+    return {
+      kind: "duplicate_detection",
+      quotaState,
+      processed: processedItems,
+      failed,
+      splits,
+      requests,
+      interrupted,
+      details: {
+        singletonsMarked: singletons.length,
+        groupsEvaluated: selectedGroups.length,
+        duplicatesFlagged,
+      },
+    };
+  }
+
+  private async runMarketContent(
+    cfg: FillerConfig,
+    quotaState: GatewayQuotaState,
+    shouldContinue?: () => boolean,
+  ): Promise<FillerRunResult> {
+    const now = new Date();
+    const dayStart = utcDayStart(now);
+    const weekStart = utcWeekStart(now);
+    const targets: Array<{
+      kind: "price_guide" | "weekly_report";
+      segment: MarketSegmentSpec;
+      period: string;
+      periodStart: Date;
+      periodEnd: Date;
+    }> = [];
+
+    for (const segment of MARKET_CONTENT_SEGMENTS) {
+      targets.push({
+        kind: "price_guide",
+        segment,
+        period: `price_guide:${segment.key}`,
+        periodStart: dayStart,
+        periodEnd: new Date(dayStart.getTime() + 86_400_000),
+      });
+      targets.push({
+        kind: "weekly_report",
+        segment,
+        period: `weekly_report:${segment.key}`,
+        periodStart: weekStart,
+        periodEnd: new Date(weekStart.getTime() + 7 * 86_400_000),
+      });
+    }
+
+    let generated = 0;
+    let requests = 0;
+    let interrupted = false;
+
+    for (const target of targets) {
+      if (generated >= cfg.marketSegmentsPerCycle) break;
+      if (shouldContinue && !shouldContinue()) {
+        interrupted = true;
+        break;
+      }
+      const existing = await this.prisma.aiBrief.findUnique({
+        where: {
+          period_periodStart: {
+            period: target.period,
+            periodStart: target.periodStart,
+          },
+        },
+        select: { id: true },
+      });
+      if (existing) continue;
+
+      const sampleItems = await this.prisma.item.findMany({
+        where: {
+          ...publicFillerItemWhere(),
+          ...target.segment.where,
+        },
+        select: {
+          id: true,
+          titleRaw: true,
+          titleZh: true,
+          priceCurrent: true,
+          shippingFee: true,
+          quantityEst: true,
+          conditionGrade: true,
+          categoryToyType: true,
+          listingType: true,
+          status: true,
+          detectedAt: true,
+          source: { select: { displayName: true } },
+        },
+        orderBy: [{ detectedAt: "desc" }, { id: "asc" }],
+        take: 120,
+      });
+      if (sampleItems.length < 3) continue;
+
+      const priceStats = summarizePrices(
+        sampleItems.map((item) => item.priceCurrent),
+      );
+      const byToyType = new Map<string, number[]>();
+      for (const item of sampleItems) {
+        const list = byToyType.get(item.categoryToyType) ?? [];
+        list.push(item.priceCurrent);
+        byToyType.set(item.categoryToyType, list);
+      }
+      const toyTypeBreakdown = [...byToyType.entries()].map(
+        ([toyType, prices]) => ({
+          toyType,
+          stats: summarizePrices(prices),
+        }),
+      );
+
+      requests += 1;
+      const execution = await this.gateway.executeJson<Record<string, unknown>>({
+        task: "market_analysis",
+        dataClass: "public_market",
+        costPolicy: "free_only",
+        priority: "background",
+        maxTokens: MEGASEEK_MAX_OUTPUT_TOKENS,
+        responseSchema: MARKET_CONTENT_BRIEF_SCHEMA,
+        messages: [
+          {
+            role: "system",
+            content:
+              '你是日本特摄中古行情研究员。只依据输入的公开在售商品统计与样本，生成简体中文价格指南或周报素材（仅落库供内部审核，不自动发布）。严格引用输入中的真实日元价格区间与样本数，严禁编造未出现的成交价或销量。只输出严格 JSON：{"kind":"price_guide|weekly_report","segmentKey":"...","titleZh":"...","summaryZh":"...","priceGuide":[{"subCategoryZh":"...","priceBandJpy":"...","jianlouThresholdJpy":"...","notesZh":"..."}],"weeklyHighlightsZh":["..."],"risksZh":["..."],"suggestedKeywords":["..."],"confidence":0到1}。',
+          },
+          {
+            role: "user",
+            content: JSON.stringify({
+              kind: target.kind,
+              segmentKey: target.segment.key,
+              segmentLabelZh: target.segment.labelZh,
+              periodStart: target.periodStart.toISOString(),
+              sampleCount: sampleItems.length,
+              overallPriceStatsJpy: priceStats,
+              toyTypeBreakdown,
+              representativeListings: sampleItems.slice(0, 40).map((item) => ({
+                title: item.titleZh || item.titleRaw,
+                titleRaw: item.titleRaw,
+                priceJpy: item.priceCurrent,
+                shippingFeeJpy: item.shippingFee,
+                quantityEst: item.quantityEst,
+                condition: item.conditionGrade,
+                toyType: item.categoryToyType,
+                listingType: item.listingType,
+                platform: item.source.displayName,
+              })),
+            }),
+          },
+        ],
+      });
+
+      await this.prisma.aiBrief.upsert({
+        where: {
+          period_periodStart: {
+            period: target.period,
+            periodStart: target.periodStart,
+          },
+        },
+        update: {
+          periodEnd: target.periodEnd,
+          model: execution.model,
+          result: {
+            ...execution.data,
+            published: false,
+            generatedBy: "ai_filler",
+            sampleCount: sampleItems.length,
+            overallPriceStatsJpy: priceStats,
+          } as Prisma.InputJsonValue,
+        },
+        create: {
+          period: target.period,
+          periodStart: target.periodStart,
+          periodEnd: target.periodEnd,
+          model: execution.model,
+          result: {
+            ...execution.data,
+            published: false,
+            generatedBy: "ai_filler",
+            sampleCount: sampleItems.length,
+            overallPriceStatsJpy: priceStats,
+          } as Prisma.InputJsonValue,
+        },
+      });
+      generated += 1;
+    }
+
+    return {
+      kind: "market_content",
+      quotaState,
+      processed: generated,
+      failed: 0,
+      splits: 0,
+      requests,
+      interrupted,
+      details: { briefsGenerated: generated },
+    };
+  }
+}

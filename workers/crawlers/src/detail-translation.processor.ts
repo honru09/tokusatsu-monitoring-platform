@@ -55,6 +55,7 @@ async function unavailableCode(response: Response) {
         "AI_GATEWAY_CATALOGUE_UNAVAILABLE",
         "AI_GATEWAY_NO_FREE_MODEL",
         "AI_BACKGROUND_QUOTA_DEGRADED",
+        "AI_BACKGROUND_QUOTA_STOPPED",
       ].includes(payload.code)
     )
       return "AI_GATEWAY_UNAVAILABLE";

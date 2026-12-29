@@ -149,6 +149,8 @@ export type AiResourcesLike = {
   remainingLocalBudget: number;
   dailyTokenLimit: number;
   expiresAt: string | null;
+  quotaState?: "normal" | "degraded" | "stopped";
+  backgroundStopped?: boolean;
 };
 
 function itemRef(item: SharedItemLike): TodoItemRef {
@@ -412,12 +414,17 @@ export function buildSystemQueue(input: {
   if (
     resources &&
     resources.dailyTokenLimit > 0 &&
-    resources.remainingLocalBudget <=
-      resources.dailyTokenLimit * AI_LOW_BUDGET_FRACTION
+    (resources.backgroundStopped ||
+      resources.quotaState === "stopped" ||
+      resources.remainingLocalBudget <=
+        resources.dailyTokenLimit * AI_LOW_BUDGET_FRACTION)
   ) {
     entries.push({
       key: "system-ai-budget",
-      title: "今日 AI 额度接近用完",
+      title:
+        resources.backgroundStopped || resources.quotaState === "stopped"
+          ? "今日后台 AI 已暂停（保留实时额度）"
+          : "今日 AI 额度接近用完",
       detail: `今日剩余约 ${Math.max(0, resources.remainingLocalBudget).toLocaleString("zh-CN")} tokens`,
       target: "workbench",
     });

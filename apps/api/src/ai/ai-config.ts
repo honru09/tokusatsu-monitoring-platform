@@ -128,11 +128,20 @@ export function extendedAiScopesEnabled() {
 // MegaSeek free tier limits (verified: 10 RPM, 3 concurrency, 100M tokens/day UTC reset).
 export const MEGASEEK_DAILY_GROUP = "megaseek-daily";
 export const MEGASEEK_DAILY_TOKEN_LIMIT = 100_000_000;
+export const MEGASEEK_HARD_RPM_LIMIT = 10;
 export const MEGASEEK_RPM_LIMIT = 9;
+export const MEGASEEK_IDLE_TOTAL_RPM_LIMIT = 9.5;
 export const MEGASEEK_BACKGROUND_RPM_LIMIT = 7;
+export const MEGASEEK_DEGRADED_BACKGROUND_RPM_LIMIT = 3;
+export const MEGASEEK_IDLE_REALTIME_RESERVE = 1;
+export const MEGASEEK_REALTIME_IDLE_WINDOW_MS = 30_000;
 export const MEGASEEK_MAX_CONCURRENCY = 3;
+export const MEGASEEK_BACKGROUND_MAX_CONCURRENCY = 2;
+export const MEGASEEK_DEGRADED_BACKGROUND_MAX_CONCURRENCY = 1;
 export const MEGASEEK_BACKGROUND_DEGRADE_RATIO = 0.8;
+export const MEGASEEK_BACKGROUND_STOP_RATIO = 0.95;
 export const MEGASEEK_MAX_OUTPUT_TOKENS = 16_384;
+export const MEGASEEK_MAX_CONTEXT_CHARS = 180_000;
 
 // Zhipu gift resource package (zhipu-gift-20261009, kept for switchable fallback).
 // The code clamps operator settings to these ceilings; the package expiry can

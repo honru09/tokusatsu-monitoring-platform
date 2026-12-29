@@ -115,6 +115,26 @@ services:
         value: "240000"
       - key: AI_HTTP_RETRIES
         value: "2"
+      - key: AI_FILLER_ENABLED
+        value: "true"
+      - key: AI_FILLER_BACKFILL_ENABLED
+        value: "true"
+      - key: AI_FILLER_DEEP_ANALYSIS_ENABLED
+        value: "true"
+      - key: AI_FILLER_DUPLICATE_DETECTION_ENABLED
+        value: "true"
+      - key: AI_FILLER_MARKET_CONTENT_ENABLED
+        value: "true"
+      - key: AI_FILLER_BACKFILL_BATCH_SIZE
+        value: "24"
+      - key: AI_FILLER_DEEP_ANALYSIS_BATCH_SIZE
+        value: "28"
+      - key: AI_FILLER_DUPLICATE_GROUP_BATCH_SIZE
+        value: "20"
+      - key: AI_FILLER_MARKET_SEGMENTS_PER_CYCLE
+        value: "2"
+      - key: AI_FILLER_BATCH_CHAR_BUDGET
+        value: "90000"
       - key: AI_CHAT_PLANNER_ENABLED
         value: "false"
       # The API uses the same refresh/stale contract as the worker when
@@ -246,9 +266,21 @@ services:
       - key: DETAIL_TRANSLATION_INTERVAL_MS
         value: "60000"
       - key: TITLE_TRANSLATION_BATCH_SIZE
-        value: "30"
+        value: "60"
       - key: DETAIL_TRANSLATION_BATCH_SIZE
         value: "8"
+      - key: AI_FILLER_ENABLED
+        value: "true"
+      - key: AI_FILLER_INTERVAL_MS
+        value: "8000"
+      - key: AI_FILLER_IDLE_BACKOFF_MS
+        value: "60000"
+      - key: AI_FILLER_RPM
+        value: "8"
+      - key: AI_FILLER_CONCURRENCY
+        value: "2"
+      - key: BACKGROUND_AI_MAX_CONCURRENCY
+        value: "2"
       - key: IMAGE_CLASSIFICATION_RPM
         value: "2"
       - key: TITLE_TRANSLATION_RPM

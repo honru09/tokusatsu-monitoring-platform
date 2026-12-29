@@ -101,14 +101,16 @@ describe("AI configuration drift", () => {
     expect(envExample.get("ZHIPU_API_URL")).toBe(
       "https://open.bigmodel.cn/api/paas/v4",
     );
-    expect(envExample.get("TITLE_TRANSLATION_BATCH_SIZE")).toBe("30");
+    expect(envExample.get("TITLE_TRANSLATION_BATCH_SIZE")).toBe("60");
     expect(envExample.get("DETAIL_TRANSLATION_BATCH_SIZE")).toBe("8");
+    expect(envExample.get("AI_FILLER_ENABLED")).toBe("true");
   });
 
-  it("render.yaml configures MegaSeek primary and drops retired multi-provider variables", () => {
+  it("render.yaml configures MegaSeek primary, idle filler switches, and drops retired multi-provider variables", () => {
     expect(renderYaml).toContain("MEGASEEK_API_KEY");
     expect(renderYaml).toContain("https://api.megaseek.dev/v1");
     expect(renderYaml).toContain("megaseek,zhipu");
+    expect(renderYaml).toContain("AI_FILLER_ENABLED");
     for (const retired of [
       "BAI_API_KEY",
       "OVO_API_KEY",

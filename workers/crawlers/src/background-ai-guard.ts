@@ -81,6 +81,7 @@ const SHARED_OUTAGE_CODES = new Set([
   "AI_GATEWAY_NO_FREE_MODEL",
   "AI_GATEWAY_NO_ELIGIBLE_MODEL",
   "AI_GATEWAY_NO_MODEL",
+  "AI_BACKGROUND_QUOTA_STOPPED",
   "AI_PROVIDER_AUTH_FAILED",
   "AI_PROVIDER_BALANCE_EXHAUSTED",
   "AI_PROVIDER_UNAVAILABLE",
@@ -122,10 +123,11 @@ export class AutomaticAiGuard {
   private cooldownReason = "provider_unavailable";
 
   constructor(options: AutomaticAiGuardOptions = {}) {
-    // Background enrichment is deliberately serial. Interactive API traffic
-    // bypasses this guard and therefore always retains provider headroom.
+    // Background enrichment defaults to serial (1), and may be raised to 2
+    // via BACKGROUND_AI_MAX_CONCURRENCY while still leaving 1 of MegaSeek's 3
+    // upstream concurrency slots reserved for realtime API traffic.
     this.maxConcurrency = Math.min(
-      1,
+      2,
       boundedPositiveInteger(options.maxConcurrency, 1),
     );
     this.defaultCooldownMs = Math.max(
@@ -296,7 +298,7 @@ export class AutomaticAiGuard {
 
 function configuredConcurrency() {
   return Math.min(
-    1,
+    2,
     boundedPositiveInteger(
       Number(process.env.BACKGROUND_AI_MAX_CONCURRENCY),
       1,

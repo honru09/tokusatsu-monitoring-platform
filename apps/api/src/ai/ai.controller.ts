@@ -6,6 +6,7 @@ import {
   Get,
   Headers,
   HttpCode,
+  Optional,
   Param,
   Post,
   Query,
@@ -16,8 +17,10 @@ import {
   AssistantChatDto,
   ImageAnalysisDto,
   InternalExecuteDto,
+  InternalFillerRunDto,
   InternalProductExecuteDto,
 } from "./ai.dto.js";
+import { AiFillerService } from "./ai-filler.service.js";
 import { AiSystemService } from "./ai-system.service.js";
 import { ProductAiService } from "./product-ai.service.js";
 import { PublicAiAccess } from "./public-ai-access.guard.js";
@@ -32,10 +35,51 @@ export class AiController {
     private readonly system: AiSystemService,
     private readonly gateway: AiGatewayService,
     private readonly productAi: ProductAiService,
+    @Optional() private readonly filler?: AiFillerService,
   ) {}
 
   @Get("resources")
-  resources() { return this.gateway.resourceStatus(); }
+  async resources() {
+    const [status, filler] = await Promise.all([
+      this.gateway.resourceStatus(),
+      this.filler ? this.filler.fillerStatus() : Promise.resolve(undefined),
+    ]);
+    return filler ? { ...status, filler } : status;
+  }
+
+  @Get("filler/status")
+  async fillerStatus() {
+    const [resources, filler] = await Promise.all([
+      this.gateway.resourceStatus(),
+      this.filler ? this.filler.fillerStatus() : Promise.resolve(null),
+    ]);
+    return {
+      quotaState:
+        "quotaState" in resources ? resources.quotaState : "normal",
+      todayTokens: resources.todayTokens,
+      dailyTokenLimit: resources.dailyTokenLimit,
+      projectedDailyTokens:
+        "projectedDailyTokens" in resources
+          ? resources.projectedDailyTokens
+          : null,
+      tokenBucket:
+        "tokenBucket" in resources ? resources.tokenBucket : null,
+      filler,
+    };
+  }
+
+  @Post("internal/filler/run")
+  runFillerInternal(
+    @Headers("x-ai-internal-token") token: string | undefined,
+    @Body() body: InternalFillerRunDto = {},
+  ) {
+    this.assertInternalToken(token);
+    if (!this.filler) return { skipped: "filler_not_registered" };
+    return this.filler.runFillerCycle({
+      kind: body.kind ?? "auto",
+      maxBatches: body.maxBatches,
+    });
+  }
 
   @Post("items/:id/read")
   @HttpCode(200)

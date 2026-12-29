@@ -430,10 +430,10 @@ describe("AiGatewayService", () => {
     ).toBe("AI_GATEWAY_UNAVAILABLE");
   });
 
-  it("degrades low-priority background tasks at 80% daily quota while keeping realtime and high-priority tasks running", async () => {
+  it("slows background at 80% quota, stops background at 95% while keeping realtime active, and auto-recovers after UTC reset", async () => {
     configure(megaseekCase, "free");
     const prisma = prismaMock();
-    // 80,000,000 / 100,000,000 = 80% used today
+    // 1) 80% daily quota: degraded mode (background slows down, does NOT hard-stop)
     prisma.aiRun.aggregate.mockResolvedValue({
       _sum: { quotaReservation: 80_000_000 },
     });
@@ -441,9 +441,24 @@ describe("AiGatewayService", () => {
     vi.stubGlobal("fetch", fetchMock);
     const { gateway } = service(prisma);
 
-    const bgError = await gateway
+    const degradedBg = await gateway.executeJson(
+      request("background at 80%", {
+        task: "translation",
+        priority: "background",
+      }),
+    );
+    expect(degradedBg.provider).toBe("megaseek");
+    expect(gateway.tokenBucketSnapshot().quotaState).toBe("degraded");
+    expect(gateway.tokenBucketSnapshot().effectiveBackgroundRpm).toBe(3);
+
+    // 2) 95% daily quota: background stops cleanly with AI_BACKGROUND_QUOTA_STOPPED
+    prisma.aiProviderState.updateMany.mockClear();
+    prisma.aiRun.aggregate.mockResolvedValue({
+      _sum: { quotaReservation: 95_000_000 },
+    });
+    const bgStopped = await gateway
       .executeJson(
-        request("background bulk", {
+        request("background at 95%", {
           task: "translation",
           priority: "background",
         }),
@@ -451,16 +466,15 @@ describe("AiGatewayService", () => {
       .catch((value: unknown) => value);
 
     expect(
-      (bgError as { getResponse(): Record<string, unknown> }).getResponse(),
+      (bgStopped as { getResponse(): Record<string, unknown> }).getResponse(),
     ).toMatchObject({
-      code: "AI_BACKGROUND_QUOTA_DEGRADED",
+      code: "AI_BACKGROUND_QUOTA_STOPPED",
       deferred: true,
     });
-    expect(fetchMock).not.toHaveBeenCalled();
-    // Provider must NOT be placed in cooldown by background degradation.
+    // Provider must NOT be placed in cooldown by background quota stop.
     expect(prisma.aiProviderState.updateMany).not.toHaveBeenCalled();
 
-    // Realtime chat and high-priority seller analysis still run cleanly!
+    // Realtime chat and high-priority seller analysis still run cleanly in the reserved 5%!
     const chatResult = await gateway.executeJson(
       request("realtime chat", { task: "assistant_chat" }),
     );
@@ -469,16 +483,100 @@ describe("AiGatewayService", () => {
       request("high priority seller", { task: "seller_analysis" }),
     );
     expect(sellerResult.provider).toBe("megaseek");
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // 3) UTC midnight reset: todayUsed drops to 0 and background automatically recovers!
+    prisma.aiRun.aggregate.mockResolvedValue({
+      _sum: { quotaReservation: 0 },
+    });
+    const recoveredBg = await gateway.executeJson(
+      request("background after utc reset", {
+        task: "translation",
+        priority: "background",
+      }),
+    );
+    expect(recoveredBg.provider).toBe("megaseek");
+    expect(gateway.tokenBucketSnapshot().quotaState).toBe("normal");
   });
 
-  it("reports MegaSeek UTC daily status without expiry in resourceStatus()", async () => {
+  it("reserves 1 of 3 MegaSeek concurrency slots for realtime even when background is saturated", async () => {
     configure(megaseekCase, "free");
-    const prisma = prismaMock();
-    prisma.aiRun.aggregate.mockResolvedValue({
-      _sum: { quotaReservation: 25_000_000 },
-    });
-    const { gateway } = service(prisma);
+    const resolvers: Array<() => void> = [];
+    const started: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((_url, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          messages?: Array<{ content?: string }>;
+        };
+        const label = body.messages?.[0]?.content ?? "unknown";
+        started.push(label);
+        return new Promise<Response>((resolve) => {
+          resolvers.push(() => resolve(success(MEGASEEK_MODEL, `done:${label}`)));
+        });
+      }),
+    );
+    const { gateway } = service();
+
+    // Start 3 background requests -> only 2 may run concurrently (leaving 1 slot for realtime!)
+    const bg1 = gateway.executeJson(
+      request("bg-1", { task: "classification", priority: "background" }),
+    );
+    const bg2 = gateway.executeJson(
+      request("bg-2", { task: "classification", priority: "background" }),
+    );
+    const bg3 = gateway.executeJson(
+      request("bg-3", { task: "classification", priority: "background" }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(started).toEqual(["bg-1", "bg-2"]);
+
+    // Realtime chat arrives and IMMEDIATELY acquires the 3rd slot ahead of bg-3!
+    const rt = gateway.executeJson(
+      request("rt-chat", { task: "assistant_chat", priority: "realtime" }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(started).toEqual(["bg-1", "bg-2", "rt-chat"]);
+
+    while (resolvers.length || started.length < 4) {
+      resolvers.shift()?.();
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    await Promise.all([bg1, bg2, bg3, rt]);
+    expect(started).toEqual(["bg-1", "bg-2", "rt-chat", "bg-3"]);
+  });
+
+  it("reports MegaSeek UTC daily status, per-task usage, projection, and token bucket in resourceStatus()", async () => {
+    configure(megaseekCase, "free");
+    const prisma = {
+      ...prismaMock(),
+      aiRun: {
+        ...prismaMock().aiRun,
+        aggregate: vi.fn().mockResolvedValue({
+          _sum: { quotaReservation: 25_000_000 },
+        }),
+        groupBy: vi.fn().mockResolvedValue([
+          {
+            task: "translation",
+            _sum: {
+              quotaReservation: 15_000_000,
+              inputTokens: 9_000_000,
+              outputTokens: 6_000_000,
+            },
+            _count: { _all: 1200 },
+          },
+          {
+            task: "assistant_chat",
+            _sum: {
+              quotaReservation: 10_000_000,
+              inputTokens: 7_000_000,
+              outputTokens: 3_000_000,
+            },
+            _count: { _all: 200 },
+          },
+        ]),
+      },
+    };
+    const { gateway } = service(prisma as never);
 
     const status = await gateway.resourceStatus();
     expect(status).toMatchObject({
@@ -488,9 +586,29 @@ describe("AiGatewayService", () => {
       todayTokens: 25_000_000,
       remainingDailyBudget: 75_000_000,
       expiresAt: null,
+      quotaState: "normal",
       backgroundDegraded: false,
+      backgroundStopped: false,
       available: true,
+      todayTokensByTask: {
+        translation: {
+          tokens: 15_000_000,
+          inputTokens: 9_000_000,
+          outputTokens: 6_000_000,
+          requests: 1200,
+        },
+        assistant_chat: {
+          tokens: 10_000_000,
+          inputTokens: 7_000_000,
+          outputTokens: 3_000_000,
+          requests: 200,
+        },
+      },
     });
+    expect("projectedDailyTokens" in status && status.projectedDailyTokens).toBeGreaterThanOrEqual(
+      25_000_000,
+    );
+    expect("tokenBucket" in status && status.tokenBucket.hardRpmLimit).toBe(10);
   });
 
   it("allows up to 3 concurrent requests on MegaSeek", async () => {
@@ -858,6 +976,65 @@ describe("GatewayTokenBucket", () => {
     expect(bucket.snapshot(later)).toMatchObject({
       totalTokens: 9,
       backgroundTokens: 7,
+    });
+  });
+
+  it("supports idle borrowing up to 9/min without ever exceeding the 10 RPM hard cap, yields to realtime, and enforces 80%/95% limits", () => {
+    const start = 10_000_000;
+    const bucket = new GatewayTokenBucket(9.5, 7, 60_000, start, {
+      idleBorrowEnabled: true,
+      realtimeIdleWindowMs: 30_000,
+      idleRealtimeReserve: 1,
+      degradedBackgroundCapacity: 3,
+      hardRpmLimit: 10,
+    });
+
+    // Simulate 3 minutes of aggressive background + realtime traffic and verify
+    // no rolling 60-second window ever exceeds 10 total or 9 background requests.
+    const dispatches: Array<{ at: number; priority: "realtime" | "background" }> = [];
+    for (let sec = 0; sec < 180; sec += 1) {
+      const t = start + sec * 1_000;
+      if (sec === 20 || sec === 95) {
+        const rt = bucket.tryAcquire("realtime", t, "normal");
+        expect(rt).toEqual({ acquired: true });
+        dispatches.push({ at: t, priority: "realtime" });
+      }
+      const bg = bucket.tryAcquire("background", t, "normal");
+      if (bg.acquired) {
+        dispatches.push({ at: t, priority: "background" });
+      }
+      const windowAll = dispatches.filter((d) => d.at > t - 60_000);
+      const windowBg = windowAll.filter((d) => d.priority === "background");
+      expect(windowAll.length).toBeLessThanOrEqual(10);
+      expect(windowBg.length).toBeLessThanOrEqual(9);
+    }
+
+    // Idle borrowing must yield > 7 background reqs in an idle 60s window (approaching 9/min).
+    const idleMinuteBg = dispatches.filter(
+      (d) =>
+        d.priority === "background" &&
+        d.at >= start + 120_000 &&
+        d.at < start + 180_000,
+    );
+    expect(idleMinuteBg.length).toBeGreaterThanOrEqual(8);
+    expect(idleMinuteBg.length).toBeLessThanOrEqual(9);
+
+    // At 80% degraded state: background is strictly capped at 3 req/min.
+    const degradedStart = start + 300_000;
+    let degradedCount = 0;
+    for (let sec = 0; sec < 60; sec += 1) {
+      if (bucket.tryAcquire("background", degradedStart + sec * 1_000, "degraded").acquired) {
+        degradedCount += 1;
+      }
+    }
+    expect(degradedCount).toBe(3);
+    expect(bucket.snapshot(degradedStart, "degraded").effectiveBackgroundRpm).toBe(3);
+
+    // At 95% stopped state: background acquires 0, realtime still acquires immediately.
+    const stoppedStart = start + 400_000;
+    expect(bucket.tryAcquire("background", stoppedStart, "stopped").acquired).toBe(false);
+    expect(bucket.tryAcquire("realtime", stoppedStart, "stopped")).toEqual({
+      acquired: true,
     });
   });
 
