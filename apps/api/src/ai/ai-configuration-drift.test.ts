@@ -104,6 +104,30 @@ describe("AI configuration drift", () => {
     expect(envExample.get("TITLE_TRANSLATION_BATCH_SIZE")).toBe("60");
     expect(envExample.get("DETAIL_TRANSLATION_BATCH_SIZE")).toBe("8");
     expect(envExample.get("AI_FILLER_ENABLED")).toBe("true");
+    expect(envExample.get("BACKGROUND_AI_MAX_CONCURRENCY")).toBe("1");
+    expect(envExample.get("AI_EGRESS_DISABLED")).toBe("false");
+    expect(envExample.get("AI_BACKGROUND_DISABLED")).toBe("false");
+    expect(envExample.get("AI_ADOPT_DISABLED")).toBe("false");
+    expect(envExample.get("AI_SPRINT_DISABLED")).toBe("true");
+    expect(envExample.get("AI_PUBLISH_DISABLED")).toBe("true");
+  });
+
+  it("docker-compose.yml aligns worker defaults with .env.example, strips AI keys from worker, and drops dead NVIDIA config (K01)", () => {
+    const compose = repositoryFile("infrastructure/docker-compose.yml");
+    expect(compose).toContain('MEGASEEK_API_KEY: ""');
+    expect(compose).toContain('ZHIPU_API_KEY: ""');
+    expect(compose).not.toContain("NVIDIA_INTERNAL_EVALUATION");
+    expect(compose).toContain("TITLE_TRANSLATION_BATCH_SIZE: ${TITLE_TRANSLATION_BATCH_SIZE:-60}");
+    expect(compose).toContain("DETAIL_TRANSLATION_BATCH_SIZE: ${DETAIL_TRANSLATION_BATCH_SIZE:-8}");
+    expect(compose).toContain("TITLE_TRANSLATION_RPM: ${TITLE_TRANSLATION_RPM:-3}");
+    expect(compose).toContain("DETAIL_TRANSLATION_RPM: ${DETAIL_TRANSLATION_RPM:-2}");
+    expect(compose).toContain("BACKGROUND_AI_MAX_CONCURRENCY: ${BACKGROUND_AI_MAX_CONCURRENCY:-1}");
+    expect(compose).toContain("AI_GLOBAL_ADMISSION_REDIS_REQUIRED: ${AI_GLOBAL_ADMISSION_REDIS_REQUIRED:-true}");
+    expect(compose).toContain("AI_EGRESS_DISABLED:");
+    expect(compose).toContain("AI_BACKGROUND_DISABLED:");
+    expect(compose).toContain("AI_ADOPT_DISABLED:");
+    expect(compose).toContain("AI_SPRINT_DISABLED:");
+    expect(compose).toContain("AI_PUBLISH_DISABLED:");
   });
 
   it("render.yaml configures MegaSeek primary, idle filler switches, and drops retired multi-provider variables", () => {

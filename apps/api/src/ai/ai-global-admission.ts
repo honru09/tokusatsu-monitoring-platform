@@ -1,0 +1,725 @@
+// K05: Global Account-Level Concurrency, Rolling-Window Pacing & Redis Fail-Closed Admission.
+// K07: Recovery Ramp-Up Wave Control (10% -> 25% -> 50% -> 100%) after outage.
+//
+// Coordinates ALL external AI attempts (and retries) across multiple API replicas
+// and workers using one atomic Redis Lua script driven by Redis server TIME:
+// - Hard rolling 60s cap <= 10 RPM (never exceeded even across replicas)
+// - Total effective RPM default 9, background RPM default 7 (reserves 2 RPM for realtime)
+// - Global in-flight leases <= 3 (with lease TTL + renewal + stale lease reaping)
+// - Background in-flight <= backgroundMaxConcurrency (canary 1 -> 2 via env, reserving >=1 slot for realtime)
+// - Queueing & retry backoff NEVER hold an in-flight lease
+// - Fail-closed when Redis is required/configured and unreachable (zero unaccounted egress)
+
+import { randomUUID } from "node:crypto";
+import {
+  MEGASEEK_BACKGROUND_RPM_LIMIT,
+  MEGASEEK_HARD_RPM_LIMIT,
+  MEGASEEK_MAX_CONCURRENCY,
+  MEGASEEK_RPM_LIMIT,
+} from "./ai-config.js";
+
+export type AdmissionPriority = "realtime" | "high" | "background";
+export type AdmissionQuotaState = "normal" | "degraded" | "stopped";
+
+export type AdmissionRedisClient = {
+  eval(
+    script: string,
+    numberOfKeys: number,
+    ...args: Array<string | number>
+  ): Promise<unknown>;
+};
+
+export type GlobalAdmissionLease = {
+  leaseId: string;
+  generation: number;
+  priority: AdmissionPriority;
+  acquiredAtMs: number;
+  expiresAtMs: number;
+  renew: (leaseMs?: number) => Promise<boolean>;
+  release: () => Promise<void>;
+};
+
+export type AdmissionAttemptResult =
+  | {
+      granted: true;
+      lease: GlobalAdmissionLease;
+      serverNowMs: number;
+    }
+  | {
+      granted: false;
+      reason:
+        | "cooldown"
+        | "quota_stopped"
+        | "concurrency_full"
+        | "background_concurrency_full"
+        | "rpm_hard_cap"
+        | "rpm_total_cap"
+        | "rpm_background_cap"
+        | "pacing_spacing"
+        | "recovery_ramp_cap"
+        | "redis_unavailable";
+      waitMs: number;
+      serverNowMs: number;
+    };
+
+export type GlobalAdmissionConfig = {
+  accountKey?: string;
+  hardRpmLimit?: number;
+  totalRpmLimit?: number;
+  backgroundRpmLimit?: number;
+  degradedBackgroundRpmLimit?: number;
+  maxConcurrency?: number;
+  backgroundMaxConcurrency?: number;
+  degradedBackgroundMaxConcurrency?: number;
+  windowMs?: number;
+  leaseMs?: number;
+  redis?: AdmissionRedisClient;
+  redisRequired?: boolean;
+  now?: () => number;
+  prefix?: string;
+};
+
+// Atomic Redis Lua script using Redis server TIME so clock skew between API
+// replicas cannot bypass the 60s rolling window or leak concurrency leases.
+//
+// KEYS[1]: dispatch ZSET (member = leaseId, score = serverNowMs)
+// KEYS[2]: background dispatch ZSET (member = leaseId, score = serverNowMs)
+// KEYS[3]: active leases ZSET (member = leaseId, score = expiresAtMs)
+// KEYS[4]: active background leases ZSET (member = leaseId, score = expiresAtMs)
+// KEYS[5]: cooldown key (value = cooldownUntilMs)
+// KEYS[6]: generation counter key
+// KEYS[7]: last dispatch timestamp key
+//
+// ARGV[1]: priority ("realtime" | "high" | "background")
+// ARGV[2]: leaseId
+// ARGV[3]: windowMs (60000)
+// ARGV[4]: hardRpmLimit (10)
+// ARGV[5]: totalRpmLimit (9)
+// ARGV[6]: bgRpmLimit (7)
+// ARGV[7]: maxConcurrency (3)
+// ARGV[8]: bgMaxConcurrency (1 or 2)
+// ARGV[9]: leaseMs (60000)
+// ARGV[10]: minSpacingMs (optional pacing)
+// ARGV[11]: quotaState ("normal" | "degraded" | "stopped")
+const REDIS_ADMIT_LUA = `
+local t = redis.call('TIME')
+local nowMs = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+
+local dispatchKey = KEYS[1]
+local bgDispatchKey = KEYS[2]
+local activeKey = KEYS[3]
+local activeBgKey = KEYS[4]
+local cooldownKey = KEYS[5]
+local genKey = KEYS[6]
+local lastDispatchKey = KEYS[7]
+
+local priority = ARGV[1]
+local leaseId = ARGV[2]
+local windowMs = tonumber(ARGV[3])
+local hardRpm = tonumber(ARGV[4])
+local totalRpm = tonumber(ARGV[5])
+local bgRpm = tonumber(ARGV[6])
+local maxConc = tonumber(ARGV[7])
+local bgMaxConc = tonumber(ARGV[8])
+local leaseMs = tonumber(ARGV[9])
+local minSpacingMs = tonumber(ARGV[10])
+local quotaState = ARGV[11]
+
+-- Prune expired rolling window dispatches and stale leases
+local cutoff = nowMs - windowMs
+redis.call('ZREMRANGEBYSCORE', dispatchKey, '-inf', cutoff)
+redis.call('ZREMRANGEBYSCORE', bgDispatchKey, '-inf', cutoff)
+redis.call('ZREMRANGEBYSCORE', activeKey, '-inf', nowMs)
+redis.call('ZREMRANGEBYSCORE', activeBgKey, '-inf', nowMs)
+
+if priority == 'background' and quotaState == 'stopped' then
+  return {0, 'quota_stopped', windowMs, nowMs}
+end
+
+local cd = tonumber(redis.call('GET', cooldownKey) or '0')
+if cd > nowMs then
+  return {0, 'cooldown', math.max(1, cd - nowMs), nowMs}
+end
+
+local activeCount = redis.call('ZCARD', activeKey)
+if activeCount >= maxConc then
+  local oldest = redis.call('ZRANGE', activeKey, 0, 0, 'WITHSCORES')
+  local wait = 250
+  if oldest[2] then wait = math.max(50, math.min(5000, tonumber(oldest[2]) - nowMs)) end
+  return {0, 'concurrency_full', wait, nowMs}
+end
+
+if priority == 'background' then
+  local activeBgCount = redis.call('ZCARD', activeBgKey)
+  if activeBgCount >= bgMaxConc then
+    local oldestBg = redis.call('ZRANGE', activeBgKey, 0, 0, 'WITHSCORES')
+    local wait = 250
+    if oldestBg[2] then wait = math.max(50, math.min(5000, tonumber(oldestBg[2]) - nowMs)) end
+    return {0, 'background_concurrency_full', wait, nowMs}
+  end
+end
+
+local totalCount = redis.call('ZCARD', dispatchKey)
+if totalCount >= hardRpm then
+  local oldest = redis.call('ZRANGE', dispatchKey, 0, 0, 'WITHSCORES')
+  local wait = oldest[2] and math.max(1, tonumber(oldest[2]) + windowMs - nowMs) or 1000
+  return {0, 'rpm_hard_cap', wait, nowMs}
+end
+
+if priority ~= 'realtime' and totalCount >= totalRpm then
+  local oldest = redis.call('ZRANGE', dispatchKey, 0, 0, 'WITHSCORES')
+  local wait = oldest[2] and math.max(1, tonumber(oldest[2]) + windowMs - nowMs) or 1000
+  return {0, 'rpm_total_cap', wait, nowMs}
+end
+
+if priority == 'background' then
+  local bgCount = redis.call('ZCARD', bgDispatchKey)
+  if bgCount >= bgRpm then
+    local oldestBg = redis.call('ZRANGE', bgDispatchKey, 0, 0, 'WITHSCORES')
+    local wait = oldestBg[2] and math.max(1, tonumber(oldestBg[2]) + windowMs - nowMs) or 1000
+    return {0, 'rpm_background_cap', wait, nowMs}
+  end
+end
+
+if minSpacingMs > 0 and priority ~= 'realtime' then
+  local lastAt = tonumber(redis.call('GET', lastDispatchKey) or '0')
+  if lastAt > 0 and (nowMs - lastAt) < minSpacingMs then
+    return {0, 'pacing_spacing', minSpacingMs - (nowMs - lastAt), nowMs}
+  end
+end
+
+local gen = redis.call('INCR', genKey)
+local expiresAt = nowMs + leaseMs
+redis.call('ZADD', dispatchKey, nowMs, leaseId)
+redis.call('PEXPIRE', dispatchKey, windowMs + 5000)
+if priority == 'background' then
+  redis.call('ZADD', bgDispatchKey, nowMs, leaseId)
+  redis.call('PEXPIRE', bgDispatchKey, windowMs + 5000)
+  redis.call('ZADD', activeBgKey, expiresAt, leaseId)
+  redis.call('PEXPIRE', activeBgKey, leaseMs + 5000)
+end
+redis.call('ZADD', activeKey, expiresAt, leaseId)
+redis.call('PEXPIRE', activeKey, leaseMs + 5000)
+redis.call('SET', lastDispatchKey, tostring(nowMs), 'PX', windowMs)
+
+return {1, gen, expiresAt, nowMs}
+`;
+
+const REDIS_RENEW_LUA = `
+local t = redis.call('TIME')
+local nowMs = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+local activeKey = KEYS[1]
+local activeBgKey = KEYS[2]
+local leaseId = ARGV[1]
+local leaseMs = tonumber(ARGV[2])
+
+local existing = redis.call('ZSCORE', activeKey, leaseId)
+if not existing then
+  return 0
+end
+local expiresAt = nowMs + leaseMs
+redis.call('ZADD', activeKey, expiresAt, leaseId)
+redis.call('PEXPIRE', activeKey, leaseMs + 5000)
+if redis.call('ZSCORE', activeBgKey, leaseId) then
+  redis.call('ZADD', activeBgKey, expiresAt, leaseId)
+  redis.call('PEXPIRE', activeBgKey, leaseMs + 5000)
+end
+return 1
+`;
+
+const REDIS_RELEASE_LUA = `
+local activeKey = KEYS[1]
+local activeBgKey = KEYS[2]
+local leaseId = ARGV[1]
+local removed = redis.call('ZREM', activeKey, leaseId)
+redis.call('ZREM', activeBgKey, leaseId)
+return removed
+`;
+
+const REDIS_SET_COOLDOWN_LUA = `
+local cooldownKey = KEYS[1]
+local untilMs = tonumber(ARGV[1])
+local ttlMs = tonumber(ARGV[2])
+local existing = tonumber(redis.call('GET', cooldownKey) or '0')
+if untilMs > existing then
+  redis.call('SET', cooldownKey, tostring(untilMs), 'PX', math.max(1, ttlMs))
+  return 1
+end
+return 0
+`;
+
+export class AdmissionRedisUnavailableError extends Error {
+  readonly code = "AI_ADMISSION_REDIS_UNAVAILABLE";
+  constructor(message = "Redis admission controller unavailable; failing closed to prevent unaccounted egress") {
+    super(message);
+    this.name = "AdmissionRedisUnavailableError";
+  }
+}
+
+/**
+ * K07 Recovery ramp-up controller: after an outage ends, caps effective throughput
+ * through staged waves (10% -> 25% -> 50% -> 100%) to prevent recovery flood bursts.
+ */
+export class RecoveryRampController {
+  private recoveryStartedAtMs: number | null = null;
+  private readonly stages = [
+    { durationMs: 5 * 60_000, ratio: 0.1 },
+    { durationMs: 10 * 60_000, ratio: 0.25 },
+    { durationMs: 15 * 60_000, ratio: 0.5 },
+  ] as const;
+
+  triggerRecovery(nowMs: number): void {
+    this.recoveryStartedAtMs = nowMs;
+  }
+
+  clear(): void {
+    this.recoveryStartedAtMs = null;
+  }
+
+  currentRatio(nowMs: number): number {
+    if (this.recoveryStartedAtMs === null) return 1;
+    let elapsed = Math.max(0, nowMs - this.recoveryStartedAtMs);
+    for (const stage of this.stages) {
+      if (elapsed < stage.durationMs) return stage.ratio;
+      elapsed -= stage.durationMs;
+    }
+    this.recoveryStartedAtMs = null;
+    return 1;
+  }
+}
+
+export class GlobalAiAdmissionController {
+  private readonly accountKey: string;
+  private readonly hardRpmLimit: number;
+  private readonly baseTotalRpmLimit: number;
+  private readonly baseBackgroundRpmLimit: number;
+  private readonly degradedBackgroundRpmLimit: number;
+  private readonly maxConcurrency: number;
+  private backgroundMaxConcurrency: number;
+  private readonly degradedBackgroundMaxConcurrency: number;
+  private readonly windowMs: number;
+  private readonly leaseMs: number;
+  private readonly prefix: string;
+  private readonly now: () => number;
+  private redis?: AdmissionRedisClient;
+  private redisRequired: boolean;
+
+  // Dynamic backoff state after rate_limit_error (K04/K05)
+  private rateMultiplier = 1;
+  private backgroundSlotPenalty = 0;
+
+  // Local fallback state (used ONLY when Redis is not configured and not required)
+  private localGeneration = 0;
+  private localCooldownUntilMs = 0;
+  private localLastDispatchMs = 0;
+  private readonly localDispatches: Array<{ at: number; priority: AdmissionPriority; leaseId: string }> = [];
+  private readonly localActive = new Map<string, { priority: AdmissionPriority; expiresAtMs: number }>();
+
+  // Priority queue anti-starvation wait tracking
+  private readonly waitingStarvationAgeMs = 30_000;
+  readonly recoveryRamp = new RecoveryRampController();
+
+  constructor(config: GlobalAdmissionConfig = {}) {
+    this.accountKey = config.accountKey ?? "megaseek:default";
+    this.hardRpmLimit = Math.max(1, Math.floor(config.hardRpmLimit ?? MEGASEEK_HARD_RPM_LIMIT));
+    this.baseTotalRpmLimit = Math.max(
+      1,
+      Math.min(this.hardRpmLimit, Math.floor(config.totalRpmLimit ?? MEGASEEK_RPM_LIMIT)),
+    );
+    this.baseBackgroundRpmLimit = Math.max(
+      1,
+      Math.min(this.baseTotalRpmLimit, Math.floor(config.backgroundRpmLimit ?? MEGASEEK_BACKGROUND_RPM_LIMIT)),
+    );
+    this.degradedBackgroundRpmLimit = Math.max(
+      1,
+      Math.min(this.baseBackgroundRpmLimit, Math.floor(config.degradedBackgroundRpmLimit ?? 3)),
+    );
+    this.maxConcurrency = Math.max(1, Math.floor(config.maxConcurrency ?? MEGASEEK_MAX_CONCURRENCY));
+    this.backgroundMaxConcurrency = Math.max(
+      1,
+      Math.min(this.maxConcurrency - 1 || 1, Math.floor(config.backgroundMaxConcurrency ?? 1)),
+    );
+    this.degradedBackgroundMaxConcurrency = Math.max(
+      1,
+      Math.min(this.backgroundMaxConcurrency, Math.floor(config.degradedBackgroundMaxConcurrency ?? 1)),
+    );
+    this.windowMs = Math.max(1_000, Math.floor(config.windowMs ?? 60_000));
+    this.leaseMs = Math.max(5_000, Math.floor(config.leaseMs ?? 65_000));
+    this.prefix = config.prefix ?? `tokusatsu:ai-admission:v1:${this.accountKey}`;
+    this.now = config.now ?? Date.now;
+    this.redis = config.redis;
+    this.redisRequired = config.redisRequired ?? Boolean(config.redis);
+  }
+
+  setRedisClient(redis: AdmissionRedisClient | undefined, required = Boolean(redis)): void {
+    this.redis = redis;
+    this.redisRequired = required;
+  }
+
+  setBackgroundMaxConcurrency(limit: number): void {
+    this.backgroundMaxConcurrency = Math.max(
+      1,
+      Math.min(Math.max(1, this.maxConcurrency - 1), Math.floor(limit)),
+    );
+  }
+
+  /**
+   * Apply rate backoff on 429 rate_limit_error (K04):
+   * - multiplies effective RPM by multiplier (default 0.8)
+   * - drops background concurrency by 1 slot (min 1)
+   * - sets account-wide cooldown until cooldownUntilMs
+   */
+  async recordRateLimitBackoff(params: {
+    cooldownUntilMs: number;
+    throttleMultiplier?: number;
+    dropBackgroundSlot?: boolean;
+  }): Promise<void> {
+    const mult = params.throttleMultiplier ?? 0.8;
+    if (mult > 0 && mult < 1) {
+      this.rateMultiplier = Math.max(0.25, Number((this.rateMultiplier * mult).toFixed(3)));
+    }
+    if (params.dropBackgroundSlot) {
+      this.backgroundSlotPenalty = Math.min(
+        Math.max(0, this.backgroundMaxConcurrency - 1),
+        this.backgroundSlotPenalty + 1,
+      );
+    }
+    await this.setCooldown(params.cooldownUntilMs);
+  }
+
+  /**
+   * Gently step rate back up after clean observation windows.
+   */
+  recordCleanWindow(): void {
+    this.rateMultiplier = Math.min(1, Number((this.rateMultiplier / 0.8).toFixed(3)));
+    if (this.rateMultiplier >= 0.99) {
+      this.rateMultiplier = 1;
+      this.backgroundSlotPenalty = Math.max(0, this.backgroundSlotPenalty - 1);
+    }
+  }
+
+  async setCooldown(cooldownUntilMs: number): Promise<void> {
+    const nowMs = this.now();
+    this.localCooldownUntilMs = Math.max(this.localCooldownUntilMs, cooldownUntilMs);
+    if (!this.redis) return;
+    const ttlMs = Math.max(1, cooldownUntilMs - nowMs);
+    try {
+      await this.redis.eval(
+        REDIS_SET_COOLDOWN_LUA,
+        1,
+        `${this.prefix}:cooldown`,
+        cooldownUntilMs,
+        ttlMs,
+      );
+    } catch (error) {
+      if (this.redisRequired) throw new AdmissionRedisUnavailableError();
+      throw error;
+    }
+  }
+
+  effectiveLimits(
+    quotaState: AdmissionQuotaState = "normal",
+    nowMs = this.now(),
+  ) {
+    const ramp = this.recoveryRamp.currentRatio(nowMs);
+    const scale = this.rateMultiplier * ramp;
+    const totalRpm = Math.max(
+      1,
+      Math.min(this.hardRpmLimit, Math.floor(this.baseTotalRpmLimit * scale)),
+    );
+    const rawBgRpm =
+      quotaState === "stopped"
+        ? 0
+        : quotaState === "degraded"
+          ? this.degradedBackgroundRpmLimit
+          : this.baseBackgroundRpmLimit;
+    const backgroundRpm =
+      rawBgRpm === 0
+        ? 0
+        : Math.max(1, Math.min(totalRpm, Math.floor(rawBgRpm * scale)));
+    const rawBgConc =
+      quotaState === "degraded"
+        ? this.degradedBackgroundMaxConcurrency
+        : Math.max(1, this.backgroundMaxConcurrency - this.backgroundSlotPenalty);
+    const backgroundMaxConcurrency = Math.min(
+      Math.max(1, this.maxConcurrency - 1),
+      rawBgConc,
+    );
+    return {
+      hardRpmLimit: this.hardRpmLimit,
+      totalRpmLimit: totalRpm,
+      backgroundRpmLimit: backgroundRpm,
+      maxConcurrency: this.maxConcurrency,
+      backgroundMaxConcurrency,
+      rateMultiplier: this.rateMultiplier,
+      recoveryRampRatio: ramp,
+    };
+  }
+
+  /**
+   * Computes priority rank with anti-starvation aging for waiting queue sorting.
+   * Realtime always goes first; background waiting longer than 30s gains boost
+   * against freshly queued high-priority requests so it never starves forever.
+   */
+  effectivePriorityScore(priority: AdmissionPriority, waitedMs: number): number {
+    if (priority === "realtime") return 0;
+    const base = priority === "high" ? 10 : 20;
+    const ageBonus = Math.min(12, Math.floor(Math.max(0, waitedMs) / (this.waitingStarvationAgeMs / 6)));
+    return base - ageBonus;
+  }
+
+  async tryAcquire(params: {
+    priority: AdmissionPriority;
+    quotaState?: AdmissionQuotaState;
+    minSpacingMs?: number;
+    leaseMs?: number;
+  }): Promise<AdmissionAttemptResult> {
+    const quotaState = params.quotaState ?? "normal";
+    const leaseId = `${params.priority}:${randomUUID()}`;
+    const leaseMs = Math.max(5_000, Math.floor(params.leaseMs ?? this.leaseMs));
+    const minSpacingMs = Math.max(0, Math.floor(params.minSpacingMs ?? 0));
+
+    if (this.redis) {
+      const limits = this.effectiveLimits(quotaState, this.now());
+      try {
+        const raw = (await this.redis.eval(
+          REDIS_ADMIT_LUA,
+          7,
+          `${this.prefix}:dispatches`,
+          `${this.prefix}:bg_dispatches`,
+          `${this.prefix}:active`,
+          `${this.prefix}:active_bg`,
+          `${this.prefix}:cooldown`,
+          `${this.prefix}:gen`,
+          `${this.prefix}:last_dispatch`,
+          params.priority,
+          leaseId,
+          this.windowMs,
+          limits.hardRpmLimit,
+          limits.totalRpmLimit,
+          limits.backgroundRpmLimit,
+          limits.maxConcurrency,
+          limits.backgroundMaxConcurrency,
+          leaseMs,
+          minSpacingMs,
+          quotaState,
+        )) as [number, string | number, number, number];
+
+        const granted = Number(raw[0]) === 1;
+        const serverNowMs = Number(raw[3] ?? this.now());
+        if (!granted) {
+          return {
+            granted: false,
+            reason: String(raw[1]) as Exclude<
+              Extract<AdmissionAttemptResult, { granted: false }>["reason"],
+              "redis_unavailable"
+            >,
+            waitMs: Math.max(1, Number(raw[2] ?? 250)),
+            serverNowMs,
+          };
+        }
+
+        const generation = Number(raw[1]);
+        const expiresAtMs = Number(raw[2]);
+        let released = false;
+        const lease: GlobalAdmissionLease = {
+          leaseId,
+          generation,
+          priority: params.priority,
+          acquiredAtMs: serverNowMs,
+          expiresAtMs,
+          renew: async (nextLeaseMs = leaseMs) => {
+            if (released || !this.redis) return false;
+            try {
+              const res = await this.redis.eval(
+                REDIS_RENEW_LUA,
+                2,
+                `${this.prefix}:active`,
+                `${this.prefix}:active_bg`,
+                leaseId,
+                nextLeaseMs,
+              );
+              return Number(res) === 1;
+            } catch {
+              return false;
+            }
+          },
+          release: async () => {
+            if (released || !this.redis) return;
+            released = true;
+            await this.redis
+              .eval(
+                REDIS_RELEASE_LUA,
+                2,
+                `${this.prefix}:active`,
+                `${this.prefix}:active_bg`,
+                leaseId,
+              )
+              .catch(() => undefined);
+          },
+        };
+        return { granted: true, lease, serverNowMs };
+      } catch {
+        // K05 hard requirement: Redis outage MUST fail closed, never emit unaccounted egress.
+        return {
+          granted: false,
+          reason: "redis_unavailable",
+          waitMs: 5_000,
+          serverNowMs: this.now(),
+        };
+      }
+    }
+
+    if (this.redisRequired) {
+      return {
+        granted: false,
+        reason: "redis_unavailable",
+        waitMs: 5_000,
+        serverNowMs: this.now(),
+      };
+    }
+
+    // Process-local atomic path (unit tests / single-process dev without Redis).
+    return this.tryAcquireLocal(params.priority, quotaState, leaseId, leaseMs, minSpacingMs);
+  }
+
+  private tryAcquireLocal(
+    priority: AdmissionPriority,
+    quotaState: AdmissionQuotaState,
+    leaseId: string,
+    leaseMs: number,
+    minSpacingMs: number,
+  ): AdmissionAttemptResult {
+    const nowMs = this.now();
+    const limits = this.effectiveLimits(quotaState, nowMs);
+    const cutoff = nowMs - this.windowMs;
+    while (this.localDispatches.length > 0 && this.localDispatches[0]!.at <= cutoff) {
+      this.localDispatches.shift();
+    }
+    for (const [id, entry] of this.localActive.entries()) {
+      if (entry.expiresAtMs <= nowMs) this.localActive.delete(id);
+    }
+
+    if (priority === "background" && quotaState === "stopped") {
+      return { granted: false, reason: "quota_stopped", waitMs: this.windowMs, serverNowMs: nowMs };
+    }
+    if (this.localCooldownUntilMs > nowMs) {
+      return {
+        granted: false,
+        reason: "cooldown",
+        waitMs: Math.max(1, this.localCooldownUntilMs - nowMs),
+        serverNowMs: nowMs,
+      };
+    }
+
+    if (this.localActive.size >= limits.maxConcurrency) {
+      const soonest = Math.min(...[...this.localActive.values()].map((e) => e.expiresAtMs));
+      return {
+        granted: false,
+        reason: "concurrency_full",
+        waitMs: Math.max(50, Math.min(5_000, soonest - nowMs)),
+        serverNowMs: nowMs,
+      };
+    }
+    if (priority === "background") {
+      const activeBg = [...this.localActive.values()].filter((e) => e.priority === "background");
+      if (activeBg.length >= limits.backgroundMaxConcurrency) {
+        const soonest = Math.min(...activeBg.map((e) => e.expiresAtMs));
+        return {
+          granted: false,
+          reason: "background_concurrency_full",
+          waitMs: Math.max(50, Math.min(5_000, soonest - nowMs)),
+          serverNowMs: nowMs,
+        };
+      }
+    }
+
+    if (this.localDispatches.length >= limits.hardRpmLimit) {
+      const oldest = this.localDispatches[0]!;
+      return {
+        granted: false,
+        reason: "rpm_hard_cap",
+        waitMs: Math.max(1, oldest.at + this.windowMs - nowMs),
+        serverNowMs: nowMs,
+      };
+    }
+    if (priority !== "realtime" && this.localDispatches.length >= limits.totalRpmLimit) {
+      const oldest = this.localDispatches[0]!;
+      return {
+        granted: false,
+        reason: "rpm_total_cap",
+        waitMs: Math.max(1, oldest.at + this.windowMs - nowMs),
+        serverNowMs: nowMs,
+      };
+    }
+    if (priority === "background") {
+      const bgDispatches = this.localDispatches.filter((d) => d.priority === "background");
+      if (bgDispatches.length >= limits.backgroundRpmLimit) {
+        const oldestBg = bgDispatches[0]!;
+        return {
+          granted: false,
+          reason: "rpm_background_cap",
+          waitMs: Math.max(1, oldestBg.at + this.windowMs - nowMs),
+          serverNowMs: nowMs,
+        };
+      }
+    }
+    if (
+      minSpacingMs > 0 &&
+      priority !== "realtime" &&
+      this.localLastDispatchMs > 0 &&
+      nowMs - this.localLastDispatchMs < minSpacingMs
+    ) {
+      return {
+        granted: false,
+        reason: "pacing_spacing",
+        waitMs: minSpacingMs - (nowMs - this.localLastDispatchMs),
+        serverNowMs: nowMs,
+      };
+    }
+
+    this.localGeneration += 1;
+    const generation = this.localGeneration;
+    const expiresAtMs = nowMs + leaseMs;
+    this.localDispatches.push({ at: nowMs, priority, leaseId });
+    this.localActive.set(leaseId, { priority, expiresAtMs });
+    this.localLastDispatchMs = nowMs;
+
+    let released = false;
+    const lease: GlobalAdmissionLease = {
+      leaseId,
+      generation,
+      priority,
+      acquiredAtMs: nowMs,
+      expiresAtMs,
+      renew: async (nextLeaseMs = leaseMs) => {
+        if (released) return false;
+        const entry = this.localActive.get(leaseId);
+        if (!entry) return false;
+        entry.expiresAtMs = this.now() + nextLeaseMs;
+        return true;
+      },
+      release: async () => {
+        if (released) return;
+        released = true;
+        this.localActive.delete(leaseId);
+      },
+    };
+    return { granted: true, lease, serverNowMs: nowMs };
+  }
+
+  localDiagnostics(nowMs = this.now()) {
+    const cutoff = nowMs - this.windowMs;
+    const recent = this.localDispatches.filter((d) => d.at > cutoff);
+    const active = [...this.localActive.values()].filter((e) => e.expiresAtMs > nowMs);
+    return {
+      mode: this.redis ? "redis" : this.redisRequired ? "redis_required_missing" : "local",
+      recentWindowCount: recent.length,
+      recentBackgroundCount: recent.filter((d) => d.priority === "background").length,
+      activeCount: active.length,
+      activeBackgroundCount: active.filter((e) => e.priority === "background").length,
+      cooldownActive: this.localCooldownUntilMs > nowMs,
+      limits: this.effectiveLimits("normal", nowMs),
+    };
+  }
+}

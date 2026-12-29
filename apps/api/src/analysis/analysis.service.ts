@@ -16,6 +16,14 @@ import {
   type AiGatewayResult,
   type AiRequestPriority,
 } from "../ai/ai-gateway.service.js";
+import {
+  isFieldAdoptionAllowed,
+  readAiOpsSwitches,
+} from "../ai/ai-ops-switches.js";
+import {
+  computeTaskInputDigest,
+  readItemVersioningState,
+} from "../ai/ai-result-versioning.js";
 import { executeSplittableBatch } from "../ai/ai-batch-runner.js";
 import { MEGASEEK_MAX_OUTPUT_TOKENS } from "../ai/ai-config.js";
 import { ProductAiService } from "../ai/product-ai.service.js";
@@ -633,7 +641,10 @@ export class AnalysisService {
       { minBatchSize: 1, throwOnLeafFailure: true },
     );
     const translations = batch.results;
-    if (body.itemIds?.length === translations.length) {
+    if (
+      body.itemIds?.length === translations.length &&
+      isFieldAdoptionAllowed("titleZh")
+    ) {
       await this.prisma.$transaction(
         body.itemIds.map((id, index) =>
           this.prisma.item.updateMany({
@@ -703,6 +714,7 @@ export class AnalysisService {
         conditionRaw: true,
         shippingFee: true,
         sourceData: true,
+        extractionEvidence: true,
         titleZh: true,
         descriptionZh: true,
         conditionZh: true,
@@ -713,7 +725,17 @@ export class AnalysisService {
       },
     });
     if (!item) return null;
-    if (!refresh && item.translationStatus === "completed" && item.titleZh) {
+    const versioning = readItemVersioningState(item.extractionEvidence);
+    const currentDigest = computeTaskInputDigest("detail_translation", {
+      titleRaw: item.titleRaw,
+      descriptionRaw: item.descriptionRaw,
+      conditionRaw: item.conditionRaw,
+    });
+    if (
+      !refresh &&
+      ((item.translationStatus === "completed" && item.titleZh) ||
+        versioning.effective.detail_translation?.inputDigest === currentDigest)
+    ) {
       return { translation: item, cached: true };
     }
     await this.prisma.item.update({
@@ -785,27 +807,54 @@ export class AnalysisService {
         costPolicy,
         priority,
       );
+      const opsSwitches = readAiOpsSwitches();
+      const canAdoptField = (
+        field: "titleZh" | "descriptionZh" | "conditionZh" | "shippingZh" | "detailsZh",
+      ) =>
+        !opsSwitches.adoptDisabled &&
+        opsSwitches.fieldAdoption[field] &&
+        !versioning.manualLocks[field];
       const translated = await this.prisma.item.update({
         where: { id },
         data: {
-          titleZh:
-            typeof result.titleZh === "string" && result.titleZh.trim()
-              ? result.titleZh.trim()
-              : item.titleRaw,
-          descriptionZh:
-            typeof result.descriptionZh === "string" &&
-            result.descriptionZh.trim()
-              ? result.descriptionZh.trim()
-              : item.descriptionRaw,
-          conditionZh:
-            typeof result.conditionZh === "string" && result.conditionZh.trim()
-              ? result.conditionZh.trim()
-              : item.conditionRaw,
-          shippingZh:
-            typeof result.shippingZh === "string" && result.shippingZh.trim()
-              ? result.shippingZh.trim()
-              : shippingRaw,
-          detailsZh: [...preservedAiDetails, ...detailRows],
+          ...(canAdoptField("titleZh")
+            ? {
+                titleZh:
+                  typeof result.titleZh === "string" && result.titleZh.trim()
+                    ? result.titleZh.trim()
+                    : item.titleRaw,
+              }
+            : {}),
+          ...(canAdoptField("descriptionZh")
+            ? {
+                descriptionZh:
+                  typeof result.descriptionZh === "string" &&
+                  result.descriptionZh.trim()
+                    ? result.descriptionZh.trim()
+                    : item.descriptionRaw,
+              }
+            : {}),
+          ...(canAdoptField("conditionZh")
+            ? {
+                conditionZh:
+                  typeof result.conditionZh === "string" &&
+                  result.conditionZh.trim()
+                    ? result.conditionZh.trim()
+                    : item.conditionRaw,
+              }
+            : {}),
+          ...(canAdoptField("shippingZh")
+            ? {
+                shippingZh:
+                  typeof result.shippingZh === "string" &&
+                  result.shippingZh.trim()
+                    ? result.shippingZh.trim()
+                    : shippingRaw,
+              }
+            : {}),
+          ...(canAdoptField("detailsZh")
+            ? { detailsZh: [...preservedAiDetails, ...detailRows] }
+            : {}),
           translationStatus: "completed",
           translatedAt: new Date(),
         },

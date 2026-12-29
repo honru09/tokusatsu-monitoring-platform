@@ -47,6 +47,11 @@ export class AiController {
     return filler ? { ...status, filler } : status;
   }
 
+  @Get("baseline")
+  async baseline() {
+    return this.gateway.baselineStatus();
+  }
+
   @Get("filler/status")
   async fillerStatus() {
     const [resources, filler] = await Promise.all([

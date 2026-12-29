@@ -152,6 +152,13 @@ function clearProviderEnvironment() {
     "AI_ALLOW_PAID_MODELS",
     "AI_COST_POLICY",
     "AI_PROVIDER_5XX_COOLDOWN_MS",
+    "BACKGROUND_AI_MAX_CONCURRENCY",
+    "AI_EGRESS_DISABLED",
+    "AI_BACKGROUND_DISABLED",
+    "AI_ADOPT_DISABLED",
+    "AI_SPRINT_DISABLED",
+    "AI_PUBLISH_DISABLED",
+    "AI_GLOBAL_ADMISSION_REDIS_REQUIRED",
   ])
     delete process.env[name];
 }
@@ -362,7 +369,7 @@ describe("AiGatewayService", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("blocks user_private data on MegaSeek by default and allows fallback or explicit authorization", async () => {
+  it("hard-blocks user_private data on MegaSeek even when MEGASEEK_PRIVATE_DATA_AUTHORIZED=true (K02)", async () => {
     configure(megaseekCase, "free");
     const fetchMock = vi.fn(async () => success(MEGASEEK_MODEL, "已授权"));
     vi.stubGlobal("fetch", fetchMock);
@@ -381,11 +388,17 @@ describe("AiGatewayService", () => {
     expect(fetchMock).not.toHaveBeenCalled();
 
     process.env.MEGASEEK_PRIVATE_DATA_AUTHORIZED = "true";
-    const allowed = await gateway.executeJson(
-      request("私密数据", { dataClass: "user_private" }),
-    );
-    expect(allowed.provider).toBe("megaseek");
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const stillBlocked = await gateway
+      .executeJson(request("私密数据", { dataClass: "user_private" }))
+      .catch((value: unknown) => value);
+    expect(
+      (stillBlocked as { getResponse(): Record<string, unknown> }).getResponse(),
+    ).toMatchObject({
+      code: "AI_GATEWAY_DATA_POLICY_BLOCKED",
+      deferred: true,
+      retryable: false,
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("retries HTTP 429 once after backoff on MegaSeek and succeeds on recovery", async () => {
@@ -500,6 +513,7 @@ describe("AiGatewayService", () => {
 
   it("reserves 1 of 3 MegaSeek concurrency slots for realtime even when background is saturated", async () => {
     configure(megaseekCase, "free");
+    process.env.BACKGROUND_AI_MAX_CONCURRENCY = "2";
     const resolvers: Array<() => void> = [];
     const started: string[] = [];
     vi.stubGlobal(

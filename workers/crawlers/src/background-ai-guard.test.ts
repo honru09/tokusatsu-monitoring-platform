@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   AutomaticAiDeferredError,
   AutomaticAiGuard,
+  RedisAutomaticAiCoordination,
   automaticBackgroundAiEnabled,
   automaticPaidAiEnabled,
   backgroundAiFetch,
@@ -281,5 +282,83 @@ describe("automatic AI spend guard", () => {
       runAutomaticAiTask("vision:item-2", operation, guard),
     ).rejects.toBeInstanceOf(AutomaticAiDeferredError);
     expect(operation).toHaveBeenCalledOnce();
+  });
+
+  it("supports K05 multi-slot Redis semaphore for BACKGROUND_AI_MAX_CONCURRENCY=2", async () => {
+    const slots = new Map<string, string>();
+    const fakeRedis = {
+      get: vi.fn(async (key: string) => slots.get(key) ?? null),
+      set: vi.fn(async (key: string, value: string, ...args: Array<string | number>) => {
+        if (args.includes("NX") && slots.has(key)) return null;
+        slots.set(key, value);
+        return "OK";
+      }),
+      eval: vi.fn(
+        async (
+          script: string,
+          _numKeys: number,
+          lockKey: string | number,
+          maxSlots: string | number,
+          owner: string | number,
+        ) => {
+          const base = String(lockKey);
+          const count = Number(maxSlots);
+          const ownerStr = String(owner);
+          if (script.includes('"NX"')) {
+            for (let i = 0; i < count; i += 1) {
+              const slotKey = `${base}:slot:${i}`;
+              if (!slots.has(slotKey)) {
+                slots.set(slotKey, ownerStr);
+                return 1;
+              }
+            }
+            return 0;
+          }
+          if (script.includes('"del"')) {
+            let released = 0;
+            for (let i = 0; i < count; i += 1) {
+              const slotKey = `${base}:slot:${i}`;
+              if (slots.get(slotKey) === ownerStr) {
+                slots.delete(slotKey);
+                released += 1;
+              }
+            }
+            return released;
+          }
+          return 1;
+        },
+      ),
+    };
+
+    const coord = new RedisAutomaticAiCoordination(fakeRedis, "test:bg", 2);
+    expect(await coord.acquire("owner-1", 60_000)).toBe(true);
+    expect(await coord.acquire("owner-2", 60_000)).toBe(true);
+    // 3rd concurrent background worker is blocked (preserving 1 realtime slot on MegaSeek!)
+    expect(await coord.acquire("owner-3", 60_000)).toBe(false);
+
+    await coord.release("owner-1");
+    expect(await coord.acquire("owner-3", 60_000)).toBe(true);
+  });
+
+  it("blocks background tasks when K07 AI_EGRESS_DISABLED or AI_BACKGROUND_DISABLED is true", async () => {
+    vi.stubEnv("BACKGROUND_AI_FREE_AUTOMATION_ENABLED", "true");
+    vi.stubEnv("AI_BACKGROUND_DISABLED", "true");
+    const op = vi.fn(async () => "should-not-run");
+
+    await expect(
+      runAutomaticAiTask("k07-bg-off", op, new AutomaticAiGuard(), {
+        authorization: "free",
+      }),
+    ).rejects.toBeInstanceOf(AutomaticAiDeferredError);
+    expect(op).not.toHaveBeenCalled();
+
+    vi.stubEnv("AI_BACKGROUND_DISABLED", "false");
+    vi.stubEnv("AI_EGRESS_DISABLED", "true");
+    await expect(
+      runAutomaticAiTask("k07-egress-off", op, new AutomaticAiGuard(), {
+        authorization: "free",
+      }),
+    ).rejects.toBeInstanceOf(AutomaticAiDeferredError);
+    expect(op).not.toHaveBeenCalled();
   });
 });

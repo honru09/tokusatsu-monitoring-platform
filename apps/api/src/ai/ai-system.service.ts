@@ -149,10 +149,24 @@ function privatePublicContextKey(key: string) {
   return (
     normalized === "note" ||
     normalized === "notes" ||
+    normalized === "payer" ||
+    normalized === "anc" ||
     normalized === "recentuseractivity" ||
     normalized === "shoppingcart" ||
+    normalized === "directmessages" ||
+    normalized === "directmessage" ||
+    normalized === "shippingaddress" ||
+    normalized === "address" ||
+    normalized === "phone" ||
+    normalized === "email" ||
+    normalized === "passwordhash" ||
+    normalized === "logincode" ||
+    normalized === "sourcecode" ||
+    normalized === "stacktrace" ||
     normalized.startsWith("favorite") ||
     normalized.startsWith("purchase") ||
+    normalized.startsWith("inventoryorder") ||
+    normalized.startsWith("shipment") ||
     normalized.startsWith("cart")
   );
 }

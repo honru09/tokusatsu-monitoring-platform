@@ -47,7 +47,21 @@ const DEFAULT_COOLDOWN_MS = 10 * 60_000;
 const DEFAULT_LOCK_LEASE_MS = 6 * 60_000;
 const DEFAULT_LOCK_POLL_MS = 250;
 
+function flagEnabled(name: string) {
+  const raw = process.env[name]?.trim().toLowerCase();
+  return raw === "true" || raw === "1" || raw === "on";
+}
+
+export function aiEgressDisabled() {
+  return flagEnabled("AI_EGRESS_DISABLED");
+}
+
+export function aiBackgroundDisabled() {
+  return flagEnabled("AI_BACKGROUND_DISABLED");
+}
+
 export function automaticPaidAiEnabled() {
+  if (aiEgressDisabled() || aiBackgroundDisabled()) return false;
   const configured =
     process.env.BACKGROUND_AI_PAID_AUTOMATION_ENABLED?.trim().toLowerCase();
   return (
@@ -62,6 +76,7 @@ export function automaticPaidAiEnabled() {
  * deliberately fund all enrichment work.
  */
 export function automaticBackgroundAiEnabled() {
+  if (aiEgressDisabled() || aiBackgroundDisabled()) return false;
   const configured =
     process.env.BACKGROUND_AI_FREE_AUTOMATION_ENABLED?.trim().toLowerCase();
   return (
@@ -82,6 +97,10 @@ const SHARED_OUTAGE_CODES = new Set([
   "AI_GATEWAY_NO_ELIGIBLE_MODEL",
   "AI_GATEWAY_NO_MODEL",
   "AI_BACKGROUND_QUOTA_STOPPED",
+  "AI_EGRESS_DISABLED",
+  "AI_BACKGROUND_DISABLED",
+  "AI_ADMISSION_REDIS_UNAVAILABLE",
+  "INSUFFICIENT_QUOTA",
   "AI_PROVIDER_AUTH_FAILED",
   "AI_PROVIDER_BALANCE_EXHAUSTED",
   "AI_PROVIDER_UNAVAILABLE",
@@ -315,10 +334,12 @@ function retryAfterMilliseconds(response: Response, fallback: number) {
   const value = response.headers.get("retry-after")?.trim();
   if (!value) return fallback;
   const seconds = Number(value);
-  if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1_000;
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.max(5_000, Math.min(seconds * 1_000, MAXIMUM_COOLDOWN_MS));
+  }
   const timestamp = Date.parse(value);
   return Number.isFinite(timestamp)
-    ? Math.max(MINIMUM_COOLDOWN_MS, timestamp - Date.now())
+    ? Math.max(5_000, Math.min(timestamp - Date.now(), MAXIMUM_COOLDOWN_MS))
     : fallback;
 }
 
@@ -443,32 +464,73 @@ export function resetAutomaticAiGuardForTests() {
   automaticAiGuard.resetForTests();
 }
 
-const RELEASE_LOCK_SCRIPT = [
-  'if redis.call("get", KEYS[1]) == ARGV[1] then',
-  '  return redis.call("del", KEYS[1])',
+const ACQUIRE_SEMAPHORE_SCRIPT = [
+  "local maxSlots = tonumber(ARGV[1])",
+  "local owner = ARGV[2]",
+  "local leaseMs = tonumber(ARGV[3])",
+  "for i = 0, maxSlots - 1 do",
+  '  local key = KEYS[1] .. ":slot:" .. tostring(i)',
+  '  if redis.call("set", key, owner, "PX", leaseMs, "NX") then',
+  "    return 1",
+  "  end",
   "end",
   "return 0",
 ].join("\n");
 
-const RENEW_LOCK_SCRIPT = [
-  'if redis.call("get", KEYS[1]) == ARGV[1] then',
-  '  return redis.call("pexpire", KEYS[1], ARGV[2])',
+const RELEASE_SEMAPHORE_SCRIPT = [
+  "local maxSlots = tonumber(ARGV[1])",
+  "local owner = ARGV[2]",
+  "local released = 0",
+  "for i = 0, maxSlots - 1 do",
+  '  local key = KEYS[1] .. ":slot:" .. tostring(i)',
+  '  if redis.call("get", key) == owner then',
+  '    redis.call("del", key)',
+  "    released = released + 1",
+  "  end",
+  "end",
+  'if redis.call("get", KEYS[1]) == owner then',
+  '  redis.call("del", KEYS[1])',
+  "  released = released + 1",
+  "end",
+  "return released",
+].join("\n");
+
+const RENEW_SEMAPHORE_SCRIPT = [
+  "local maxSlots = tonumber(ARGV[1])",
+  "local owner = ARGV[2]",
+  "local leaseMs = tonumber(ARGV[3])",
+  "for i = 0, maxSlots - 1 do",
+  '  local key = KEYS[1] .. ":slot:" .. tostring(i)',
+  '  if redis.call("get", key) == owner then',
+  '    return redis.call("pexpire", key, leaseMs)',
+  "  end",
+  "end",
+  'if redis.call("get", KEYS[1]) == owner then',
+  '  return redis.call("pexpire", KEYS[1], leaseMs)',
   "end",
   "return 0",
 ].join("\n");
 
-/** Redis keeps the gate valid across worker restarts and multiple replicas. */
+/**
+ * Redis keeps the gate valid across worker restarts and multiple replicas.
+ * K05 upgrade: uses a multi-slot semaphore (1..2 slots) when maxConcurrency > 1
+ * while preserving the single-key lock fast path for maxConcurrency === 1 so
+ * existing unit tests and single-slot canary deployments stay compatible.
+ */
 export class RedisAutomaticAiCoordination implements AutomaticAiCoordination {
   private readonly cooldownKey: string;
   private readonly lockKey: string;
+  private readonly maxConcurrency: number;
 
   constructor(
     private readonly redis: AutomaticAiRedisClient,
     prefix = process.env.BACKGROUND_AI_COORDINATION_PREFIX ??
       "tokusatsu:background-ai:v1",
+    maxConcurrency = configuredConcurrency(),
   ) {
     this.cooldownKey = `${prefix}:cooldown`;
     this.lockKey = `${prefix}:lock`;
+    this.maxConcurrency = Math.min(2, boundedPositiveInteger(maxConcurrency, 1));
   }
 
   async readCooldown() {
@@ -496,18 +558,48 @@ export class RedisAutomaticAiCoordination implements AutomaticAiCoordination {
   }
 
   async acquire(owner: string, leaseMs: number) {
+    if (this.maxConcurrency <= 1) {
+      return (
+        (await this.redis.set(this.lockKey, owner, "PX", leaseMs, "NX")) ===
+        "OK"
+      );
+    }
     return (
-      (await this.redis.set(this.lockKey, owner, "PX", leaseMs, "NX")) === "OK"
+      Number(
+        await this.redis.eval(
+          ACQUIRE_SEMAPHORE_SCRIPT,
+          1,
+          this.lockKey,
+          this.maxConcurrency,
+          owner,
+          leaseMs,
+        ),
+      ) === 1
     );
   }
 
   async renew(owner: string, leaseMs: number) {
+    if (this.maxConcurrency <= 1) {
+      return (
+        Number(
+          await this.redis.eval(
+            RENEW_SEMAPHORE_SCRIPT,
+            1,
+            this.lockKey,
+            1,
+            owner,
+            leaseMs,
+          ),
+        ) === 1
+      );
+    }
     return (
       Number(
         await this.redis.eval(
-          RENEW_LOCK_SCRIPT,
+          RENEW_SEMAPHORE_SCRIPT,
           1,
           this.lockKey,
+          this.maxConcurrency,
           owner,
           leaseMs,
         ),
@@ -516,12 +608,21 @@ export class RedisAutomaticAiCoordination implements AutomaticAiCoordination {
   }
 
   async release(owner: string) {
-    await this.redis.eval(RELEASE_LOCK_SCRIPT, 1, this.lockKey, owner);
+    await this.redis.eval(
+      RELEASE_SEMAPHORE_SCRIPT,
+      1,
+      this.lockKey,
+      this.maxConcurrency,
+      owner,
+    );
   }
 }
 
 export function configureAutomaticAiCoordination(
   redis: AutomaticAiRedisClient,
+  maxConcurrency = configuredConcurrency(),
 ) {
-  automaticAiGuard.setCoordination(new RedisAutomaticAiCoordination(redis));
+  automaticAiGuard.setCoordination(
+    new RedisAutomaticAiCoordination(redis, undefined, maxConcurrency),
+  );
 }

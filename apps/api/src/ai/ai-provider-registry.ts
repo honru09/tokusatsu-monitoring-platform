@@ -95,6 +95,7 @@ export type ProviderConfigurationStatus = {
   publicMarketAllowed: boolean;
   privateDataAllowed: boolean;
   sensitiveImagesAllowed: boolean;
+  configConflicts: string[];
   modelAvailabilityEvidence: "live_catalogue" | "operator_static_route";
 };
 
@@ -379,9 +380,10 @@ function runtimeFor(
       return body;
     },
     allowsDataClass: (dataClass) => {
-      if (dataClass === "public_market") return true;
-      if (!booleanEnvironment(spec.privateDataAuthorizationEnv)) return false;
-      return true;
+      // K02 hard isolation: external providers may ONLY receive public_market
+      // data. Misconfigured *_PRIVATE_DATA_AUTHORIZED=true flags cannot bypass
+      // this boundary.
+      return dataClass === "public_market";
     },
     costTierFor: (modelId) => effectiveCostTier(spec.id, modelId, apiTier),
   };
@@ -470,9 +472,13 @@ export function providerConfigurationStatuses(): ProviderConfigurationStatus[] {
       apiTier: readApiTier(process.env[spec.tierEnv], spec.defaultTier),
       quotaScope: spec.quotaScope,
       publicMarketAllowed: runtime?.allowsDataClass("public_market") ?? false,
-      privateDataAllowed: runtime?.allowsDataClass("user_private") ?? false,
-      sensitiveImagesAllowed:
-        runtime?.allowsDataClass("sensitive_image") ?? false,
+      privateDataAllowed: false,
+      sensitiveImagesAllowed: false,
+      configConflicts: booleanEnvironment(spec.privateDataAuthorizationEnv)
+        ? [
+            `${spec.privateDataAuthorizationEnv}=true is ignored by K02 hard private-data isolation`,
+          ]
+        : [],
       modelAvailabilityEvidence: spec.staticModelIds?.length
         ? "operator_static_route"
         : "live_catalogue",
