@@ -74,6 +74,8 @@ export async function processAiFiller(
       | "duplicate_detection"
       | "market_content";
     maxBatches?: number;
+    foregroundActive?: boolean;
+    freshPendingCount?: number;
   } = {},
 ) {
   const nowFn = options.now ?? Date.now;
@@ -81,6 +83,23 @@ export async function processAiFiller(
 
   if (!aiFillerWorkerEnabled()) {
     return { skipped: "ai_filler_disabled" } as const;
+  }
+
+  if (options.foregroundActive) {
+    return {
+      skipped: "foreground_preempted",
+      deferred: true,
+    } as const;
+  }
+
+  if (
+    typeof options.freshPendingCount === "number" &&
+    options.freshPendingCount >= 50
+  ) {
+    return {
+      skipped: "fresh_surge_pause_backlog",
+      deferred: true,
+    } as const;
   }
 
   if (fillerPausedUntilMs > now) {
@@ -118,6 +137,10 @@ export async function processAiFiller(
       body: JSON.stringify({
         kind: options.kind ?? "auto",
         maxBatches: options.maxBatches ?? 1,
+        ...(options.foregroundActive ? { foregroundActive: true } : {}),
+        ...(typeof options.freshPendingCount === "number"
+          ? { freshPendingCount: options.freshPendingCount }
+          : {}),
       }),
       signal: AbortSignal.timeout(timeoutMs),
     });

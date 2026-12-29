@@ -9,6 +9,7 @@ import {
 import {
   catalogEntries,
   entriesForSeed,
+  lookupBilingualCatalog,
   normalizeCatalogText,
   resolveCatalogEntry,
   type CatalogEntry,
@@ -161,6 +162,7 @@ export function resolveProductCatalogReferences(
 ) {
   const titleFranchise = resolveCatalogEntry("franchise", titleRaw);
   const titleSeries = resolveCatalogEntry("series", titleRaw);
+  const titleEditionLine = resolveCatalogEntry("edition_line", titleRaw);
   const description = descriptionRaw ?? "";
   const descriptionFranchise = description
     ? resolveCatalogEntry("franchise", description)
@@ -168,9 +170,13 @@ export function resolveProductCatalogReferences(
   const descriptionSeries = description
     ? resolveCatalogEntry("series", description)
     : null;
+  const descriptionEditionLine = description
+    ? resolveCatalogEntry("edition_line", description)
+    : null;
 
   let franchise = titleFranchise ?? descriptionFranchise;
   let series = titleSeries ?? descriptionSeries;
+  const editionLine = titleEditionLine ?? descriptionEditionLine;
   let conflict = false;
 
   // A series found in the public title is stronger evidence than franchise
@@ -205,8 +211,10 @@ export function resolveProductCatalogReferences(
     }
   }
 
-  return { franchise, series, conflict };
+  return { franchise, series, editionLine, conflict };
 }
+
+export { lookupBilingualCatalog };
 
 export async function seedCatalogDictionary() {
   const entries = entriesForSeed();
@@ -305,7 +313,13 @@ async function trigramCandidates(
   }
 }
 
-export async function matchOrCreateProduct(itemId: string) {
+export async function matchOrCreateProduct(
+  itemId: string,
+  options?: {
+    structuredExtraction?: Record<string, unknown> | null;
+    extraReviewReasons?: readonly string[];
+  },
+) {
   const item = await prisma.item.findUnique({ where: { id: itemId } });
   if (!item) return { skipped: "missing_listing" as const };
   const text = `${item.titleRaw}\n${item.descriptionRaw ?? ""}`;
@@ -313,7 +327,7 @@ export async function matchOrCreateProduct(itemId: string) {
     item.titleRaw,
     item.descriptionRaw,
   );
-  const { franchise, series } = catalogReferences;
+  const { franchise, series, editionLine } = catalogReferences;
   const manufacturer =
     resolveCatalogEntry("manufacturer", text) ??
     resolutionFromEnum("manufacturer", item.manufacturer);
@@ -350,6 +364,11 @@ export async function matchOrCreateProduct(itemId: string) {
   let matchDecision: "auto_matched" | "review_required";
   const reasons = confidenceReasons(fieldConfidences);
   if (catalogReferences.conflict) reasons.push("series:作品大类冲突");
+  if (options?.extraReviewReasons?.length) {
+    for (const reason of options.extraReviewReasons) {
+      if (!reasons.includes(reason)) reasons.push(reason);
+    }
+  }
 
   if (best?.result.decision === "auto_match") {
     productId = best.candidate.id;
@@ -405,10 +424,14 @@ export async function matchOrCreateProduct(itemId: string) {
   const evidence = mergeExtractionEvidence(item.extractionEvidence, {
     franchise,
     series,
+    ...(editionLine ? { editionLine } : {}),
     manufacturer,
     toyType,
     productMatch: best?.result ?? null,
     catalogConflict: catalogReferences.conflict,
+    ...(options?.structuredExtraction
+      ? { structuredExtraction: options.structuredExtraction }
+      : {}),
   });
   const evidenceJson = evidence as unknown as Prisma.InputJsonValue;
   await prisma.item.update({

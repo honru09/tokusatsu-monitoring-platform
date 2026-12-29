@@ -83,6 +83,8 @@ export class AiController {
     return this.filler.runFillerCycle({
       kind: body.kind ?? "auto",
       maxBatches: body.maxBatches,
+      foregroundActive: body.foregroundActive,
+      freshPendingCount: body.freshPendingCount,
     });
   }
 

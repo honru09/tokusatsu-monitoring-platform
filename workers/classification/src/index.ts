@@ -1,5 +1,7 @@
 import {
+  extractStructuredProductFacts,
   normalizeHttpBaseUrl,
+  type StructuredProductExtraction,
   type VisionClassification,
 } from "@tokusatsu/shared";
 
@@ -196,5 +198,87 @@ export async function classifyImages(input: {
   return {
     provider: typeof payload.model === "string" ? payload.model : "AI Gateway",
     result,
+  };
+}
+
+export type VisionRiskAuditResult = {
+  provider: string;
+  result: VisionClassification;
+  structuredExtraction: StructuredProductExtraction;
+  visualConflicts: string[];
+  missingImages: boolean;
+};
+
+/**
+ * K09: Combines deterministic version/set/risk extraction with image
+ * classification so missing-image listings are explicitly surfaced as
+ * `image_missing` (never silently treated as complete) and text-vs-vision
+ * contradictions are detected before adoption.
+ */
+export async function classifyImagesWithRiskAudit(input: {
+  title: string;
+  description?: string | null;
+  conditionRaw?: string | null;
+  shippingRaw?: string | null;
+  shippingFee?: number | null;
+  imageUrls: string[];
+  itemId?: string;
+}): Promise<VisionRiskAuditResult> {
+  const structuredExtraction = extractStructuredProductFacts({
+    id: input.itemId,
+    titleRaw: input.title,
+    descriptionRaw: input.description,
+    conditionRaw: input.conditionRaw,
+    shippingRaw: input.shippingRaw,
+    shippingFee: input.shippingFee,
+    imageCount: input.imageUrls.length,
+  });
+
+  const missingImages =
+    input.imageUrls.length === 0 ||
+    structuredExtraction.visualEvidence.status === "missing_images";
+
+  const visionResponse = await classifyImages({
+    title: input.title,
+    description: input.description,
+    imageUrls: input.imageUrls,
+    itemId: input.itemId,
+  });
+
+  const visualConflicts: string[] = [];
+  if (missingImages) {
+    visualConflicts.push("image_missing");
+  }
+
+  const visionCondition =
+    typeof visionResponse.result.condition.value === "string"
+      ? visionResponse.result.condition.value
+      : null;
+  if (
+    visionCondition &&
+    structuredExtraction.condition.grade !== "unknown" &&
+    visionCondition !== "unknown" &&
+    visionCondition !== structuredExtraction.condition.grade
+  ) {
+    visualConflicts.push(
+      `text_image_condition_conflict:${structuredExtraction.condition.grade}_vs_${visionCondition}`,
+    );
+  }
+
+  const visionMissingParts = visionResponse.result.missingParts.value;
+  if (
+    Array.isArray(visionMissingParts) &&
+    visionMissingParts.length > 0 &&
+    structuredExtraction.accessories.status === "complete"
+  ) {
+    visualConflicts.push("text_image_accessories_conflict:claimed_complete_but_vision_missing");
+  }
+
+  return {
+    provider: visionResponse.provider,
+    result: visionResponse.result,
+    structuredExtraction,
+    visualConflicts,
+    missingImages,
   };
 }

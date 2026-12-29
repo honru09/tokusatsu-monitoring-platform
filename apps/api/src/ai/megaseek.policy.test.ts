@@ -8,6 +8,8 @@ import {
 import {
   assertAiScope,
   conservativeTextTokenReservation,
+  estimateBatchOutputBudget,
+  megaseekBatchPolicy,
   megaseekResourcePolicy,
   normalizeAiRequest,
 } from "./megaseek.policy.js";
@@ -140,5 +142,33 @@ describe("MegaSeek resource policy", () => {
     expect(conservativeTextTokenReservation(messages, 4096)).toBe(
       Buffer.byteLength(JSON.stringify(messages), "utf8") + 4096 + 1024,
     );
+  });
+
+  it("exposes K08 unified batch policy and bounded output token budgets", () => {
+    const batchPolicy = megaseekBatchPolicy({
+      TITLE_TRANSLATION_REALTIME_BATCH_SIZE: "3",
+      TITLE_TRANSLATION_BACKLOG_BATCH_SIZE: "30",
+      DETAIL_TRANSLATION_BACKLOG_BATCH_SIZE: "8",
+    });
+    expect(batchPolicy.config.titleRealtimeBatchSize).toBe(3);
+    expect(batchPolicy.config.titleBacklogBatchSize).toBe(30);
+    expect(batchPolicy.config.detailBacklogBatchSize).toBe(8);
+    expect(batchPolicy.tiers.title.realtimeTiers).toEqual([1, 3, 8]);
+    expect(batchPolicy.tiers.title.backlogTiers).toEqual([15, 30, 50]);
+
+    const smallBudget = estimateBatchOutputBudget({
+      task: "title",
+      itemCount: 3,
+      totalInputChars: 120,
+    });
+    const highRiskBudget = estimateBatchOutputBudget({
+      task: "detail",
+      itemCount: 8,
+      totalInputChars: 14_000,
+      riskTier: "high",
+    });
+    expect(smallBudget).toBeGreaterThanOrEqual(4_096);
+    expect(highRiskBudget).toBeLessThanOrEqual(MEGASEEK_MAX_OUTPUT_TOKENS);
+    expect(highRiskBudget).toBeGreaterThan(smallBudget);
   });
 });

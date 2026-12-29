@@ -19,12 +19,15 @@ import {
   classifyText,
   conditionGrades,
   extractQuantityEst,
+  extractStructuredProductFacts,
   isExcludedNormalizedItem,
   manufacturers,
+  planUnifiedBatches,
   procurementCategories,
   procurementCompactness,
   procurementConfigFromEnv,
   procurementLogisticsEvidence,
+  productExtractionConfigFromEnv,
   rankProcurementCandidates,
   resolveListingType,
   toyTypes,
@@ -125,6 +128,80 @@ export {
   classificationJobId,
   shouldQueueAutomaticClassification,
 } from "./automatic-classification.js";
+
+/**
+ * K08 helper: plans immediate micro-batches for newly discovered items without
+ * waiting for stock batch size 30, and surfaces surge/foreground preemption
+ * decisions so stock backfills pause cleanly during 90/300-item arrival waves.
+ */
+export function planFreshArrivalTranslationDispatch(
+  items: readonly {
+    id: string;
+    titleRaw: string;
+    descriptionRaw?: string | null;
+    detectedAt?: Date | string | null;
+    auctionEndAt?: Date | string | null;
+    sourceKey?: string;
+  }[],
+  options: {
+    task: "title" | "detail";
+    nowMs?: number;
+    foregroundActive?: boolean;
+    freshPendingCountOverride?: number;
+  },
+) {
+  return planUnifiedBatches(
+    items.map((item) => ({
+      id: item.id,
+      text:
+        options.task === "detail"
+          ? `${item.titleRaw}\n${item.descriptionRaw ?? ""}`.trim()
+          : item.titleRaw,
+      payload: item,
+      detectedAt: item.detectedAt ?? new Date(options.nowMs ?? Date.now()),
+      auctionEndAt: item.auctionEndAt,
+      sourceKey: item.sourceKey,
+    })),
+    {
+      task: options.task,
+      nowMs: options.nowMs,
+      foregroundActive: options.foregroundActive,
+      freshPendingCountOverride: options.freshPendingCountOverride,
+      ...(options.task === "detail" ? { pruneDetailMaxChars: 4_500 } : {}),
+    },
+  );
+}
+
+/**
+ * K09 helper: runs deterministic version, lot/set, main-body, accessories,
+ * condition, functionality, shipping, pickup, and visual-evidence extraction
+ * for an item and respects the K19 feature/shadow switch.
+ */
+export function extractItemStructuredRiskEvidence(item: {
+  id?: string;
+  titleRaw: string;
+  descriptionRaw?: string | null;
+  conditionRaw?: string | null;
+  shippingFee?: number | null;
+  imageCount?: number | null;
+  sourceKey?: string | null;
+}) {
+  const config = productExtractionConfigFromEnv();
+  if (!config.enabled) return null;
+  const extracted = extractStructuredProductFacts({
+    id: item.id,
+    titleRaw: item.titleRaw,
+    descriptionRaw: item.descriptionRaw,
+    conditionRaw: item.conditionRaw,
+    shippingFee: item.shippingFee,
+    imageCount: item.imageCount,
+    sourceKey: item.sourceKey,
+  });
+  return {
+    ...extracted,
+    shadowOnly: config.shadowMode,
+  };
+}
 
 const adapters: Record<string, SourceAdapter> = {
   mock: new MockAdapter(),
@@ -2432,7 +2509,29 @@ async function persistNormalized(
       result: item as unknown as Prisma.InputJsonValue,
     },
   });
-  await matchOrCreateProduct(saved.id);
+  const structuredEvidence = extractItemStructuredRiskEvidence({
+    id: saved.id,
+    titleRaw: item.titleRaw,
+    descriptionRaw: item.descriptionRaw,
+    conditionRaw: item.conditionRaw,
+    shippingFee: item.shippingFee,
+    imageCount: imageUrls.length,
+    sourceKey: item.sourcePlatform,
+  });
+  await matchOrCreateProduct(
+    saved.id,
+    structuredEvidence
+      ? {
+          structuredExtraction: structuredEvidence as unknown as Record<
+            string,
+            unknown
+          >,
+          extraReviewReasons: structuredEvidence.shadowOnly
+            ? []
+            : structuredEvidence.reviewReasons,
+        }
+      : undefined,
+  );
   await refreshReadyCrossMarketOpportunitiesForItem(saved.id);
   // Purchase imports queue the same automatic classification as ordinary
   // imports (still gated by automaticBackgroundAiEnabled above), so

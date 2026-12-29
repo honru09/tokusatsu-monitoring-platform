@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { verifyProtectedTokensPreserved } from "@tokusatsu/shared";
 
 export type ResponseSchemaIssue = Readonly<{
   path: string;
@@ -167,6 +168,16 @@ export function translationQualityIssues(
   const translatedNumbers = new Set(numericFacts(translatedText));
   if (numericFacts(sourceText).some((number) => !translatedNumbers.has(number)))
     issues.push(issue(path, "numeric_fact_missing"));
+
+  if (hasJapaneseKana && issues.length === 0) {
+    const protectedCheck = verifyProtectedTokensPreserved(
+      sourceText,
+      translatedText,
+    );
+    if (protectedCheck.missingTrailingNegations.length > 0) {
+      issues.push(issue(path, "negation_fact_missing"));
+    }
+  }
   return issues;
 }
 

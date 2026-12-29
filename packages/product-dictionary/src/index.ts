@@ -3,7 +3,8 @@ export type CatalogKind =
   | "series"
   | "character"
   | "manufacturer"
-  | "toy_type";
+  | "toy_type"
+  | "edition_line";
 
 export interface CatalogEntry {
   kind: CatalogKind;
@@ -434,7 +435,114 @@ export const catalogEntries: CatalogEntry[] = [
     "セット",
     "lot",
   ]),
+
+  // K09 bilingual edition / product-line dictionary entries (JA <-> ZH <-> EN).
+  simple("edition_line", "dx", "DX", "DX版", "DX", [
+    "デラックス",
+    "dx版",
+    "dx玩具",
+    "dx系列",
+  ]),
+  simple("edition_line", "csm", "CSM", "CSM成人版", "COMPLETE SELECTION MODIFICATION", [
+    "コンプリートセレクションモディフィケーション",
+    "コンプリートセレクション",
+    "csm腰带",
+    "成人腰带",
+    "complete selection modification",
+  ]),
+  simple("edition_line", "csg", "CSG", "CSG成人武器", "COMPLETE STYLE GIGANTIC", [
+    "コンプリートスタイルギガンティック",
+    "complete style gigantic",
+  ]),
+  simple("edition_line", "shf_standard", "S.H.Figuarts", "SHF普通版", "S.H.Figuarts", [
+    "s.h.フィギュアーツ",
+    "shf",
+    "shf普通版",
+    "普通shf",
+    "フィギュアーツ",
+  ]),
+  simple(
+    "edition_line",
+    "shf_shinkocchou",
+    "真骨彫製法",
+    "SHF真骨雕",
+    "S.H.Figuarts Shinkocchou Seihou",
+    [
+      "真骨彫",
+      "真骨雕",
+      "真骨雕制法",
+      "s.h.figuarts 真骨彫製法",
+      "s.h.figuarts 真骨彫",
+      "s.h.figuarts 真骨雕",
+      "shf真骨彫",
+      "shf真骨雕",
+      "shinkocchou seihou",
+      "shinkocchou",
+    ],
+  ),
+  simple("edition_line", "sic", "S.I.C.", "S.I.C.系列", "S.I.C.", [
+    "sic",
+    "sic極魂",
+    "极魂",
+  ]),
+  simple("edition_line", "memorial", "MEMORIAL EDITION", "纪念版", "MEMORIAL EDITION", [
+    "メモリアルエディション",
+    "メモリアル",
+    "memorial",
+    "纪念版",
+  ]),
+  simple("edition_line", "super_best", "SUPER BEST", "SUPER BEST再版", "SUPER BEST", [
+    "スーパーベスト",
+    "super best",
+    "sb版",
+  ]),
+  simple("edition_line", "first_edition", "初版", "初版", "First Edition", [
+    "初回生産",
+    "初回版",
+    "当時物",
+    "首次发售",
+    "初版发售",
+  ]),
+  simple("edition_line", "reissue_edition", "再販", "再版", "Reissue", [
+    "再版",
+    "再贩",
+    "二次生産",
+    "復刻",
+    "复刻",
+    "ver.20th",
+    "20th版",
+  ]),
+  simple(
+    "edition_line",
+    "tamashii_web",
+    "魂ウェブ商店限定",
+    "魂限/PB限定",
+    "Tamashii Web Exclusive",
+    [
+      "魂ウェブ限定",
+      "魂web限定",
+      "魂限",
+      "プレミアムバンダイ",
+      "プレバン",
+      "pb限定",
+      "p-bandai",
+    ],
+  ),
 ];
+
+const EDITION_LINE_SPECIFICITY: Record<string, number> = {
+  shf_shinkocchou: 100,
+  csm: 95,
+  csg: 95,
+  memorial: 90,
+  super_best: 85,
+  sic: 80,
+  shf_standard: 70,
+  dx: 60,
+  tamashii_web: 50,
+  reissue_edition: 40,
+  first_edition: 40,
+};
 
 export function resolveCatalogEntry(
   kind: CatalogKind,
@@ -457,7 +565,15 @@ export function resolveCatalogEntry(
         normalized.includes(normalizedAlias)
       );
     })
-    .sort((a, b) => b.normalizedAlias.length - a.normalizedAlias.length);
+    .sort((a, b) => {
+      if (kind === "edition_line") {
+        const specDiff =
+          (EDITION_LINE_SPECIFICITY[b.entry.key] ?? 0) -
+          (EDITION_LINE_SPECIFICITY[a.entry.key] ?? 0);
+        if (specDiff !== 0) return specDiff;
+      }
+      return b.normalizedAlias.length - a.normalizedAlias.length;
+    });
   const best = matches[0];
   if (!best) return null;
   const canonicalNames = [
@@ -485,4 +601,58 @@ export function entriesForSeed() {
     ...entry,
     aliases: [...new Set(entry.aliases)],
   }));
+}
+
+export interface BilingualAliasMatch {
+  entry: CatalogEntry;
+  matchedAlias: string;
+  exact: boolean;
+}
+
+/**
+ * Bidirectional JA / ZH / EN alias lookup across the product dictionary.
+ * Allows operators and services to search by Japanese (e.g. "ファイズ", "真骨彫"),
+ * Chinese (e.g. "空我", "真骨雕", "变身腰带", "再版"), or English ("CSM", "Faiz").
+ */
+export function lookupBilingualCatalog(
+  query: string,
+  kind?: CatalogKind,
+): BilingualAliasMatch[] {
+  const normalizedQuery = normalizeCatalogText(query);
+  if (!normalizedQuery) return [];
+
+  const results: BilingualAliasMatch[] = [];
+  for (const entry of catalogEntries) {
+    if (kind && entry.kind !== kind) continue;
+    let bestMatch: { alias: string; exact: boolean; score: number } | null = null;
+    for (const alias of entry.aliases) {
+      const normAlias = normalizeCatalogText(alias);
+      if (!normAlias) continue;
+      if (normAlias === normalizedQuery) {
+        bestMatch = { alias, exact: true, score: 1000 + normAlias.length };
+        break;
+      }
+      if (
+        normalizedQuery.length >= 2 &&
+        (normAlias.includes(normalizedQuery) || normalizedQuery.includes(normAlias))
+      ) {
+        const score = Math.min(normAlias.length, normalizedQuery.length);
+        if (!bestMatch || score > bestMatch.score) {
+          bestMatch = { alias, exact: false, score };
+        }
+      }
+    }
+    if (bestMatch) {
+      results.push({
+        entry,
+        matchedAlias: bestMatch.alias,
+        exact: bestMatch.exact,
+      });
+    }
+  }
+
+  return results.sort((left, right) => {
+    if (left.exact !== right.exact) return left.exact ? -1 : 1;
+    return right.matchedAlias.length - left.matchedAlias.length;
+  });
 }

@@ -142,6 +142,53 @@ export function normalizeAiRequest<
   return { ...request, messages, maxTokens };
 }
 
+import {
+  UNIFIED_BATCH_TIER_SPECS,
+  unifiedBatcherConfigFromEnv,
+  type UnifiedBatchTaskKind,
+} from "@tokusatsu/shared";
+
+export function megaseekBatchPolicy(
+  env: Record<string, string | undefined> = process.env,
+) {
+  const config = unifiedBatcherConfigFromEnv(env);
+  return {
+    config,
+    tiers: UNIFIED_BATCH_TIER_SPECS,
+    maxOutputTokens: MEGASEEK_MAX_OUTPUT_TOKENS,
+    maxContextChars: MEGASEEK_MAX_CONTEXT_CHARS,
+  };
+}
+
+/**
+ * Estimates output token budget for a batch task accounting for reasoning
+ * overhead, per-item output size, and the 16,384 MegaSeek output ceiling.
+ */
+export function estimateBatchOutputBudget(input: {
+  task: UnifiedBatchTaskKind;
+  itemCount: number;
+  totalInputChars: number;
+  riskTier?: "high" | "normal";
+}) {
+  const count = Math.max(1, Math.floor(input.itemCount));
+  const chars = Math.max(1, Math.floor(input.totalInputChars));
+  const perItemBase =
+    input.task === "title"
+      ? 220
+      : input.task === "detail"
+        ? 1_100
+        : input.task === "enrichment"
+          ? 700
+          : 900;
+  const riskMultiplier = input.riskTier === "high" ? 1.25 : 1;
+  const reasoningReserve =
+    chars <= 1_500 ? 2_048 : chars <= 12_000 ? 4_096 : 6_144;
+  const estimated = Math.ceil(
+    reasoningReserve + count * perItemBase * riskMultiplier,
+  );
+  return Math.min(MEGASEEK_MAX_OUTPUT_TOKENS, Math.max(4_096, estimated));
+}
+
 export function conservativeTextTokenReservation(
   messages: { content: string }[],
   maxTokens: number,

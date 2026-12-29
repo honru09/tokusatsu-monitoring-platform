@@ -24,7 +24,7 @@ import {
   computeTaskInputDigest,
   readItemVersioningState,
 } from "../ai/ai-result-versioning.js";
-import { executeSplittableBatch } from "../ai/ai-batch-runner.js";
+import { executePartialFailureBatch } from "../ai/ai-batch-runner.js";
 import { MEGASEEK_MAX_OUTPUT_TOKENS } from "../ai/ai-config.js";
 import { ProductAiService } from "../ai/product-ai.service.js";
 import type { AiCostPolicy } from "../ai/ai-router.js";
@@ -37,6 +37,7 @@ import {
 import {
   batchTranslationSchema,
   detailFragmentsSchema,
+  translationQualityIssues,
 } from "../ai/ai-response-schema.js";
 import { activeMarketItemWhere } from "../items/active-market-scope.js";
 import { classifySellerSegment } from "../items/seller-segments.js";
@@ -276,11 +277,21 @@ export function negotiationFallback(targetPrice?: number) {
   };
 }
 
+export function canonicalTitleTranslationCacheKey(text: string): string {
+  return createHash("sha256")
+    .update(`title_zh:v1:${text.normalize("NFKC").trim()}`)
+    .digest("hex");
+}
+
 @Injectable()
 export class AnalysisService {
   private readonly translationRequests = new Map<
     string,
     Promise<AiGatewayResult<{ translations?: unknown; confidence?: unknown }>>
+  >();
+  private readonly textTranslationCache = new Map<
+    string,
+    { translation: string; model: string }
   >();
 
   constructor(
@@ -611,39 +622,172 @@ export class AnalysisService {
     };
   }
 
+  private cacheVerifiedTranslation(
+    sourceText: string,
+    translation: string,
+    model: string,
+  ) {
+    if (this.textTranslationCache.size >= 5_000) {
+      const oldestKey = this.textTranslationCache.keys().next().value;
+      if (oldestKey) this.textTranslationCache.delete(oldestKey);
+    }
+    this.textTranslationCache.set(canonicalTitleTranslationCacheKey(sourceText), {
+      translation,
+      model,
+    });
+  }
+
   async translate(
     body: TranslateDto,
     costPolicy?: AiCostPolicy,
     priority?: AiRequestPriority,
   ) {
     const texts = body.texts.map((text) => text.trim());
-    let model = "";
-    let allCached = true;
-    const batch = await executeSplittableBatch(
-      texts,
-      async (slice) => {
-        const execution = await this.executeTranslation(
-          [...slice],
-          costPolicy,
-          priority,
-        );
-        model = execution.model;
-        if (!execution.cached) allCached = false;
-        const result = execution.data;
-        return Array.isArray(result.translations)
-          ? result.translations.map((value, index) =>
-              typeof value === "string" && value.trim()
-                ? value.trim()
-                : slice[index]!,
-            )
-          : [...slice];
-      },
-      { minBatchSize: 1, throwOnLeafFailure: true },
+    const resolved: Array<string | undefined> = Array.from(
+      { length: texts.length },
+      () => undefined,
     );
-    const translations = batch.results;
+    let model = "";
+    let cachedHits = 0;
+
+    // K08: Reuse shared canonical per-text cache first (including titles already
+    // translated by legacy/filler/micro-batch tasks for identical public text).
+    if (
+      body.itemIds?.length &&
+      typeof this.prisma?.item?.findMany === "function"
+    ) {
+      try {
+        const existingRows = await this.prisma.item.findMany({
+          where: {
+            titleRaw: { in: [...new Set(texts)] },
+            titleZh: { not: null },
+            deletedAt: null,
+          },
+          select: { titleRaw: true, titleZh: true },
+          take: Math.min(200, texts.length * 2),
+        });
+        for (const row of existingRows) {
+          if (
+            typeof row.titleRaw === "string" &&
+            typeof row.titleZh === "string" &&
+            row.titleZh.trim() &&
+            translationQualityIssues(row.titleRaw, row.titleZh, "titleZh")
+              .length === 0
+          ) {
+            this.cacheVerifiedTranslation(
+              row.titleRaw,
+              row.titleZh.trim(),
+              "db-shared-cache",
+            );
+          }
+        }
+      } catch {
+        // Cache warm-read is opportunistic; never block translation.
+      }
+    }
+
+    const uncachedEntries: Array<{ originalIndex: number; text: string }> = [];
+    for (let i = 0; i < texts.length; i += 1) {
+      const text = texts[i]!;
+      const hit = this.textTranslationCache.get(
+        canonicalTitleTranslationCacheKey(text),
+      );
+      if (hit) {
+        resolved[i] = hit.translation;
+        if (!model) model = hit.model;
+        cachedHits += 1;
+      } else {
+        uncachedEntries.push({ originalIndex: i, text });
+      }
+    }
+
+    let allCached = uncachedEntries.length === 0;
+    let splits = 0;
+    let retriedBadItems = 0;
+    let upstreamRequests = 0;
+    let attemptRound = 0;
+
+    if (uncachedEntries.length > 0) {
+      allCached = true;
+      const batch = await executePartialFailureBatch(
+        uncachedEntries,
+        async (slice) => {
+          const isRepairAttempt = attemptRound > 0;
+          attemptRound += 1;
+          const execution = await this.executeTranslation(
+            slice.map((entry) => entry.text),
+            costPolicy,
+            priority,
+            isRepairAttempt,
+          );
+          model = execution.model;
+          if (!execution.cached) allCached = false;
+          const result = execution.data;
+          if (!Array.isArray(result.translations)) {
+            throw new Error("INVALID_JSON: missing translations array");
+          }
+          return result.translations.map((value) =>
+            typeof value === "string" ? value.trim() : "",
+          );
+        },
+        (entry, translated) => {
+          if (!translated) {
+            return { ok: false, reason: "empty" };
+          }
+          const qualityIssues = translationQualityIssues(
+            entry.text,
+            translated,
+            "translation",
+          );
+          if (qualityIssues.length > 0) {
+            return {
+              ok: false,
+              reason: qualityIssues.map((q) => q.code).join(","),
+            };
+          }
+          return { ok: true, value: translated };
+        },
+        { maxBadItemRetries: 1 },
+      );
+
+      splits = batch.splits;
+      retriedBadItems = batch.retriedBadItems;
+      upstreamRequests = batch.requests;
+
+      for (let i = 0; i < uncachedEntries.length; i += 1) {
+        const entry = uncachedEntries[i]!;
+        const verified = batch.orderedResults[i];
+        if (verified) {
+          resolved[entry.originalIndex] = verified;
+          this.cacheVerifiedTranslation(entry.text, verified, model);
+        } else {
+          // Safe fallback: preserve original text instead of corrupting output.
+          resolved[entry.originalIndex] = entry.text;
+        }
+      }
+
+      if (batch.passedCount === 0 && batch.failedItems.length > 0) {
+        throw new Error(
+          `Batch translation failed for all ${batch.failedItems.length} item(s): ${batch.failedItems[0]!.reason}`,
+        );
+      }
+    }
+
+    const translations = resolved.map((value, idx) => value ?? texts[idx]!);
+    const verifiedCount =
+      cachedHits +
+      uncachedEntries.filter(
+        (entry) =>
+          resolved[entry.originalIndex] !== undefined &&
+          this.textTranslationCache.has(
+            canonicalTitleTranslationCacheKey(entry.text),
+          ),
+      ).length;
+
     if (
       body.itemIds?.length === translations.length &&
-      isFieldAdoptionAllowed("titleZh")
+      isFieldAdoptionAllowed("titleZh") &&
+      typeof this.prisma?.$transaction === "function"
     ) {
       await this.prisma.$transaction(
         body.itemIds.map((id, index) =>
@@ -654,11 +798,30 @@ export class AnalysisService {
         ),
       );
     }
+
     return {
       translations,
       model,
       cached: allCached,
-      ...(batch.splits > 0 ? { splits: batch.splits } : {}),
+      ...(splits > 0 ? { splits } : {}),
+      ...(retriedBadItems > 0 ? { retriedBadItems } : {}),
+      ...(cachedHits > 0 ? { cachedHits } : {}),
+      ...(cachedHits > 0 || retriedBadItems > 0 || splits > 0
+        ? {
+            telemetry: {
+              totalItems: texts.length,
+              cachedHits,
+              sentItems: uncachedEntries.length,
+              verifiedPassed: verifiedCount,
+              retriedBadItems,
+              upstreamRequests,
+              passRate:
+                texts.length > 0
+                  ? Number((verifiedCount / texts.length).toFixed(4))
+                  : 1,
+            },
+          }
+        : {}),
     };
   }
 
@@ -666,9 +829,16 @@ export class AnalysisService {
     texts: string[],
     costPolicy?: AiCostPolicy,
     priority?: AiRequestPriority,
+    bypassCache = false,
   ) {
     const key = createHash("sha256")
-      .update(JSON.stringify({ texts, costPolicy: costPolicy ?? "default" }))
+      .update(
+        JSON.stringify({
+          texts,
+          costPolicy: costPolicy ?? "default",
+          bypassCache,
+        }),
+      )
       .digest("hex");
     const existing = this.translationRequests.get(key);
     if (existing) return existing;
@@ -681,11 +851,12 @@ export class AnalysisService {
       maxTokens: translationOutputTokenBudget(texts),
       ...(costPolicy ? { costPolicy } : {}),
       ...(priority ? { priority } : {}),
+      ...(bypassCache ? { bypassCache: true } : {}),
       messages: [
         {
           role: "system",
           content:
-            '你是日本特摄中古商品采购平台的专业翻译。逐条完整翻译输入文本，不得摘要、改写成关键词或省略句子。保留数量、角色、版本、编号、成色、缺件、套装、卖家备注、运费、时间和交易条件等全部事实；日语商品标题中的修饰词和括号内容也要翻译。无法确定的专有名词保留原文并在括号中说明，不要擅自补充信息。输出数组长度必须与输入相同，按输入顺序输出 JSON：{"translations":["完整中文翻译"]}。',
+            '你是日本特摄中古商品采购平台的专业翻译。逐条完整翻译输入文本，不得摘要、改写成关键词或省略句子。保留数量、角色、版本（DX/CSM/SHF/真骨彫/初版/再版）、编号、成色、缺件、套装、末尾否定词（のみ/なし/不可/欠品/ジャンク/動作未確認）、卖家备注、运费、时间和交易条件等全部事实；日语商品标题中的修饰词和括号内容也要翻译。无法确定的专有名词保留原文并在括号中说明，不要擅自补充信息。输出数组长度必须与输入相同，按输入顺序输出 JSON：{"translations":["完整中文翻译"]}。',
         },
         { role: "user", content: JSON.stringify({ texts }) },
       ],

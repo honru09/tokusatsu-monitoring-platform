@@ -133,6 +133,26 @@ describe("AI response schema contracts", () => {
         value: { translations: ["DX驱动器30件套装"] },
       });
     });
+
+    it("rejects translations that drop trailing negation facts such as 箱のみ / 本体なし (K08)", () => {
+      expect(
+        batchTranslationSchema(["CSM ファイズドライバー 箱のみ"]).validate({
+          translations: ["CSM 555驱动器"],
+        }),
+      ).toEqual({
+        success: false,
+        issues: [{ path: "translations[0]", code: "negation_fact_missing" }],
+      });
+
+      expect(
+        batchTranslationSchema(["CSM ファイズドライバー 箱のみ"]).validate({
+          translations: ["CSM 555驱动器 仅外盒"],
+        }),
+      ).toEqual({
+        success: true,
+        value: { translations: ["CSM 555驱动器 仅外盒"] },
+      });
+    });
   });
 
   describe("detailFragmentsSchema", () => {

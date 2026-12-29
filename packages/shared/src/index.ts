@@ -7,3 +7,5 @@ export * from "./inventory-quality.js";
 export * from "./http.js";
 export * from "./shf.js";
 export * from "./collectible-series.js";
+export * from "./ai-batcher.js";
+export * from "./product-extraction.js";

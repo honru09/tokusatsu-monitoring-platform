@@ -186,3 +186,192 @@ export async function executeSplittableBatch<TItem, TResult>(
   await runSlice(items);
   return { results, failedItems, splits, requests, interrupted };
 }
+
+export type PartialFailureValidationResult<TResult> =
+  | { ok: true; value: TResult }
+  | { ok: false; reason: string };
+
+export type PartialFailureBatchResult<TItem, TResult> = {
+  orderedResults: Array<TResult | undefined>;
+  passedCount: number;
+  failedItems: Array<{ index: number; item: TItem; reason: string }>;
+  retriedBadItems: number;
+  splits: number;
+  requests: number;
+  interrupted: boolean;
+};
+
+/**
+ * Executes a batch where individual entries can be validated independently.
+ * - When a structurally identifiable response returns some good items and some
+ *   bad items (e.g. untranslated text or dropped trailing negation), verified
+ *   good items are KEPT immediately and ONLY the bad items are retried (at
+ *   most `maxBadItemRetries`, default 1).
+ * - When the structural boundary cannot be determined (syntax error, truncated
+ *   JSON, length mismatch), falls back to safe splitting via
+ *   `executeSplittableBatch` so sibling items are isolated and preserved.
+ */
+export async function executePartialFailureBatch<TItem, TResult>(
+  items: readonly TItem[],
+  executeSlice: (slice: readonly TItem[]) => Promise<TResult[]>,
+  validateItem: (
+    item: TItem,
+    result: TResult,
+    index: number,
+  ) => PartialFailureValidationResult<TResult>,
+  options: {
+    maxBadItemRetries?: number;
+    shouldContinue?: () => boolean;
+    onBadItemRetry?: (badItems: readonly TItem[]) => void;
+    onSplit?: (slice: readonly TItem[], error: unknown) => void;
+  } = {},
+): Promise<PartialFailureBatchResult<TItem, TResult>> {
+  const maxRetries = Math.max(0, Math.min(2, options.maxBadItemRetries ?? 1));
+  const orderedResults: Array<TResult | undefined> = Array.from(
+    { length: items.length },
+    () => undefined,
+  );
+  const failureReasons = new Map<number, string>();
+  let pendingIndices = items.map((_, index) => index);
+  let retriedBadItems = 0;
+  let splits = 0;
+  let requests = 0;
+  let interrupted = false;
+
+  for (
+    let attempt = 0;
+    attempt <= maxRetries && pendingIndices.length > 0;
+    attempt += 1
+  ) {
+    if (options.shouldContinue && !options.shouldContinue()) {
+      interrupted = true;
+      break;
+    }
+
+    const activeIndices = [...pendingIndices];
+    const activeItems = activeIndices.map((idx) => items[idx]!);
+    if (attempt > 0) {
+      retriedBadItems += activeItems.length;
+      options.onBadItemRetry?.(activeItems);
+    }
+
+    let rawOutputs: Array<TResult | undefined> | null = null;
+    try {
+      requests += 1;
+      const sliceResult = await executeSlice(activeItems);
+      if (sliceResult.length !== activeItems.length) {
+        throw new Error(
+          `Batch length mismatch: expected ${activeItems.length}, got ${sliceResult.length}`,
+        );
+      }
+      rawOutputs = sliceResult;
+    } catch (error) {
+      if (!isSplittableBatchError(error) || activeItems.length <= 1) {
+        if (!isSplittableBatchError(error)) throw error;
+        for (const idx of activeIndices) {
+          failureReasons.set(
+            idx,
+            error instanceof Error ? error.message : String(error),
+          );
+        }
+        pendingIndices = [];
+        break;
+      }
+      // Structural boundary ambiguous -> split immediately in half (do not
+      // re-run the already failed full slice) and isolate bad sub-slices.
+      splits += 1;
+      options.onSplit?.(activeItems, error);
+      const indexedSlice = activeIndices.map((idx) => ({
+        idx,
+        item: items[idx]!,
+      }));
+      const mid = Math.ceil(indexedSlice.length / 2);
+      const halves = [indexedSlice.slice(0, mid), indexedSlice.slice(mid)];
+      const byIdx = new Map<number, TResult>();
+      for (const half of halves) {
+        if (half.length === 0) continue;
+        if (options.shouldContinue && !options.shouldContinue()) {
+          interrupted = true;
+          break;
+        }
+        const splitOutcome = await executeSplittableBatch(
+          half,
+          async (subSlice) => {
+            const outputs = await executeSlice(subSlice.map((e) => e.item));
+            if (outputs.length !== subSlice.length) {
+              throw new Error(
+                `Batch length mismatch: expected ${subSlice.length}, got ${outputs.length}`,
+              );
+            }
+            return subSlice.map((entry, i) => ({
+              idx: entry.idx,
+              value: outputs[i]!,
+            }));
+          },
+          {
+            minBatchSize: 1,
+            shouldContinue: options.shouldContinue,
+            onSplit: (sub, err) =>
+              options.onSplit?.(
+                sub.map((e) => e.item),
+                err,
+              ),
+          },
+        );
+        splits += splitOutcome.splits;
+        requests += splitOutcome.requests;
+        if (splitOutcome.interrupted) interrupted = true;
+        for (const entry of splitOutcome.results) {
+          byIdx.set(entry.idx, entry.value);
+        }
+        for (const failed of splitOutcome.failedItems) {
+          failureReasons.set(
+            failed.item.idx,
+            failed.error instanceof Error
+              ? failed.error.message
+              : String(failed.error),
+          );
+        }
+      }
+      rawOutputs = activeIndices.map((idx) => byIdx.get(idx));
+    }
+
+    const nextPending: number[] = [];
+    for (let i = 0; i < activeIndices.length; i += 1) {
+      const originalIdx = activeIndices[i]!;
+      const candidate = rawOutputs[i];
+      if (candidate === undefined) {
+        if (!failureReasons.has(originalIdx)) {
+          failureReasons.set(originalIdx, "missing_output");
+        }
+        if (attempt < maxRetries) nextPending.push(originalIdx);
+        continue;
+      }
+      const verdict = validateItem(items[originalIdx]!, candidate, originalIdx);
+      if (verdict.ok) {
+        orderedResults[originalIdx] = verdict.value;
+        failureReasons.delete(originalIdx);
+      } else {
+        failureReasons.set(originalIdx, verdict.reason);
+        if (attempt < maxRetries) nextPending.push(originalIdx);
+      }
+    }
+    pendingIndices = nextPending;
+  }
+
+  const passedCount = orderedResults.filter((v) => v !== undefined).length;
+  const failedItems = [...failureReasons.entries()]
+    .filter(([idx]) => orderedResults[idx] === undefined)
+    .sort(([a], [b]) => a - b)
+    .map(([index, reason]) => ({ index, item: items[index]!, reason }));
+
+  return {
+    orderedResults,
+    passedCount,
+    failedItems,
+    retriedBadItems,
+    splits,
+    requests,
+    interrupted,
+  };
+}
