@@ -41,6 +41,7 @@ vi.mock("./queues.js", () => ({
   connection: { get: mocks.cadence, set: mocks.setCadence },
 }));
 import {
+  applySearchExperimentBudgetCap,
   dispatchMonitoringKeywords,
   initializeMonitoringKeywordSources,
   monitoringSearchJobId,
@@ -184,6 +185,49 @@ describe("current classification destination", () => {
     expect(mocks.itemUpdate).toHaveBeenCalledWith({
       where: { id: "item-1" },
       data: { monitoringCategoryId: "new-category" },
+    });
+  });
+});
+
+describe("K17 search experiment budget cap", () => {
+  it("keeps crawl quota strictly unchanged (<=5% swap) and excludes throttled sites", () => {
+    const baselineKeywords = Array.from({ length: 20 }, (_, i) => ({
+      id: `kw-${i + 1}`,
+      keyword: `仮面ライダー 词条${i + 1}`,
+      sourceKeys: ["mercari", "surugaya"],
+    }));
+    const result = applySearchExperimentBudgetCap({
+      baselineKeywords,
+      approvedSwaps: [
+        {
+          replacedBaselineKeywordId: "kw-1",
+          experimentCandidateId: "exp-1",
+          experimentTerm: "仮面ライダー デルタギア",
+          allowedSourceKeys: ["mercari", "surugaya"],
+        },
+        {
+          replacedBaselineKeywordId: "kw-2",
+          experimentCandidateId: "exp-2",
+          experimentTerm: "仮面ライダー カイザギア",
+          allowedSourceKeys: ["mercari"],
+        },
+      ],
+      throttledSourceKeys: new Set(["surugaya"]),
+      maxShare: 0.05,
+    });
+
+    expect(result.baselineCount).toBe(20);
+    expect(result.effectiveCount).toBe(20);
+    expect(result.netQuotaIncrease).toBe(0);
+    expect(result.activeExperimentCount).toBe(1); // capped at 5% of 20 = 1
+    expect(result.effectivePlan[0]).toMatchObject({
+      id: "exp-1",
+      isExperiment: true,
+      sourceKeys: ["mercari"], // throttled surugaya excluded
+    });
+    expect(result.effectivePlan[1]).toMatchObject({
+      id: "kw-2",
+      isExperiment: false,
     });
   });
 });

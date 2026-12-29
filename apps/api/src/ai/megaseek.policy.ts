@@ -144,9 +144,52 @@ export function normalizeAiRequest<
 
 import {
   UNIFIED_BATCH_TIER_SPECS,
+  evaluateConditionalSprintGate,
+  forecastSprintCapacity,
+  sprintPolicyConfigFromEnv,
   unifiedBatcherConfigFromEnv,
+  type ConditionalSprintGateInput,
+  type SprintCapacityForecastInput,
   type UnifiedBatchTaskKind,
 } from "@tokusatsu/shared";
+
+export function megaseekSprintPolicy(
+  env: Record<string, string | undefined> = process.env,
+) {
+  return sprintPolicyConfigFromEnv(env);
+}
+
+export function evaluateMegaseekSprintAllowance(
+  input: Omit<ConditionalSprintGateInput, "sprintDisabled" | "sprintShadow"> & {
+    sprintDisabled?: boolean;
+    sprintShadow?: boolean;
+  },
+  env: Record<string, string | undefined> = process.env,
+) {
+  const cfg = sprintPolicyConfigFromEnv(env);
+  return evaluateConditionalSprintGate(
+    {
+      ...input,
+      sprintDisabled: input.sprintDisabled ?? cfg.sprintDisabled,
+      sprintShadow: input.sprintShadow ?? cfg.sprintShadow,
+    },
+    cfg,
+  );
+}
+
+export function forecastMegaseekCapacity(
+  input: Omit<SprintCapacityForecastInput, "slotSafetyHeadroomRatio"> & {
+    slotSafetyHeadroomRatio?: number;
+  },
+  env: Record<string, string | undefined> = process.env,
+) {
+  const cfg = sprintPolicyConfigFromEnv(env);
+  return forecastSprintCapacity({
+    ...input,
+    slotSafetyHeadroomRatio:
+      input.slotSafetyHeadroomRatio ?? cfg.slotSafetyHeadroomRatio,
+  });
+}
 
 export function megaseekBatchPolicy(
   env: Record<string, string | undefined> = process.env,

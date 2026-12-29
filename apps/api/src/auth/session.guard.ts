@@ -138,6 +138,7 @@ export class AccountSessionGuard implements CanActivate {
 
   private isProtected(path: string, method: string): boolean {
     if (path.startsWith("/collaboration")) return true;
+    if (path.startsWith("/content-guides/drafts")) return true;
     if (path.startsWith("/push/subscriptions")) return true;
     if (path === "/cart" || path.startsWith("/cart/")) {
       // GET /cart/share/... is handled as public above.

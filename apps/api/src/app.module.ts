@@ -18,6 +18,8 @@ import { AnalysisController } from "./analysis/analysis.controller.js";
 import { AnalysisService } from "./analysis/analysis.service.js";
 import { MarketIntelController } from "./market-intel/market-intel.controller.js";
 import { MarketIntelService } from "./market-intel/market-intel.service.js";
+import { ContentPublishingController } from "./market-intel/content-publishing.controller.js";
+import { ContentPublishingService } from "./market-intel/content-publishing.service.js";
 import { AiModule } from "./ai/ai.module.js";
 import { CartController } from "./cart/cart.controller.js";
 import { CartService } from "./cart/cart.service.js";
@@ -54,6 +56,7 @@ import { ResaleModule } from "./resale/resale.module.js";
     ImportsController,
     AnalysisController,
     MarketIntelController,
+    ContentPublishingController,
     CartController,
     ExchangeRateController,
     CollaborationController,
@@ -69,6 +72,7 @@ import { ResaleModule } from "./resale/resale.module.js";
     ImportsService,
     AnalysisService,
     MarketIntelService,
+    ContentPublishingService,
     CartService,
     ExchangeRateService,
     CollaborationService,

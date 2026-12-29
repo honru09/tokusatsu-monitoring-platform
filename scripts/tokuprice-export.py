@@ -163,20 +163,92 @@ def series_slug(series_key: str | None, franchise_key: str) -> tuple[str, str]:
 
 
 def is_push_allowed(argv: list[str] | None = None, environ: dict | None = None) -> bool:
-    """K11/K18 safety gate: disable actual git push by default unless explicitly opted in.
+    """K11/K18 safety gate: read-only export by default; never commits or pushes
+    unless explicitly opted in with a separate human external-push approval token.
 
-    Actual push requires ALL of:
-      1. No --no-push / --dry-run / --audit-only CLI flag
+    Actual git commit/push requires ALL of:
+      1. No --no-push / --dry-run / --audit-only / --read-only / --snapshot-only CLI flag
       2. AI_PUBLISH_DISABLED != 'true' (K07 publish kill switch)
       3. TOKUPRICE_EXPORT_ALLOW_PUSH == 'true'
+      4. Non-empty TOKUPRICE_EXPORT_APPROVAL_ID (K18 separate human external-push approval)
     """
     args = argv if argv is not None else sys.argv[1:]
     env_map = environ if environ is not None else os.environ
-    if any(flag in args for flag in ("--no-push", "--dry-run", "--audit-only")):
+    read_only_flags = ("--no-push", "--dry-run", "--audit-only", "--read-only", "--snapshot-only")
+    if any(flag in args for flag in read_only_flags):
         return False
     if str(env_map.get("AI_PUBLISH_DISABLED", "true")).strip().lower() == "true":
         return False
-    return str(env_map.get("TOKUPRICE_EXPORT_ALLOW_PUSH", "false")).strip().lower() == "true"
+    if str(env_map.get("TOKUPRICE_EXPORT_ALLOW_PUSH", "false")).strip().lower() != "true":
+        return False
+    approval_id = str(env_map.get("TOKUPRICE_EXPORT_APPROVAL_ID", "")).strip()
+    if not approval_id:
+        return False
+    return True
+
+
+def write_export_snapshot_readonly(export_payload: dict, out_path: Path) -> Path:
+    """K18 phase 1 (strictly read-only export boundary): writes snapshot JSON
+    without executing any git add/commit/push subprocess."""
+    if not out_path.parent.is_dir():
+        raise fail(f"checkout data dir missing: {out_path.parent}")
+    out_path.write_text(
+        json.dumps(export_payload, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    return out_path
+
+
+def publish_export_snapshot(
+    checkout_dir: Path,
+    argv: list[str] | None = None,
+    environ: dict | None = None,
+    git_runner=None,
+) -> dict:
+    """K18 phase 2 (controlled external push): strictly no-op when is_push_allowed
+    is False; never invokes git add/commit/push in read-only mode."""
+    if not is_push_allowed(argv=argv, environ=environ):
+        return {
+            "pushed": False,
+            "committed": False,
+            "reason": "read_only_or_missing_approval",
+        }
+
+    runner = git_runner or (
+        lambda args: subprocess.run(
+            ["git", "-C", str(checkout_dir), *args],
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+    )
+    status = runner(["status", "--porcelain", "--", "data/export.json"])
+    if status.returncode != 0:
+        raise fail(f"git status failed: {status.stderr.strip()[:300]}")
+    if status.stdout.strip() == "":
+        return {"pushed": False, "committed": False, "reason": "unchanged"}
+
+    env_map = environ if environ is not None else os.environ
+    approval_id = str(env_map.get("TOKUPRICE_EXPORT_APPROVAL_ID", "")).strip()
+    for args in (
+        ["add", "data/export.json"],
+        [
+            "commit",
+            "-m",
+            f"chore(data): approved sold price index export [{approval_id}]",
+        ],
+        ["push", "origin", "main"],
+    ):
+        proc = runner(args)
+        if proc.returncode != 0:
+            raise fail(
+                f"git {' '.join(args)} failed: {(proc.stderr or proc.stdout).strip()[:300]}"
+            )
+    return {
+        "pushed": True,
+        "committed": True,
+        "approvalId": approval_id,
+    }
 
 
 def classify_sold_evidence_tier(record: dict) -> dict:
@@ -547,32 +619,17 @@ def main() -> int:
     }
 
     out_path = CHECKOUT / "data" / "export.json"
-    if not out_path.parent.is_dir():
-        raise fail(f"checkout data dir missing: {out_path.parent}")
-    out_path.write_text(json.dumps(export, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_export_snapshot_readonly(export, out_path)
     print(f"[tokuprice-export] wrote {out_path} models={len(models)} sales90d={total_sales} rate={rate}")
 
-    if not is_push_allowed():
-        print("[tokuprice-export] push disabled (set TOKUPRICE_EXPORT_ALLOW_PUSH=true and AI_PUBLISH_DISABLED=false to enable)")
+    pub = publish_export_snapshot(CHECKOUT)
+    if not pub["pushed"]:
+        print(
+            "[tokuprice-export] read-only export complete; no commit/push "
+            f"(reason={pub['reason']})"
+        )
         return 0
-
-    def git(*args: str) -> subprocess.CompletedProcess:
-        return subprocess.run(["git", "-C", str(CHECKOUT), *args],
-                              capture_output=True, text=True, timeout=300)
-
-    status = git("status", "--porcelain", "--", "data/export.json")
-    if status.returncode != 0:
-        raise fail(f"git status failed: {status.stderr.strip()[:300]}")
-    if status.stdout.strip() == "":
-        print("[tokuprice-export] export.json unchanged, nothing to push")
-        return 0
-    for args in (["add", "data/export.json"],
-                 ["commit", "-m", "chore(data): automated daily sold price index export"],
-                 ["push", "origin", "main"]):
-        proc = git(*args)
-        if proc.returncode != 0:
-            raise fail(f"git {' '.join(args)} failed: {(proc.stderr or proc.stdout).strip()[:300]}")
-    print("[tokuprice-export] pushed to honru09/tokuprice main")
+    print(f"[tokuprice-export] pushed to honru09/tokuprice main (approval={pub['approvalId']})")
     return 0
 
 

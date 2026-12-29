@@ -4,6 +4,7 @@ import {
   Controller,
   ForbiddenException,
   Get,
+  Header,
   Headers,
   HttpCode,
   Optional,
@@ -44,7 +45,60 @@ export class AiController {
       this.gateway.resourceStatus(),
       this.filler ? this.filler.fillerStatus() : Promise.resolve(undefined),
     ]);
-    return filler ? { ...status, filler } : status;
+    if (!filler) return status;
+    // Re-forecast using live filler remaining inventory when available
+    if (
+      status.provider === "megaseek" &&
+      typeof this.gateway.sprintAndDashboardSnapshot === "function"
+    ) {
+      const enriched = await this.gateway.sprintAndDashboardSnapshot({
+        inventory: [
+          {
+            category: "title",
+            eligibleItems: filler.queues.backfill.remaining,
+            avgBatchSize: 30,
+            avgTokensPerRequest: 4_500,
+            avgServiceSeconds: 10,
+            whitelistedForLateBorrow: true,
+          },
+          {
+            category: "detail",
+            eligibleItems: filler.queues.deep_analysis.remaining,
+            avgBatchSize: 8,
+            avgTokensPerRequest: 9_600,
+            avgServiceSeconds: 20,
+            whitelistedForLateBorrow: true,
+          },
+          {
+            category: "match",
+            eligibleItems: filler.queues.duplicate_detection.remaining,
+            avgBatchSize: 6,
+            avgTokensPerRequest: 12_500,
+            avgServiceSeconds: 15,
+            whitelistedForLateBorrow: true,
+          },
+        ],
+      });
+      return {
+        ...status,
+        filler,
+        sprintForecast: enriched.sprintForecast ?? status.sprintForecast,
+        sprintGate: enriched.sprintGate ?? status.sprintGate,
+        dashboards: enriched.dashboards ?? status.dashboards,
+      };
+    }
+    return { ...status, filler };
+  }
+
+  @Get("dashboards")
+  async dashboards() {
+    return this.gateway.sprintAndDashboardSnapshot();
+  }
+
+  @Get("metrics")
+  @Header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+  async prometheusMetrics() {
+    return this.gateway.prometheusMetricsText();
   }
 
   @Get("baseline")
