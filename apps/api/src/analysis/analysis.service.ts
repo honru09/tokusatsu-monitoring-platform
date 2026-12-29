@@ -4,10 +4,20 @@ import { Prisma, SourceChannel, ToyType } from "@tokusatsu/db";
 import { Queue } from "bullmq";
 import { Redis } from "ioredis";
 import {
+  SIX_CHANNEL_PRICE_EVENT_SPEC,
+  classifyPriceAndSaleEvent,
+  compareOldVsNewSoldWindowBias,
   compareProcurementCandidates,
+  evaluateComparableMarket,
+  evaluateLocalResaleCostScenario,
+  extractStructuredProductFacts,
+  marketValuationSwitchesFromEnv,
+  priceEventAuditConfigFromEnv,
   procurementConfigFromEnv,
   procurementLogisticsEvidence,
   rankProcurementCandidates,
+  type ComparableObservation,
+  type PriceEventAuditRecord,
   type ProcurementAssessment,
   type ProcurementMissingFact,
 } from "@tokusatsu/shared";
@@ -42,7 +52,7 @@ import {
 import { activeMarketItemWhere } from "../items/active-market-scope.js";
 import { classifySellerSegment } from "../items/seller-segments.js";
 import { PrismaService } from "../prisma.service.js";
-import type { TranslateDto } from "./analysis.dto.js";
+import type { LocalCostScenarioDto, TranslateDto } from "./analysis.dto.js";
 
 const conditionWeight: Record<string, number> = {
   new_sealed: 5,
@@ -1516,5 +1526,330 @@ export class AnalysisService {
     }
 
     return { enqueued: true };
+  }
+
+  /**
+   * K11: Returns the audited six-channel status/price/date/shipping mapping
+   * and active K19 audit switches. Pure local read, zero AI egress.
+   */
+  channelPriceEventAuditSpec() {
+    return {
+      contractVersion: "k11-v1" as const,
+      switches: priceEventAuditConfigFromEnv(),
+      channels: SIX_CHANNEL_PRICE_EVENT_SPEC,
+    };
+  }
+
+  /**
+   * K10 + K11 + K12: Computes comparable Japan market history for one item,
+   * excluding self & relists, enforcing point-in-time asOf (anti-time-leakage),
+   * stratifying E1-E4 and condition/edition buckets, enforcing 0/4/5/9/10 sample
+   * boundaries, and reporting old-vs-new 30d/90d bias. Strictly local (0 AI calls).
+   */
+  async comparableMarket(
+    itemId: string,
+    options: {
+      asOf?: string;
+      requireSameCondition?: boolean;
+    } = {},
+  ) {
+    const switches = marketValuationSwitchesFromEnv();
+    if (!switches.enabled) {
+      return {
+        disabled: true as const,
+        reason: "MARKET_VALUATION_V2_ENABLED=false",
+      };
+    }
+
+    const item = await this.prisma.item.findUnique({
+      where: { id: itemId },
+      include: {
+        source: { select: { key: true, displayName: true } },
+      },
+    });
+    if (!item) {
+      throw new NotFoundException(`Item ${itemId} not found`);
+    }
+
+    const asOf = options.asOf ? new Date(options.asOf) : new Date();
+    const safeAsOf = Number.isFinite(asOf.getTime()) ? asOf : new Date();
+
+    const extractMeta = (row: {
+      titleRaw: string;
+      descriptionRaw?: string | null;
+      conditionRaw?: string | null;
+      shippingFee?: number | null;
+      imageCount?: number | null;
+      source?: { key?: string | null } | null;
+      extractionEvidence?: unknown;
+      sourceData?: unknown;
+    }) => {
+      const root =
+        row.extractionEvidence &&
+        typeof row.extractionEvidence === "object" &&
+        !Array.isArray(row.extractionEvidence)
+          ? (row.extractionEvidence as Record<string, unknown>)
+          : {};
+      const storedExt =
+        root.structuredExtraction &&
+        typeof root.structuredExtraction === "object"
+          ? (root.structuredExtraction as Record<string, unknown>)
+          : null;
+      const fallbackExt = storedExt
+        ? null
+        : extractStructuredProductFacts({
+            titleRaw: row.titleRaw,
+            descriptionRaw: row.descriptionRaw,
+            conditionRaw: row.conditionRaw,
+            shippingFee: row.shippingFee,
+            imageCount: row.imageCount,
+            sourceKey: row.source?.key ?? null,
+          });
+      const version =
+        (storedExt?.version as Record<string, unknown> | undefined) ??
+        fallbackExt?.version;
+      const lot =
+        (storedExt?.lot as Record<string, unknown> | undefined) ??
+        fallbackExt?.lot;
+      const excludeFromCompleteComps =
+        typeof storedExt?.excludeFromCompletePriceComps === "boolean"
+          ? storedExt.excludeFromCompletePriceComps
+          : (fallbackExt?.excludeFromCompletePriceComps ?? false);
+      const storedAudit =
+        root.__priceEventAudit &&
+        typeof root.__priceEventAudit === "object" &&
+        !Array.isArray(root.__priceEventAudit)
+          ? (root.__priceEventAudit as PriceEventAuditRecord)
+          : null;
+      return {
+        productLine:
+          typeof version?.productLine === "string" ? version.productLine : null,
+        releaseEdition:
+          typeof version?.releaseEdition === "string"
+            ? version.releaseEdition
+            : null,
+        saleStructure:
+          typeof lot?.saleStructure === "string"
+            ? (lot.saleStructure as "single" | "set_lot" | "select_one" | "unknown")
+            : "unknown",
+        excludeFromCompleteComps,
+        storedAudit,
+      };
+    };
+
+    const subjectMeta = extractMeta(item);
+    const peerRows = item.productId
+      ? await this.prisma.item.findMany({
+          where: {
+            productId: item.productId,
+            deletedAt: null,
+          },
+          include: {
+            source: { select: { key: true, displayName: true } },
+          },
+          orderBy: [{ detectedAt: "desc" }, { id: "asc" }],
+          take: 500,
+        })
+      : [];
+
+    const observations: ComparableObservation[] = peerRows.map((peer) => {
+      const meta = extractMeta(peer);
+      const sourceData =
+        peer.sourceData &&
+        typeof peer.sourceData === "object" &&
+        !Array.isArray(peer.sourceData)
+          ? (peer.sourceData as Record<string, unknown>)
+          : {};
+      const hints =
+        sourceData.priceEventHints &&
+        typeof sourceData.priceEventHints === "object" &&
+        !Array.isArray(sourceData.priceEventHints)
+          ? (sourceData.priceEventHints as Record<string, unknown>)
+          : {};
+      const audit =
+        meta.storedAudit ??
+        classifyPriceAndSaleEvent({
+          itemId: peer.id,
+          productId: peer.productId,
+          sourceKey: peer.source?.key ?? "unknown",
+          status: peer.status,
+          listingType: peer.listingType,
+          priceCurrent: peer.priceCurrent,
+          shippingFee: peer.shippingFee,
+          priceTotalEst: peer.priceTotalEst,
+          buyNowPrice:
+            typeof hints.buyNowPrice === "number" ? hints.buyNowPrice : null,
+          winningBidPrice:
+            typeof hints.winningBidPrice === "number"
+              ? hints.winningBidPrice
+              : null,
+          bidCount: peer.bidCount,
+          detectedAt: peer.detectedAt,
+          lastActiveAt: peer.status === "active" ? peer.lastSeenAt : null,
+          firstSoldAt:
+            peer.status === "sold" || peer.status === "ended"
+              ? (peer.archivedAt ?? peer.lastSeenAt)
+              : null,
+          explicitEventAt:
+            typeof hints.soldTimeIso === "string" ? hints.soldTimeIso : null,
+          auctionEndAt: peer.auctionEndAt,
+          shippingStatus:
+            typeof sourceData.shippingStatus === "string"
+              ? sourceData.shippingStatus
+              : null,
+          shippingText:
+            typeof sourceData.shippingText === "string"
+              ? sourceData.shippingText
+              : null,
+          statusSignal:
+            typeof hints.statusSignal === "string" ? hints.statusSignal : null,
+          withdrawnOrRelisted: hints.withdrawnOrStopped === true,
+          isLocalPickup:
+            peer.source?.key === "jimoty" ||
+            sourceData.shippingStatus === "local_pickup",
+        });
+
+      return {
+        id: peer.id,
+        productId: peer.productId,
+        sourceKey: peer.source?.key ?? "unknown",
+        sourceItemId: peer.sourceItemId,
+        titleRaw: peer.titleRaw,
+        priceCurrent: peer.priceCurrent,
+        shippingFee: peer.shippingFee,
+        conditionGrade: peer.conditionGrade,
+        productLine: meta.productLine,
+        releaseEdition: meta.releaseEdition,
+        saleStructure: meta.saleStructure,
+        excludeFromCompleteComps: meta.excludeFromCompleteComps,
+        audit,
+        extractionEvidence: peer.extractionEvidence,
+      };
+    });
+
+    const valuation = evaluateComparableMarket(
+      {
+        itemId: item.id,
+        productId: item.productId,
+        sourceKey: item.source?.key ?? "unknown",
+        sourceItemId: item.sourceItemId,
+        listingType: item.listingType,
+        priceCurrent: item.priceCurrent,
+        shippingFee: item.shippingFee,
+        productLine: subjectMeta.productLine,
+        releaseEdition: subjectMeta.releaseEdition,
+        conditionGrade: item.conditionGrade,
+        saleStructure: subjectMeta.saleStructure,
+        excludeFromCompleteComps: subjectMeta.excludeFromCompleteComps,
+        extractionEvidence: item.extractionEvidence,
+      },
+      observations,
+      {
+        asOf: safeAsOf,
+        requireSameCondition: options.requireSameCondition,
+        shadowOnly: switches.shadowMode,
+      },
+    );
+
+    const biasSamples = peerRows.map((peer, idx) => ({
+      id: peer.id,
+      productId: peer.productId ?? "",
+      status: peer.status,
+      needsReview: peer.needsReview,
+      priceTotalEst: peer.priceTotalEst,
+      detectedAt: peer.detectedAt,
+      audit: observations[idx]!.audit,
+    }));
+
+    return {
+      itemId: item.id,
+      productId: item.productId,
+      switches,
+      valuation,
+      windowBiasAudit: {
+        days30: compareOldVsNewSoldWindowBias(biasSamples, {
+          asOf: safeAsOf,
+          windowDays: 30,
+        }),
+        days90: compareOldVsNewSoldWindowBias(biasSamples, {
+          asOf: safeAsOf,
+          windowDays: 90,
+        }),
+      },
+    };
+  }
+
+  /**
+   * K12: Strictly local resale cost & joint stress scenario evaluation.
+   * Private inputs (target contribution, partner advance split, travel cost,
+   * reserve) NEVER leave the local service and NEVER call AiGatewayService.
+   */
+  async costScenario(itemId: string, body: LocalCostScenarioDto) {
+    const switches = marketValuationSwitchesFromEnv();
+    const item = await this.prisma.item.findUnique({
+      where: { id: itemId },
+      include: {
+        source: { select: { key: true } },
+      },
+    });
+    if (!item) {
+      throw new NotFoundException(`Item ${itemId} not found`);
+    }
+
+    const chinaSourceEnabled =
+      body.chinaSourceEnabled !== undefined
+        ? body.chinaSourceEnabled && switches.chinaSourceEnabled
+        : switches.chinaSourceEnabled;
+
+    const asOf = body.asOf ? new Date(body.asOf) : new Date();
+    const safeAsOf = Number.isFinite(asOf.getTime()) ? asOf : new Date();
+
+    let resolvedFx = body.exchangeRate ?? null;
+    if (
+      !resolvedFx &&
+      typeof this.prisma.exchangeRate?.findUnique === "function"
+    ) {
+      const storedRate = await this.prisma.exchangeRate.findUnique({
+        where: { pair: "JPY_CNY" },
+      });
+      if (storedRate) {
+        resolvedFx = {
+          pair: "JPY_CNY",
+          rate: Number(storedRate.rate),
+          fetchedAt: storedRate.fetchedAt.toISOString(),
+        };
+      }
+    }
+
+    const scenario = evaluateLocalResaleCostScenario({
+      chinaSourceEnabled,
+      chinaEvidenceTier: body.chinaEvidenceTier ?? "E2",
+      chinaReferencePriceCny: body.chinaReferencePriceCny ?? null,
+      chinaObservedAt: body.chinaObservedAt ?? null,
+      exchangeRate: resolvedFx,
+      platformFeeRate: body.platformFeeRate ?? null,
+      chinaFulfillmentCny: body.chinaFulfillmentCny ?? null,
+      japanItemPriceJpy: body.japanItemPriceJpy ?? item.priceCurrent,
+      japanPriceIncludesShipping: body.japanPriceIncludesShipping ?? false,
+      buyerJapanShippingJpy:
+        body.buyerJapanShippingJpy !== undefined
+          ? body.buyerJapanShippingJpy
+          : item.shippingFee,
+      pickupTravelCostJpy: body.pickupTravelCostJpy ?? null,
+      allocatedPackagingAndIntlShippingJpy:
+        body.allocatedPackagingAndIntlShippingJpy ?? null,
+      batchAllocation: body.batchAllocation ?? null,
+      taxesPaymentAndReturnReserveJpy:
+        body.taxesPaymentAndReturnReserveJpy ?? null,
+      adValoremItemCostRate: body.adValoremItemCostRate ?? null,
+      targetMinContributionJpy: body.targetMinContributionJpy ?? null,
+      asOf: safeAsOf,
+    });
+
+    return {
+      itemId: item.id,
+      switches,
+      scenario,
+    };
   }
 }

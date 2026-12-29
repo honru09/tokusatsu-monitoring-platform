@@ -312,3 +312,27 @@ export class ListPurchaseBundlesQuery {
   @IsOptional() @Type(() => Number) @IsInt() @Min(1) page = 1;
   @IsOptional() @Type(() => Number) @IsInt() @Min(1) @Max(100) limit = 30;
 }
+
+export class RejectNeighborDto {
+  @IsString() @Length(1, 128) rejectedTargetId!: string;
+  @IsIn(["product", "item"]) targetKind!: "product" | "item";
+  @IsOptional() @IsString() @Length(1, 120) actor?: string;
+  @IsOptional() @IsString() @MaxLength(500) reason?: string;
+}
+
+export class LinkPhysicalUnitDto {
+  @IsString() @Length(1, 128) linkedItemId!: string;
+  @IsOptional()
+  @IsIn(["relist", "cross_platform_same_unit"])
+  linkKind?: "relist" | "cross_platform_same_unit";
+  @IsOptional() @IsBoolean() shadowOnly?: boolean;
+  @IsOptional() @IsString() @Length(1, 120) actor?: string;
+  @IsOptional() @IsString() @MaxLength(500) reason?: string;
+}
+
+export class RevokePhysicalUnitLinkDto {
+  @IsString() @Length(1, 128) linkId!: string;
+  @IsString() @Length(1, 128) linkedItemId!: string;
+  @IsOptional() @IsString() @Length(1, 120) actor?: string;
+  @IsOptional() @IsString() @MaxLength(500) reason?: string;
+}

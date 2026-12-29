@@ -19,8 +19,14 @@ import {
   ToyType,
 } from "@tokusatsu/db";
 import {
+  buildPhysicalUnitClusterMap,
   classifyCollectibleSeries,
   classifyShfListing,
+  readSharedEntityLayering,
+  sharedEntityLayeringSwitches,
+  writeSharedEntityLayering,
+  type SharedEntityLayeringState,
+  type SharedPhysicalUnitLink,
 } from "@tokusatsu/shared";
 import { Queue } from "bullmq";
 import { Redis } from "ioredis";
@@ -42,11 +48,14 @@ import {
 } from "../finance/ledger-category.js";
 import type {
   CreatePurchaseBundleDto,
+  LinkPhysicalUnitDto,
   ListItemsQuery,
   ListPurchaseBundlesQuery,
   PurchaseDto,
   PurchaseBundleMemberDto,
   PurchasePricingMode,
+  RejectNeighborDto,
+  RevokePhysicalUnitLinkDto,
   UpdatePurchaseBundleDto,
   UpdateItemDto,
 } from "./items.dto.js";
@@ -3008,5 +3017,427 @@ export class ItemsService {
     const item = await this.prisma.item.findUnique({ where: { id } });
     if (!item) throw new NotFoundException("Item not found");
     return item;
+  }
+
+  /**
+   * K10: Returns two-layer entity state (same-product neighbors vs reversible
+   * physical-unit links) without physically deleting any Item row.
+   */
+  async getEntityLayering(id: string) {
+    const item = await this.ensureExists(id);
+    const switches = sharedEntityLayeringSwitches();
+    const state = readSharedEntityLayering(item.extractionEvidence);
+    const rejectedIds = new Set(
+      state.rejectedNeighbors.map((entry) => entry.rejectedTargetId),
+    );
+    const peers = item.productId
+      ? await this.prisma.item.findMany({
+          where: {
+            productId: item.productId,
+            id: { not: item.id },
+            deletedAt: null,
+          },
+          select: {
+            id: true,
+            titleRaw: true,
+            priceCurrent: true,
+            shippingFee: true,
+            conditionGrade: true,
+            status: true,
+            source: { select: { key: true, displayName: true } },
+            extractionEvidence: true,
+          },
+          orderBy: [{ lastSeenAt: "desc" }, { id: "asc" }],
+          take: 25,
+        })
+      : [];
+
+    const sameProductNeighbors = peers
+      .filter((peer) => !rejectedIds.has(peer.id))
+      .map((peer) => ({
+        id: peer.id,
+        titleRaw: peer.titleRaw,
+        sourceKey: peer.source?.key ?? "unknown",
+        sourceName: peer.source?.displayName ?? "unknown",
+        priceCurrent: peer.priceCurrent,
+        shippingFee: peer.shippingFee,
+        conditionGrade: peer.conditionGrade,
+        status: peer.status,
+      }));
+
+    return {
+      itemId: item.id,
+      productId: item.productId,
+      enabled: switches.enabled,
+      shadowMode: switches.shadowMode,
+      rejectedNeighbors: state.rejectedNeighbors,
+      physicalUnitLinks: state.physicalUnitLinks,
+      sameProductNeighbors,
+      lastRebuildAt: state.lastRebuildAt ?? null,
+      lastRebuildSummary: state.lastRebuildSummary ?? null,
+    };
+  }
+
+  /**
+   * K10: Records a neighbor rejection so future matching/review will not
+   * re-suggest or auto-merge this neighbor.
+   */
+  async rejectEntityNeighbor(id: string, body: RejectNeighborDto) {
+    const item = await this.ensureExists(id);
+    const actor = body.actor?.trim() || "operator";
+    const reason = body.reason?.trim() || "operator_rejected_neighbor";
+    const state = readSharedEntityLayering(item.extractionEvidence);
+    const exists = state.rejectedNeighbors.some(
+      (entry) =>
+        entry.rejectedTargetId === body.rejectedTargetId &&
+        entry.targetKind === body.targetKind,
+    );
+    const nextState: SharedEntityLayeringState = {
+      ...state,
+      rejectedNeighbors: exists
+        ? state.rejectedNeighbors
+        : [
+            ...state.rejectedNeighbors,
+            {
+              rejectedTargetId: body.rejectedTargetId,
+              targetKind: body.targetKind,
+              rejectedAt: new Date().toISOString(),
+              rejectedBy: actor,
+              reason,
+            },
+          ],
+    };
+
+    await this.prisma.item.update({
+      where: { id: item.id },
+      data: {
+        extractionEvidence: writeSharedEntityLayering(
+          item.extractionEvidence,
+          nextState,
+        ) as unknown as Prisma.InputJsonValue,
+        suspectedDuplicate: false,
+      },
+    });
+    if (typeof this.prisma.manualReview?.create === "function") {
+      await this.prisma.manualReview.create({
+        data: {
+          itemId: item.id,
+          actor,
+          reason: `k10_reject_neighbor:${body.targetKind}:${body.rejectedTargetId}`,
+          beforeData: {
+            rejectedNeighbors: state.rejectedNeighbors,
+          } as unknown as Prisma.InputJsonValue,
+          afterData: {
+            rejectedNeighbors: nextState.rejectedNeighbors,
+          } as unknown as Prisma.InputJsonValue,
+        },
+      });
+    }
+    return {
+      itemId: item.id,
+      rejectedTargetId: body.rejectedTargetId,
+      targetKind: body.targetKind,
+      rejectedCount: nextState.rejectedNeighbors.length,
+    };
+  }
+
+  /**
+   * K10: Creates a reversible cross-platform / relist physical-unit link.
+   * Shadow mode defaults on; original Item rows are never physically deleted.
+   */
+  async linkPhysicalUnit(id: string, body: LinkPhysicalUnitDto) {
+    if (id === body.linkedItemId) {
+      throw new BadRequestException("不能把商品关联到自身");
+    }
+    const switches = sharedEntityLayeringSwitches();
+    if (!switches.enabled) {
+      return { skipped: "entity_layering_disabled" as const };
+    }
+    const [primary, linked] = await Promise.all([
+      this.ensureExists(id),
+      this.ensureExists(body.linkedItemId),
+    ]);
+    const actor = body.actor?.trim() || "operator";
+    const shadowOnly =
+      body.shadowOnly !== undefined ? body.shadowOnly : switches.shadowMode;
+    const primaryState = readSharedEntityLayering(primary.extractionEvidence);
+    const linkedState = readSharedEntityLayering(linked.extractionEvidence);
+    const existingGroup = primaryState.physicalUnitLinks.find(
+      (link) => link.status === "active",
+    )?.groupId;
+    const link: SharedPhysicalUnitLink = {
+      linkId: randomUUID(),
+      groupId: existingGroup ?? `phys-${randomUUID().slice(0, 12)}`,
+      primaryItemId: primary.id,
+      linkedItemId: linked.id,
+      linkKind: body.linkKind ?? "cross_platform_same_unit",
+      status: "active",
+      reversible: true,
+      shadowOnly,
+      confidence: 0.9,
+      evidence: [body.reason?.trim() || "operator_linked_physical_unit"],
+      createdAt: new Date().toISOString(),
+      createdBy: actor,
+      revokedAt: null,
+      revokedBy: null,
+      revokeReason: null,
+    };
+
+    const nextPrimary: SharedEntityLayeringState = {
+      ...primaryState,
+      shadowOnly,
+      physicalUnitLinks: [...primaryState.physicalUnitLinks, link],
+    };
+    const nextLinked: SharedEntityLayeringState = {
+      ...linkedState,
+      shadowOnly,
+      physicalUnitLinks: [...linkedState.physicalUnitLinks, link],
+    };
+
+    await this.prisma.item.update({
+      where: { id: primary.id },
+      data: {
+        extractionEvidence: writeSharedEntityLayering(
+          primary.extractionEvidence,
+          nextPrimary,
+        ) as unknown as Prisma.InputJsonValue,
+      },
+    });
+    await this.prisma.item.update({
+      where: { id: linked.id },
+      data: {
+        extractionEvidence: writeSharedEntityLayering(
+          linked.extractionEvidence,
+          nextLinked,
+        ) as unknown as Prisma.InputJsonValue,
+        ...(!shadowOnly ? { suspectedDuplicate: true } : {}),
+      },
+    });
+
+    return {
+      link,
+      shadowOnly,
+      physicallyDeleted: false as const,
+    };
+  }
+
+  /**
+   * K10: Revokes a physical-unit link (never physically deletes history) and
+   * rebuilds independent price snapshots and alert/opportunity state.
+   */
+  async revokePhysicalUnitLink(id: string, body: RevokePhysicalUnitLinkDto) {
+    const [primary, linked] = await Promise.all([
+      this.ensureExists(id),
+      this.ensureExists(body.linkedItemId),
+    ]);
+    const actor = body.actor?.trim() || "operator";
+    const revokeReason = body.reason?.trim() || "operator_revoked_link";
+    const primaryState = readSharedEntityLayering(primary.extractionEvidence);
+    const linkedState = readSharedEntityLayering(linked.extractionEvidence);
+    const found =
+      primaryState.physicalUnitLinks.some((l) => l.linkId === body.linkId) ||
+      linkedState.physicalUnitLinks.some((l) => l.linkId === body.linkId);
+    if (!found) {
+      throw new NotFoundException("Physical unit link not found");
+    }
+
+    const revokedAt = new Date().toISOString();
+    const markRevoked = (links: SharedPhysicalUnitLink[]) =>
+      links.map((entry) =>
+        entry.linkId === body.linkId
+          ? {
+              ...entry,
+              status: "revoked" as const,
+              revokedAt,
+              revokedBy: actor,
+              revokeReason,
+            }
+          : entry,
+      );
+
+    const nextPrimaryLinks = markRevoked(primaryState.physicalUnitLinks);
+    const nextLinkedLinks = markRevoked(linkedState.physicalUnitLinks);
+    const affectedItemIds = [primary.id, linked.id];
+    const affectedProductIds = [
+      ...new Set(
+        [primary.productId, linked.productId].filter((pid): pid is string =>
+          Boolean(pid),
+        ),
+      ),
+    ];
+
+    const rebuiltPriceSamples: Array<{
+      productId: string;
+      independentUnitCount: number;
+      medianPriceJpy: number | null;
+    }> = [];
+
+    for (const productId of affectedProductIds) {
+      const rows = await this.prisma.item.findMany({
+        where: { productId, deletedAt: null },
+        select: {
+          id: true,
+          priceCurrent: true,
+          shippingFee: true,
+          priceTotalEst: true,
+          status: true,
+          extractionEvidence: true,
+        },
+      });
+      const overrideRows = rows.map((row) => ({
+        ...row,
+        extractionEvidence:
+          row.id === primary.id
+            ? writeSharedEntityLayering(row.extractionEvidence, {
+                ...primaryState,
+                physicalUnitLinks: nextPrimaryLinks,
+              })
+            : row.id === linked.id
+              ? writeSharedEntityLayering(row.extractionEvidence, {
+                  ...linkedState,
+                  physicalUnitLinks: nextLinkedLinks,
+                })
+              : row.extractionEvidence,
+      }));
+      const { clusterRootByItemId } = buildPhysicalUnitClusterMap(overrideRows);
+      const repByCluster = new Map<string, (typeof overrideRows)[number]>();
+      for (const row of overrideRows) {
+        const root = clusterRootByItemId.get(row.id) ?? row.id;
+        if (!repByCluster.has(root)) repByCluster.set(root, row);
+      }
+      const independent = [...repByCluster.values()];
+      const prices = independent
+        .map((r) =>
+          r.shippingFee != null ? r.priceCurrent + r.shippingFee : r.priceTotalEst,
+        )
+        .filter((v) => Number.isFinite(v) && v > 0)
+        .sort((a, b) => a - b);
+      const medianPriceJpy = prices.length
+        ? prices.length % 2 === 1
+          ? prices[Math.floor(prices.length / 2)]!
+          : Math.round(
+              (prices[prices.length / 2 - 1]! + prices[prices.length / 2]!) / 2,
+            )
+        : null;
+      rebuiltPriceSamples.push({
+        productId,
+        independentUnitCount: independent.length,
+        medianPriceJpy,
+      });
+
+      if (typeof this.prisma.marketSnapshot?.upsert === "function") {
+        const todayUtc = new Date();
+        todayUtc.setUTCHours(0, 0, 0, 0);
+        await this.prisma.marketSnapshot.upsert({
+          where: {
+            productId_windowDays_snapshotDate: {
+              productId,
+              windowDays: 30,
+              snapshotDate: todayUtc,
+            },
+          },
+          update: {
+            observedCount: independent.length,
+            soldCount: independent.filter((r) => r.status === "sold").length,
+            activeCount: independent.filter((r) => r.status === "active").length,
+            priceMin: prices.length ? prices[0]! : null,
+            priceMax: prices.length ? prices.at(-1)! : null,
+            priceMedian: medianPriceJpy,
+          },
+          create: {
+            productId,
+            windowDays: 30,
+            snapshotDate: todayUtc,
+            observedCount: independent.length,
+            soldCount: independent.filter((r) => r.status === "sold").length,
+            activeCount: independent.filter((r) => r.status === "active").length,
+            priceMin: prices.length ? prices[0]! : null,
+            priceMax: prices.length ? prices.at(-1)! : null,
+            priceMedian: medianPriceJpy,
+          },
+        });
+      }
+    }
+
+    if (typeof this.prisma.crossMarketOpportunity?.updateMany === "function") {
+      await this.prisma.crossMarketOpportunity.updateMany({
+        where: { japanItemId: { in: affectedItemIds } },
+        data: { status: "needs_facts", rejectionReason: null },
+      });
+    }
+
+    const rebuildSummary = {
+      trigger: `revoke_link:${body.linkId}`,
+      rebuiltProductIds: affectedProductIds,
+      independentPriceCount: rebuiltPriceSamples.reduce(
+        (sum, entry) => sum + entry.independentUnitCount,
+        0,
+      ),
+      alertsRebuiltForItemIds: affectedItemIds,
+    };
+
+    await this.prisma.item.update({
+      where: { id: primary.id },
+      data: {
+        extractionEvidence: writeSharedEntityLayering(
+          primary.extractionEvidence,
+          {
+            ...primaryState,
+            physicalUnitLinks: nextPrimaryLinks,
+            lastRebuildAt: revokedAt,
+            lastRebuildSummary: rebuildSummary,
+          },
+        ) as unknown as Prisma.InputJsonValue,
+      },
+    });
+    const linkedStillDup = nextLinkedLinks.some(
+      (entry) => entry.status === "active" && !entry.shadowOnly,
+    );
+    await this.prisma.item.update({
+      where: { id: linked.id },
+      data: {
+        extractionEvidence: writeSharedEntityLayering(
+          linked.extractionEvidence,
+          {
+            ...linkedState,
+            physicalUnitLinks: nextLinkedLinks,
+            lastRebuildAt: revokedAt,
+            lastRebuildSummary: rebuildSummary,
+          },
+        ) as unknown as Prisma.InputJsonValue,
+        suspectedDuplicate: linkedStillDup,
+      },
+    });
+    if (typeof this.prisma.reviewQueue?.updateMany === "function") {
+      await this.prisma.reviewQueue.updateMany({
+        where: { itemId: { in: affectedItemIds }, status: "pending" },
+        data: { status: "rejected", resolvedBy: actor, resolvedAt: new Date(revokedAt) },
+      });
+    }
+    if (typeof this.prisma.manualReview?.create === "function") {
+      await this.prisma.manualReview.create({
+        data: {
+          itemId: linked.id,
+          actor,
+          reason: `k10_revoke_physical_link:${body.linkId}:${revokeReason}`,
+          beforeData: {
+            physicalUnitLinks: linkedState.physicalUnitLinks,
+          } as unknown as Prisma.InputJsonValue,
+          afterData: {
+            physicalUnitLinks: nextLinkedLinks,
+            rebuildSummary,
+          } as unknown as Prisma.InputJsonValue,
+        },
+      });
+    }
+
+    return {
+      revokedLinkId: body.linkId,
+      affectedItemIds,
+      rebuiltProductIds: affectedProductIds,
+      rebuiltPriceSamples,
+      alertsRebuiltForItemIds: affectedItemIds,
+      physicallyDeleted: false as const,
+    };
   }
 }

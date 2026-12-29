@@ -194,6 +194,18 @@ export function parseMercariSearchResponse(
         imageUrls,
         sourceData: {
           ...value,
+          shippingStatus:
+            String(value.shippingPayerId) === "2"
+              ? "free"
+              : String(value.shippingPayerId) === "1"
+                ? "cod"
+                : "unknown",
+          priceEventHints: {
+            statusSignal: rowStatus,
+            withdrawnOrStopped: /STOP/i.test(rowStatus),
+            hasExactSoldTime: false,
+            shippingPayerId: String(value.shippingPayerId ?? ""),
+          },
           sellerProfileUrl: sellerId
             ? `https://jp.mercari.com/user/profile/${sellerId}`
             : undefined,

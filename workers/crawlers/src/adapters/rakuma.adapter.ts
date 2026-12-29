@@ -300,6 +300,15 @@ export function parseRakumaDetailHtml(
       sellerProfileUrl,
       sellerTypeText,
       reviewText,
+      priceEventHints: {
+        statusSignal: explicitTerminal
+          ? "rakuma_explicit_sold"
+          : availability.includes("instock")
+            ? "rakuma_in_stock"
+            : "rakuma_ambiguous_non_instock",
+        hasExactSoldTime: false,
+        shippingStatus: shipping.status,
+      },
       bodyText: bodyText.slice(0, 20_000),
     },
     status,

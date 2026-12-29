@@ -182,6 +182,16 @@ export function parseSurugayaSearchHtml(
         shippingText,
         commerceFeeText: feeText,
         marketplace,
+        priceEventHints: {
+          statusSignal:
+            surugayaCardStatus($, card) === "sold"
+              ? "surugaya_store_stockout"
+              : "surugaya_catalogue_active",
+          hasExactSoldTime: false,
+          hasListedAt: false,
+          shippingStatus:
+            shippingFee === 0 ? "free" : shippingText ? "calculated" : "unknown",
+        },
         bodyText: cardText.slice(0, 20_000),
       },
       sellerData: {

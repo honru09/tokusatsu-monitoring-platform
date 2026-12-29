@@ -9,3 +9,6 @@ export * from "./shf.js";
 export * from "./collectible-series.js";
 export * from "./ai-batcher.js";
 export * from "./product-extraction.js";
+export * from "./entity-layering-state.js";
+export * from "./price-event-audit.js";
+export * from "./market-valuation.js";

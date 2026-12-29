@@ -332,6 +332,27 @@ export function parseYahooAuctionDetailHtml(
     parsedBidCount != null && parsedBidCount >= 0 && parsedBidCount <= 2_000_000
       ? parsedBidCount
       : undefined;
+  const buyNowMatch = bodyText.match(
+    /(?:即決(?:価格)?|buy\s*now)[^\d¥￥]{0,16}(?:¥|￥)?\s*(\d{1,3}(?:,\d{3})+|\d{1,9})\s*円?/i,
+  );
+  const buyNowPrice = buyNowMatch ? yen(buyNowMatch[1]) : undefined;
+  const startPriceMatch = bodyText.match(
+    /(?:開始(?:価格|日時前の価格)?)[^\d¥￥]{0,16}(?:¥|￥)?\s*(\d{1,3}(?:,\d{3})+|\d{1,9})\s*円?/i,
+  );
+  const startPrice = startPriceMatch ? yen(startPriceMatch[1]) : undefined;
+  const wonMatch = /落札(?:価格|されました|金額)/u.test(bodyText);
+  const winningBidPrice =
+    status === "ended" && (wonMatch || (bidCount != null && bidCount >= 1))
+      ? priceCurrent
+      : undefined;
+  const statusSignal =
+    status === "ended"
+      ? winningBidPrice != null
+        ? "yahoo_auction_won"
+        : "yahoo_auction_ended_no_bids"
+      : status === "active"
+        ? "yahoo_auction_active"
+        : "unknown";
   const embeddedSeller = publicYahooSeller(html);
   const sellerAnchor = $(
     '[data-testid*="seller"], [class*="Seller"], a[href*="/seller/"], a[href*="/user/"]',
@@ -400,6 +421,18 @@ export function parseYahooAuctionDetailHtml(
       locationText,
       bidText,
       conditionText: conditionRaw,
+      priceEventHints: {
+        statusSignal,
+        buyNowPrice: buyNowPrice ?? null,
+        startPrice: startPrice ?? null,
+        winningBidPrice: winningBidPrice ?? null,
+        hasExactSoldTime: Boolean(winningBidPrice != null && safeAuctionEndAt),
+        soldTimeIso:
+          winningBidPrice != null && safeAuctionEndAt
+            ? safeAuctionEndAt.toISOString()
+            : null,
+        shippingStatus: shipping.status,
+      },
       // Preserve the complete public page text for later AI translation and
       // seller analysis; normalized columns remain the fast query surface.
       bodyText: bodyText.slice(0, 20_000),
