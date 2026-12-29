@@ -214,3 +214,149 @@ export class UpdateShareRoundItemDto {
   @Min(1)
   targetPriceYen?: number | null;
 }
+
+export class ClaimDecisionCardDto {
+  @IsString()
+  accountId!: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(30_000)
+  leaseMs?: number;
+}
+
+export class RevokeDecisionClaimDto {
+  @IsString()
+  accountId!: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(300)
+  reason?: string;
+
+  @IsOptional()
+  @IsBoolean()
+  returnToNeedsFacts?: boolean;
+}
+
+export class DecisionCardStatusDto {
+  @IsString()
+  accountId!: string;
+
+  @IsString()
+  @IsIn(["unreviewed", "needs_facts", "skipped", "handled"])
+  status!: "unreviewed" | "needs_facts" | "skipped" | "handled";
+}
+
+export class DecisionCardFeedbackDto {
+  @IsString()
+  accountId!: string;
+
+  @IsString()
+  @IsIn([
+    "wrong_ip",
+    "wrong_version",
+    "parts_as_complete",
+    "wrong_shipping",
+    "wrong_quantity",
+    "wrong_merge",
+    "inactive_listing",
+    "insufficient_comps",
+    "missed_opportunity",
+    "no_need_to_buy",
+  ])
+  code!: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  field?: string;
+
+  @IsOptional()
+  oldValue?: unknown;
+
+  @IsOptional()
+  newValue?: unknown;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(400)
+  evidenceSnippet?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  note?: string;
+}
+
+export class DecisionCardInquiryDraftDto {
+  @IsString()
+  accountId!: string;
+
+  @IsOptional()
+  @IsBoolean()
+  includeCombineShipping?: boolean;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  localTargetPriceYen?: number | null;
+}
+
+export class SavePrivateCostOverlayDto {
+  @IsString()
+  accountId!: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  targetContributionJpy?: number | null;
+
+  @IsOptional()
+  @Type(() => Number)
+  partnerAdvanceRatio?: number | null;
+
+  @IsOptional()
+  @Type(() => Number)
+  chinaPlatformFeeRate?: number | null;
+
+  @IsOptional()
+  @Type(() => Number)
+  chinaFulfillmentCny?: number | null;
+
+  @IsOptional()
+  @Type(() => Number)
+  internationalShippingJpy?: number | null;
+
+  @IsOptional()
+  @Type(() => Number)
+  pickupTravelJpy?: number | null;
+
+  @IsOptional()
+  @Type(() => Number)
+  packagingJpy?: number | null;
+
+  @IsOptional()
+  @Type(() => Number)
+  taxAndReserveJpy?: number | null;
+}
+
+export class EvaluateDecisionAlertsDto {
+  @IsString()
+  accountId!: string;
+
+  @IsOptional()
+  @IsString()
+  asOf?: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  dailyLimit?: number;
+
+  @IsOptional()
+  @IsBoolean()
+  commitSent?: boolean;
+}

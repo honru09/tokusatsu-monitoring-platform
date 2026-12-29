@@ -1852,4 +1852,260 @@ export class AnalysisService {
       scenario,
     };
   }
+
+  /**
+   * K14: Ground-truth dataset & experiment evaluation report.
+   * Strictly local — ZERO MegaSeek / external AI calls.
+   */
+  async truthEvaluationReport(options: {
+    asOf?: string;
+    isolateByProductModel?: boolean;
+  } = {}) {
+    const {
+      assertFrozenSetIsolation,
+      computeHumanMinutesMetrics,
+      computeOneSidedBinomialLowerBound,
+      consolidateTruthLabelsByPhysicalCluster,
+      evaluateProcurementBatchRealization,
+      partitionTruthSetByPhysicalCluster,
+      reconstructAndEvaluateCandidatePool,
+      resolvePhysicalUnitGroupId,
+      truthEvaluationSwitchesFromEnv,
+    } = await import("@tokusatsu/shared");
+
+    const switches = truthEvaluationSwitchesFromEnv();
+    const asOf = options.asOf ? new Date(options.asOf) : new Date();
+    const safeAsOf = Number.isFinite(asOf.getTime()) ? asOf : new Date();
+
+    const reviews = await this.prisma.manualReview.findMany({
+      where: { createdAt: { lte: safeAsOf } },
+      include: {
+        item: {
+          select: {
+            id: true,
+            productId: true,
+            extractionEvidence: true,
+            source: { select: { key: true } },
+          },
+        },
+      },
+      orderBy: { createdAt: "asc" },
+      take: 2000,
+    });
+
+    const rawLabels = reviews.map((rev) => {
+      const before =
+        rev.beforeData && typeof rev.beforeData === "object"
+          ? (rev.beforeData as Record<string, unknown>)
+          : {};
+      const after =
+        rev.afterData && typeof rev.afterData === "object"
+          ? (rev.afterData as Record<string, unknown>)
+          : {};
+      return {
+        labelId: rev.id,
+        itemId: rev.itemId,
+        physicalUnitGroupId: resolvePhysicalUnitGroupId(
+          rev.itemId,
+          rev.item?.extractionEvidence,
+        ),
+        productModelKey: rev.item?.productId ?? null,
+        sourceKey: rev.item?.source?.key ?? "unknown",
+        field:
+          typeof before.field === "string"
+            ? before.field
+            : typeof after.field === "string"
+              ? after.field
+              : "general",
+        predictedValue: before.value != null ? String(before.value) : null,
+        groundTruthValue: after.value != null ? String(after.value) : null,
+        annotatorId: rev.actor,
+        labeledAt: new Date(rev.createdAt).toISOString(),
+      };
+    });
+
+    const consolidated = consolidateTruthLabelsByPhysicalCluster(rawLabels);
+    const partition = partitionTruthSetByPhysicalCluster(
+      consolidated.consolidated,
+      { isolateByProductModel: Boolean(options.isolateByProductModel) },
+    );
+    const frozenIds = new Set(
+      partition.frozen.map((r) => r.physicalUnitGroupId),
+    );
+    const isolation = assertFrozenSetIsolation({
+      frozenClusterIds: frozenIds,
+      tuningOrTrainingClusterIds: [...partition.dev, ...partition.val].map(
+        (r) => r.physicalUnitGroupId,
+      ),
+    });
+
+    const fields = [...new Set(consolidated.consolidated.map((r) => r.field))].sort();
+    const fieldConfidenceBounds =
+      fields.length > 0
+        ? fields.map((field) => {
+            const rows = partition.frozen.filter(
+              (r) => r.field === field && r.isCorrect !== null,
+            );
+            return computeOneSidedBinomialLowerBound({
+              field,
+              successes: rows.filter((r) => r.isCorrect === true).length,
+              trials: rows.length,
+              confidenceLevel: switches.confidenceLevel,
+              targetThreshold:
+                field === "auto_link"
+                  ? switches.autoLinkPrecisionTarget
+                  : switches.defaultPrecisionTarget,
+            });
+          })
+        : [
+            computeOneSidedBinomialLowerBound({
+              field: "version",
+              successes: 0,
+              trials: 0,
+              confidenceLevel: switches.confidenceLevel,
+              targetThreshold: switches.defaultPrecisionTarget,
+            }),
+          ];
+
+    const poolItems = await this.prisma.item.findMany({
+      where: { detectedAt: { lte: safeAsOf }, deletedAt: null },
+      select: {
+        id: true,
+        detectedAt: true,
+        ignored: true,
+        confidence: true,
+        extractionEvidence: true,
+        source: { select: { key: true } },
+      },
+      orderBy: { detectedAt: "desc" },
+      take: 500,
+    });
+    const candidatePool = reconstructAndEvaluateCandidatePool(
+      poolItems.map((it, idx) => ({
+        itemId: it.id,
+        physicalUnitGroupId: resolvePhysicalUnitGroupId(
+          it.id,
+          it.extractionEvidence,
+        ),
+        sourceKey: it.source?.key ?? "unknown",
+        detectedAt: new Date(it.detectedAt).toISOString(),
+        score: typeof it.confidence === "number" ? it.confidence * 100 : null,
+        poolDisposition: it.ignored
+          ? "rejected_by_filter"
+          : idx < 20
+            ? "shown_top_k"
+            : "below_cutoff",
+        samplingProbability: idx < 20 ? 1 : 0.2,
+        audited: false,
+        humanConfirmedGood: null,
+      })),
+      safeAsOf,
+    );
+
+    const orders = await this.prisma.inventoryOrder.findMany({
+      where: { purchasedAt: { lte: safeAsOf } },
+      take: 500,
+    });
+    const batches = orders.map((o) => ({
+      batchId: o.id,
+      sourceKey: o.platform ?? "unknown",
+      purchasedAt: new Date(o.purchasedAt ?? o.createdAt).toISOString(),
+      purchaseCostJpy: o.purchaseCost,
+      initialQuantity: o.initialQuantity,
+      soldQuantity: o.soldQuantity,
+      remainingQuantity: o.remainingQuantity,
+      realizedSalesJpy: o.soldQuantity > 0 ? o.totalSales : 0,
+    }));
+
+    return {
+      contractVersion: "k14-v1" as const,
+      asOf: safeAsOf.toISOString(),
+      switches,
+      labelConsolidation: {
+        totalRawLabels: consolidated.totalRawLabels,
+        effectiveClusterFieldUnits: consolidated.consolidated.length,
+        duplicateLabelsCollapsed: consolidated.duplicateLabelsCollapsed,
+        duplicateListingsCollapsed: consolidated.duplicateListingsCollapsed,
+        disputedCount: consolidated.disputedCount,
+        dualAnnotatedCount: consolidated.dualAnnotatedCount,
+        dualAgreementRate: consolidated.dualAgreementRate,
+      },
+      partition: {
+        devCount: partition.dev.length,
+        valCount: partition.val.length,
+        frozenCount: partition.frozen.length,
+        physicalClusterLeakCount: partition.physicalClusterLeakCount,
+        sameModelOverlapCount: partition.sameModelOverlapCount,
+        isolatedByProductModel: partition.isolatedByProductModel,
+        frozenIsolationVerified: isolation.isolated,
+      },
+      fieldConfidenceBounds,
+      candidatePool,
+      humanMinutes: computeHumanMinutesMetrics({
+        confirmedIndependentUnits: consolidated.consolidated.filter(
+          (r) => r.status !== "disputed",
+        ).length,
+        activeReviewMinutes: Math.round(rawLabels.length * 0.75 * 100) / 100,
+        correctionMinutes: 0,
+        maintenanceMinutes: 0,
+        baselineMinutesForSameVolume: Math.round(rawLabels.length * 1.1 * 100) / 100,
+        itemsAuditedCount: rawLabels.length,
+      }),
+      batchRealization: {
+        days30: evaluateProcurementBatchRealization(batches, {
+          windowDays: 30,
+          asOf: safeAsOf,
+        }),
+        days60: evaluateProcurementBatchRealization(batches, {
+          windowDays: 60,
+          asOf: safeAsOf,
+        }),
+        days90: evaluateProcurementBatchRealization(batches, {
+          windowDays: 90,
+          asOf: safeAsOf,
+        }),
+      },
+    };
+  }
+
+  /**
+   * K14: Blind A/B Top-20 evaluation packet creation & scoring.
+   */
+  async blindTopKEvaluation(body: {
+    packetId: string;
+    asOf?: string;
+    board: "japan_value" | "resale_candidate";
+    targetTopK?: number;
+    baselineTopK: Array<{
+      itemId: string;
+      physicalUnitGroupId: string;
+      titleRaw: string;
+      rank: number;
+      board: "japan_value" | "resale_candidate";
+    }>;
+    challengerTopK: Array<{
+      itemId: string;
+      physicalUnitGroupId: string;
+      titleRaw: string;
+      rank: number;
+      board: "japan_value" | "resale_candidate";
+    }>;
+    grades?: Record<string, "approved" | "rejected" | "unreviewed">;
+  }) {
+    const { createBlindEvalPacket, scoreBlindEvalPacket } = await import(
+      "@tokusatsu/shared"
+    );
+    const packet = createBlindEvalPacket({
+      packetId: body.packetId,
+      asOf: body.asOf ?? new Date().toISOString(),
+      board: body.board,
+      targetTopK: body.targetTopK,
+      baselineTopK: body.baselineTopK,
+      challengerTopK: body.challengerTopK,
+    });
+    const scored = body.grades
+      ? scoreBlindEvalPacket(packet, body.grades)
+      : null;
+    return { packet, scored };
+  }
 }

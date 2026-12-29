@@ -656,3 +656,5 @@ export function lookupBilingualCatalog(
     return right.matchedAlias.length - left.matchedAlias.length;
   });
 }
+
+export * from "./rule-experiments.js";

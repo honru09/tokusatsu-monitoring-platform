@@ -1,5 +1,19 @@
-import { Injectable } from "@nestjs/common";
+import { Injectable, NotFoundException } from "@nestjs/common";
 import { ConditionGrade, ListingType, Prisma, ToyType } from "@tokusatsu/db";
+import {
+  applyLiveAndShadowRules,
+  approveRuleForCanary,
+  diagnoseCrawlerSourcesLocally,
+  evaluateCandidateRuleOffline,
+  evaluateCanaryAndAutoRollback,
+  generateCandidateRuleProposalsLocally,
+  revokeRuleManually,
+  ruleExperimentSwitchesFromEnv,
+  type DeclarativeCandidateRule,
+  type LocalErrorCaseInput,
+  type OfflineChallengeSample,
+  type SourceCrawlTelemetryInput,
+} from "@tokusatsu/shared";
 import { PrismaService } from "../prisma.service.js";
 import {
   JIANLOU_ULTRA_LOW_PRICE_MAX_JPY,
@@ -82,6 +96,8 @@ function groupedCount(entry: {
 
 @Injectable()
 export class MonitoringService {
+  private readonly ruleRegistry = new Map<string, DeclarativeCandidateRule>();
+
   constructor(private readonly prisma: PrismaService) {}
 
   async overview() {
@@ -458,5 +474,221 @@ export class MonitoringService {
       },
       recent,
     };
+  }
+
+  /**
+   * K15: Strictly local crawler failure attribution & diagnostics (0 MegaSeek calls).
+   */
+  async localCrawlerDiagnostics() {
+    const now = new Date();
+    const since = new Date(now.getTime() - DAY_MS);
+    const [sources, jobs] = await Promise.all([
+      this.prisma.source.findMany({
+        select: {
+          id: true,
+          key: true,
+          displayName: true,
+          enabled: true,
+          circuitOpenAt: true,
+          failureCount: true,
+        },
+        orderBy: { displayName: "asc" },
+      }),
+      this.prisma.crawlJob.findMany({
+        where: { createdAt: { gte: since } },
+        orderBy: { createdAt: "desc" },
+        take: 500,
+      }),
+    ]);
+
+    const jobsBySourceId = new Map<string, typeof jobs>();
+    for (const job of jobs) {
+      if (!job.sourceId) continue;
+      const list = jobsBySourceId.get(job.sourceId) ?? [];
+      list.push(job);
+      jobsBySourceId.set(job.sourceId, list);
+    }
+
+    const telemetry: SourceCrawlTelemetryInput[] = sources.map((source) => {
+      const sJobs = jobsBySourceId.get(source.id) ?? [];
+      let failedJobs = 0;
+      let http200Count = 0;
+      let http403Or429Count = 0;
+      let http5xxOrTimeoutCount = 0;
+      let parseFailureCount = 0;
+      let candidatesFetched = 0;
+      let fieldMissingSum = 0;
+      let fieldMissingCount = 0;
+      let baselineFieldMissingSum = 0;
+
+      for (const job of sJobs) {
+        const m = (job.metrics ?? {}) as Record<string, unknown>;
+        const err = (job.errorText ?? "").toLowerCase();
+        if (job.status === "failed") {
+          failedJobs += 1;
+          if (
+            err.includes("403") ||
+            err.includes("429") ||
+            err.includes("captcha") ||
+            err.includes("rate limit")
+          ) {
+            http403Or429Count += 1;
+          } else {
+            http5xxOrTimeoutCount += 1;
+          }
+        } else {
+          http200Count += 1;
+        }
+        if (typeof m.candidates === "number") candidatesFetched += m.candidates;
+        if (typeof m.detailFailed === "number") parseFailureCount += m.detailFailed;
+        if (typeof m.fieldMissingRate === "number") {
+          fieldMissingSum += m.fieldMissingRate;
+          fieldMissingCount += 1;
+        }
+        if (typeof m.baselineFieldMissingRate === "number") {
+          baselineFieldMissingSum += m.baselineFieldMissingRate;
+        }
+      }
+
+      return {
+        sourceKey: source.key,
+        displayName: sourceLabels[source.key] ?? source.displayName,
+        enabled: source.enabled,
+        totalJobs: sJobs.length,
+        failedJobs,
+        http200Count,
+        http403Or429Count,
+        http5xxOrTimeoutCount,
+        parseFailureCount,
+        fieldMissingRate:
+          fieldMissingCount > 0 ? fieldMissingSum / fieldMissingCount : 0,
+        baselineFieldMissingRate:
+          fieldMissingCount > 0
+            ? baselineFieldMissingSum / fieldMissingCount
+            : 0,
+        candidatesFetched,
+        baselineCandidatesFetched: Math.max(candidatesFetched, 1),
+      };
+    });
+
+    return diagnoseCrawlerSourcesLocally(telemetry, now);
+  }
+
+  /** K15: Pause or resume an individual crawler source without touching peers. */
+  async setSourcePaused(
+    sourceKey: string,
+    paused: boolean,
+    actor: string,
+    reason: string,
+  ) {
+    const now = new Date();
+    const source = await this.prisma.source.findUnique({
+      where: { key: sourceKey },
+    });
+    if (!source) {
+      throw new NotFoundException(`Unknown crawler source: ${sourceKey}`);
+    }
+    await this.prisma.source.update({
+      where: { key: sourceKey },
+      data: {
+        enabled: !paused,
+        circuitOpenAt: paused ? now : null,
+      },
+    });
+    return {
+      sourceKey,
+      enabled: !paused,
+      pausedAt: paused ? now.toISOString() : null,
+      actor,
+      reason,
+    };
+  }
+
+  /** K15: List all local rule experiments, counter-examples, diffs, and revocations. */
+  listRuleExperiments() {
+    const switches = ruleExperimentSwitchesFromEnv();
+    return {
+      switches,
+      megaseekCalls: 0,
+      autoMergeMainAllowed: false,
+      rules: [...this.ruleRegistry.values()],
+    };
+  }
+
+  /** K15: Propose & offline-evaluate rules 100% locally (0 MegaSeek calls). */
+  proposeAndEvaluateRules(body: {
+    errorCases: LocalErrorCaseInput[];
+    evalSamples?: OfflineChallengeSample[];
+  }) {
+    const proposals = generateCandidateRuleProposalsLocally({
+      errorCases: body.errorCases,
+    });
+    const evaluated = proposals.map((rule) =>
+      body.evalSamples && body.evalSamples.length > 0
+        ? evaluateCandidateRuleOffline({
+            rule,
+            samples: body.evalSamples,
+            splitToUse: "val",
+          })
+        : rule,
+    );
+    for (const rule of evaluated) {
+      this.ruleRegistry.set(rule.ruleId, rule);
+    }
+    return {
+      megaseekCalls: 0,
+      autoMergeMainAllowed: false,
+      rules: evaluated,
+    };
+  }
+
+  /** K15: Human approval gate — starts at 5% canary. */
+  approveRuleExperiment(ruleId: string, approvedBy: string) {
+    const existing = this.ruleRegistry.get(ruleId);
+    if (!existing) throw new NotFoundException(`Rule ${ruleId} not found`);
+    const approved = approveRuleForCanary(existing, { approvedBy });
+    this.ruleRegistry.set(ruleId, approved);
+    return approved;
+  }
+
+  /** K15: Live canary check with automatic regression rollback. */
+  checkRuleCanary(
+    ruleId: string,
+    liveMetrics: {
+      sampleCount: number;
+      falsePositiveRate: number;
+      counterExampleHits: number;
+      unknownRateSpike: number;
+    },
+  ) {
+    const existing = this.ruleRegistry.get(ruleId);
+    if (!existing) throw new NotFoundException(`Rule ${ruleId} not found`);
+    const result = evaluateCanaryAndAutoRollback(existing, liveMetrics);
+    this.ruleRegistry.set(ruleId, result.rule);
+    return result;
+  }
+
+  /** K15: Manual instant revocation with audit trail. */
+  revokeRuleExperiment(ruleId: string, revokedBy: string, reason: string) {
+    const existing = this.ruleRegistry.get(ruleId);
+    if (!existing) throw new NotFoundException(`Rule ${ruleId} not found`);
+    const revoked = revokeRuleManually(existing, { revokedBy, reason });
+    this.ruleRegistry.set(ruleId, revoked);
+    return revoked;
+  }
+
+  /** K15: Evaluate live vs shadow rules (unapproved rules NEVER affect live). */
+  evaluateRulesForItem(
+    item: { itemId: string; sourceKey: string; text: string },
+    shadowOverride?: boolean,
+  ) {
+    const switches = ruleExperimentSwitchesFromEnv();
+    return applyLiveAndShadowRules(
+      item,
+      [...this.ruleRegistry.values()],
+      shadowOverride !== undefined
+        ? { ...switches, shadowMode: shadowOverride }
+        : switches,
+    );
   }
 }
