@@ -22,7 +22,9 @@ import {
   extractStructuredProductFacts,
   isExcludedNormalizedItem,
   manufacturers,
+  mergePriceEventTimeline,
   planUnifiedBatches,
+  priceEventAuditConfigFromEnv,
   procurementCategories,
   procurementCompactness,
   procurementConfigFromEnv,
@@ -40,6 +42,7 @@ import type {
   ListingType,
   Manufacturer,
   NormalizedItem,
+  PriceEventAuditRecord,
   ProcurementAssessment,
   SearchQuery,
   SearchResult,
@@ -199,6 +202,122 @@ export function extractItemStructuredRiskEvidence(item: {
   });
   return {
     ...extracted,
+    shadowOnly: config.shadowMode,
+  };
+}
+
+/**
+ * K11 helper: builds or merges the E1-E4 price & sold-event audit record on
+ * status refresh, separating observedAt / lastActiveAt / firstSoldAt / eventTime
+ * while preserving unknown fields and respecting the K19 shadow switch.
+ */
+export function buildStatusRefreshPriceEventAudit(input: {
+  adapterKey: string;
+  current: {
+    detectedAt?: Date | null;
+    lastSeenAt?: Date | null;
+    priceCurrent: number;
+    shippingFee?: number | null;
+    priceTotalEst: number;
+    listingType?: string | null;
+    auctionEndAt?: Date | null;
+    bidCount?: number | null;
+    status: string;
+    sourceData?: unknown;
+    extractionEvidence?: unknown;
+  };
+  update?: {
+    status: string;
+    listingType?: string | null;
+    priceCurrent?: number | null;
+    shippingFee?: number | null;
+    auctionEndAt?: Date | null;
+    bidCount?: number | null;
+  } | null;
+  scrapeFailed?: boolean;
+  scrapeErrorCode?: string | null;
+  checkedAt?: Date;
+}) {
+  const config = priceEventAuditConfigFromEnv();
+  if (!config.enabled) return null;
+  const checkedAt = input.checkedAt ?? new Date();
+  const prevRoot =
+    input.current.extractionEvidence &&
+    typeof input.current.extractionEvidence === "object" &&
+    !Array.isArray(input.current.extractionEvidence)
+      ? (input.current.extractionEvidence as Record<string, unknown>)
+      : {};
+  const previous =
+    prevRoot.__priceEventAudit &&
+    typeof prevRoot.__priceEventAudit === "object" &&
+    !Array.isArray(prevRoot.__priceEventAudit)
+      ? (prevRoot.__priceEventAudit as Partial<PriceEventAuditRecord>)
+      : undefined;
+  const sourceData =
+    input.current.sourceData &&
+    typeof input.current.sourceData === "object" &&
+    !Array.isArray(input.current.sourceData)
+      ? (input.current.sourceData as Record<string, unknown>)
+      : {};
+  const hints =
+    sourceData.priceEventHints &&
+    typeof sourceData.priceEventHints === "object" &&
+    !Array.isArray(sourceData.priceEventHints)
+      ? (sourceData.priceEventHints as Record<string, unknown>)
+      : {};
+  const effectivePrice = input.update?.priceCurrent ?? input.current.priceCurrent;
+  const effectiveShipping =
+    input.update?.shippingFee !== undefined
+      ? input.update.shippingFee
+      : input.current.shippingFee;
+  const audit = mergePriceEventTimeline(
+    previous,
+    {
+      sourceKey: input.adapterKey,
+      status: input.update?.status ?? input.current.status,
+      listingType: input.update?.listingType ?? input.current.listingType,
+      priceCurrent: effectivePrice,
+      shippingFee: effectiveShipping,
+      priceTotalEst:
+        effectivePrice != null
+          ? effectivePrice + (effectiveShipping ?? 0)
+          : input.current.priceTotalEst,
+      buyNowPrice:
+        typeof hints.buyNowPrice === "number" ? hints.buyNowPrice : null,
+      startPrice:
+        typeof hints.startPrice === "number" ? hints.startPrice : null,
+      winningBidPrice:
+        typeof hints.winningBidPrice === "number"
+          ? hints.winningBidPrice
+          : null,
+      bidCount: input.update?.bidCount ?? input.current.bidCount,
+      detectedAt: input.current.detectedAt,
+      lastActiveAt:
+        input.current.status === "active" ? input.current.lastSeenAt : null,
+      auctionEndAt: input.update?.auctionEndAt ?? input.current.auctionEndAt,
+      shippingStatus:
+        typeof sourceData.shippingStatus === "string"
+          ? sourceData.shippingStatus
+          : typeof hints.shippingStatus === "string"
+            ? hints.shippingStatus
+            : null,
+      shippingText:
+        typeof sourceData.shippingText === "string"
+          ? sourceData.shippingText
+          : null,
+      statusSignal:
+        typeof hints.statusSignal === "string" ? hints.statusSignal : null,
+      withdrawnOrRelisted: hints.withdrawnOrStopped === true,
+      scrapeFailed: input.scrapeFailed === true,
+      scrapeErrorCode: input.scrapeErrorCode ?? null,
+      isLocalPickup:
+        input.adapterKey === "jimoty" ||
+        sourceData.shippingStatus === "local_pickup",
+    },
+    checkedAt,
+  );
+  return {
+    ...audit,
     shadowOnly: config.shadowMode,
   };
 }
@@ -3711,6 +3830,19 @@ export async function processStatus(
   let previousShipping = current.shippingFee;
   let previousBids = current.bidCount;
   const checkedAt = new Date();
+  const priceEventAudit = buildStatusRefreshPriceEventAudit({
+    adapterKey: job.data.adapterKey,
+    current,
+    update: {
+      status: update.status,
+      listingType,
+      priceCurrent,
+      shippingFee,
+      auctionEndAt,
+      bidCount,
+    },
+    checkedAt,
+  });
   const changed = await updateMarketWithAudit({
     itemId: current.id,
     where: {
@@ -3739,6 +3871,14 @@ export async function processStatus(
           auctionEndAt,
           listingType,
           bidCount,
+          ...(priceEventAudit
+            ? {
+                extractionEvidence: mergeExtractionEvidence(
+                  current.extractionEvidence,
+                  { __priceEventAudit: priceEventAudit },
+                ) as unknown as Prisma.InputJsonValue,
+              }
+            : {}),
           ...(update.status !== "unknown" ? { lastSeenAt: checkedAt } : {}),
           ...(update.status === "sold" || update.status === "ended"
             ? { archivedAt: checkedAt, lifecycleStatus: update.status }

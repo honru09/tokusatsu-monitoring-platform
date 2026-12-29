@@ -388,6 +388,15 @@ export function parseYahooFleamarketDetailHtml(
       },
       shippingText: "Yahoo!フリマは全品送料無料・匿名配送",
       shippingStatus: shipping.status,
+      priceEventHints: {
+        statusSignal:
+          item.isPurchased === true
+            ? "yahoo_fleamarket_purchased"
+            : statusText || "unknown",
+        hasExactSoldTime: false,
+        shippingStatus: shipping.status,
+        offerCount: number(item.offerCount) ?? null,
+      },
       bodyText: [titleRaw, descriptionRaw, JSON.stringify(relevantItemData)]
         .filter(Boolean)
         .join("\n")

@@ -158,6 +158,16 @@ export function scoreProductMatch(
     score *= 0.72;
     evidence.push("玩具类型冲突");
   }
+  if (
+    query.productLine &&
+    candidate.productLine &&
+    query.productLine !== "unknown" &&
+    candidate.productLine !== "unknown" &&
+    query.productLine.toLowerCase() !== candidate.productLine.toLowerCase()
+  ) {
+    score *= 0.35;
+    evidence.push("产品线/版本冲突");
+  }
   if (factors.name >= 0.9) evidence.push("标准化标题高度相似");
   if (factors.token >= 0.75) evidence.push("关键规格词重合");
   score = Math.max(0, Math.min(1, score));
@@ -169,3 +179,5 @@ export function scoreProductMatch(
     evidence,
   };
 }
+
+export * from "./entity-layering.js";

@@ -50,3 +50,20 @@ Each switch is independent and can be toggled in `.env` + container restart with
 | `DETAIL_TRANSLATION_REALTIME_BATCH_SIZE` / `DETAIL_TRANSLATION_BACKLOG_BATCH_SIZE` | `3` / `8` | Independent fresh micro-batch vs backlog batch tiers for details (ultra-long Japanese >4,500 chars always isolated to 1). |
 | `AI_STRUCTURED_EXTRACTION_ENABLED` | `true` | Enables deterministic K09 version/lot/main-body/accessories/condition/functionality/shipping/pickup/visual-evidence extraction. Set `false` to stop writing `structuredExtraction`. |
 | `AI_STRUCTURED_EXTRACTION_SHADOW` | `false` | Writes `structuredExtraction` with `shadowOnly: true` into `extractionEvidence` without forcing `needsReview` or adding review queue reasons. |
+
+### 3.6 K10 Entity Layering, K11 Price-Event Audit & K12 Comparable Market / Local Cost Scenarios (K19)
+| Variable | Default | Scope / Effect |
+|---|---:|---|
+| `ENTITY_LAYERING_ENABLED` | `true` | Enables K10 two-layer product vs physical-unit layering, neighbor rejection persistence, and reversible cross-platform/relist links. Set `false` to disable new layering writes while keeping all original `Item` rows intact. |
+| `ENTITY_LAYERING_SHADOW` | `true` | Shadow-first mode: records physical-unit links with `shadowOnly: true` and review queue entries without mutating `suspectedDuplicate` or excluding linked items from legacy reads. Never physically deletes any `Item`. |
+| `ENTITY_LAYERING_RELIST_WINDOW_DAYS` | `45` | Maximum window (days) for recognizing same-seller relists. |
+| `PRICE_EVENT_AUDIT_ENABLED` | `true` | Enables K11 E1–E4 price/sale event timeline auditing (`observedAt`, `lastActiveAt`, `firstSoldAt`, `eventTime`) on status refresh and market endpoints. Set `false` to stop writing `__priceEventAudit`. |
+| `PRICE_EVENT_AUDIT_SHADOW` | `true` | Records `__priceEventAudit` with `shadowOnly: true` alongside legacy status columns for side-by-side 30d/90d bias comparison. |
+| `TOKUPRICE_EXPORT_ALLOW_PUSH` | `false` | Hard gate on `scripts/tokuprice-export.py`: actual `git push` is disabled unless both `TOKUPRICE_EXPORT_ALLOW_PUSH=true` and `AI_PUBLISH_DISABLED=false` (and no `--no-push`/`--dry-run`/`--audit-only` flag). |
+| `MARKET_VALUATION_V2_ENABLED` | `true` | Enables K12 `GET /analysis/item/:id/comparables` and `POST /analysis/item/:id/cost-scenario`. Set `false` to disable V2 endpoints immediately. |
+| `MARKET_VALUATION_V2_SHADOW` | `true` | Tags V2 comparable valuations as `shadowOnly: true` during shadow evaluation. China resale cost scenarios remain blocked whenever `CHINA_MARKET_COMPARISON_ENABLED=false` or `CHINA_MARKET_COMPARISON_AUTHORIZED=false`, and all private cost inputs remain strictly local (0 AI egress). |
+
+#### K10–K12 Rollback Procedure
+1. **Instant switch rollback**: Set `ENTITY_LAYERING_SHADOW=true` (or `ENTITY_LAYERING_ENABLED=false`), `PRICE_EVENT_AUDIT_SHADOW=true`, `MARKET_VALUATION_V2_ENABLED=false`, and keep `TOKUPRICE_EXPORT_ALLOW_PUSH=false`; restart `api` + `worker`.
+2. **Per-link revocation (no data loss)**: Call `POST /items/:id/entity-layering/revoke-link` to mark any mistaken cross-platform/relist link `status="revoked"`, preserve audit history, and automatically rebuild `MarketSnapshot` price samples and `CrossMarketOpportunity` alerts.
+3. **Zero schema migration**: No database tables or columns were added or removed in K10–K12; `git revert` is safe with zero migration rollback risk.

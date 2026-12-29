@@ -489,6 +489,18 @@ export function parseJimotyDetailHtml(
       closed: Boolean(article?.closed),
       closedMessage: article?.closed_message ?? undefined,
       shippingStatus: "local_pickup",
+      priceEventHints: {
+        statusSignal: article?.destroyed
+          ? "jimoty_destroyed"
+          : article?.closed
+            ? "jimoty_closed"
+            : closedByWording
+              ? "jimoty_closed_wording"
+              : "jimoty_active",
+        isZeroYenLocalPickup: priceCurrent === 0,
+        hasExactSoldTime: false,
+        shippingStatus: "local_pickup",
+      },
       sellerProfileUrl,
       bodyText: bodyText.slice(0, 20_000),
     },

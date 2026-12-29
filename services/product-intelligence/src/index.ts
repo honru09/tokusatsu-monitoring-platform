@@ -6,6 +6,7 @@ import {
   scoreProductMatch,
   type MatchableProduct,
 } from "@tokusatsu/matching";
+import { rejectedNeighborIdSet } from "./entity-layering.service.js";
 import {
   catalogEntries,
   entriesForSeed,
@@ -343,16 +344,49 @@ export async function matchOrCreateProduct(
     condition: item.conditionGrade === "unknown" ? 0 : item.confidence,
     quantity: item.quantityEst == null ? 0 : 0.9,
   };
+  const structuredVersionLine =
+    options?.structuredExtraction &&
+    typeof options.structuredExtraction.version === "object" &&
+    options.structuredExtraction.version !== null &&
+    typeof (options.structuredExtraction.version as Record<string, unknown>)
+      .productLine === "string"
+      ? String(
+          (options.structuredExtraction.version as Record<string, unknown>)
+            .productLine,
+        )
+      : null;
+  const resolvedProductLine =
+    editionLine?.value.key ??
+    (structuredVersionLine && structuredVersionLine !== "unknown"
+      ? structuredVersionLine
+      : null);
+  const structuredSaleStructure =
+    options?.structuredExtraction &&
+    typeof options.structuredExtraction.lot === "object" &&
+    options.structuredExtraction.lot !== null &&
+    typeof (options.structuredExtraction.lot as Record<string, unknown>)
+      .saleStructure === "string"
+      ? String(
+          (options.structuredExtraction.lot as Record<string, unknown>)
+            .saleStructure,
+        )
+      : null;
+
   const query: MatchableProduct = {
     normalizedName,
     franchiseKey: franchise?.value.key ?? series?.value.franchiseKey,
     seriesKey: series?.value.key,
     manufacturerKey: manufacturer?.value.key,
     toyTypeKey: toyType?.value.key,
+    productLine: resolvedProductLine,
   };
+  const rejectedIds = rejectedNeighborIdSet(item.extractionEvidence);
   const candidates = await trigramCandidates(normalizedName, query.seriesKey);
   const ranked = candidates
-    .filter((candidate) => hasSalientOverlap(query, candidate))
+    .filter(
+      (candidate) =>
+        !rejectedIds.has(candidate.id) && hasSalientOverlap(query, candidate),
+    )
     .map((candidate) => ({
       candidate,
       result: scoreProductMatch(query, candidate),
@@ -370,12 +404,24 @@ export async function matchOrCreateProduct(
     }
   }
 
-  if (best?.result.decision === "auto_match") {
+  const isSetLotBlockedFromSingleMerge =
+    structuredSaleStructure === "set_lot" &&
+    best?.candidate.toyTypeKey !== "set" &&
+    !/セット|まとめ売り|大量/u.test(best?.candidate.normalizedName ?? "");
+
+  if (
+    best?.result.decision === "auto_match" &&
+    !isSetLotBlockedFromSingleMerge
+  ) {
     productId = best.candidate.id;
     matchConfidence = best.result.score;
     matchDecision = reasons.length ? "review_required" : "auto_matched";
   } else {
-    if (best?.result.decision === "review") reasons.push("product:可能重复");
+    if (isSetLotBlockedFromSingleMerge) {
+      reasons.push("k10:套装仅建包含关系，不归并至单件标准品");
+    } else if (best?.result.decision === "review") {
+      reasons.push("product:可能重复");
+    }
     const references = await ensureReferences({
       franchise: franchise?.value,
       series: series?.value,
@@ -389,6 +435,7 @@ export async function matchOrCreateProduct(
           query.seriesKey ?? "",
           query.manufacturerKey ?? "",
           query.toyTypeKey ?? "",
+          query.productLine ?? "",
           normalizedName,
         ].join("|"),
       )
@@ -400,6 +447,7 @@ export async function matchOrCreateProduct(
         canonicalKey,
         canonicalName: item.titleRaw,
         normalizedName,
+        productLine: resolvedProductLine,
         titleZh: structuredChineseTitle({
           franchise: franchise?.value,
           series: series?.value,
@@ -489,3 +537,5 @@ export async function backfillUnmatchedListings(limit = 2000) {
   }
   return { processed };
 }
+
+export * from "./entity-layering.service.js";

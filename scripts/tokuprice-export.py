@@ -162,6 +162,192 @@ def series_slug(series_key: str | None, franchise_key: str) -> tuple[str, str]:
     return key.lower(), ""
 
 
+def is_push_allowed(argv: list[str] | None = None, environ: dict | None = None) -> bool:
+    """K11/K18 safety gate: disable actual git push by default unless explicitly opted in.
+
+    Actual push requires ALL of:
+      1. No --no-push / --dry-run / --audit-only CLI flag
+      2. AI_PUBLISH_DISABLED != 'true' (K07 publish kill switch)
+      3. TOKUPRICE_EXPORT_ALLOW_PUSH == 'true'
+    """
+    args = argv if argv is not None else sys.argv[1:]
+    env_map = environ if environ is not None else os.environ
+    if any(flag in args for flag in ("--no-push", "--dry-run", "--audit-only")):
+        return False
+    if str(env_map.get("AI_PUBLISH_DISABLED", "true")).strip().lower() == "true":
+        return False
+    return str(env_map.get("TOKUPRICE_EXPORT_ALLOW_PUSH", "false")).strip().lower() == "true"
+
+
+def classify_sold_evidence_tier(record: dict) -> dict:
+    """K11 read-only E1-E4 audit classifier for exported sold records.
+
+    Separates observedAt (detected_ts), lastActiveAt, firstSoldAt, and exact event_ts.
+    Preserves unknown shipping/times and drops E4 (404/scrape_failed/withdrawn/0-yen pickup).
+    """
+    source = str(record.get("source_key") or "unknown").lower()
+    status = str(record.get("status") or "unknown").lower()
+    price = record.get("price")
+    shipping_fee = record.get("shipping_fee")
+    shipping_status = str(record.get("shipping_status") or "").lower()
+    signal = str(record.get("status_signal") or "").lower()
+    http_status = record.get("http_status")
+    scrape_failed = bool(record.get("scrape_failed"))
+    withdrawn = bool(record.get("withdrawn_or_relisted"))
+    bid_count = record.get("bid_count")
+    event_ts = record.get("event_ts")
+    last_active_ts = record.get("last_active_ts")
+    first_sold_ts = record.get("first_sold_ts")
+
+    if scrape_failed or (http_status is not None and http_status in (403, 408, 429) or (http_status or 0) >= 500):
+        return {"tier": "E4", "reason": "scrape_failed", "fee_basis": "unknown", "comparable_price": None}
+    if withdrawn or (http_status in (404, 410) and not any(k in signal for k in ("sold", "落札", "purchased"))):
+        return {"tier": "E4", "reason": "withdrawn_or_404", "fee_basis": "unknown", "comparable_price": None}
+    if (source == "jimoty" or shipping_status == "local_pickup") and price == 0:
+        return {"tier": "E4", "reason": "local_pickup_zero", "fee_basis": "local_pickup_zero", "comparable_price": None}
+    if status in ("active", "reserved"):
+        return {"tier": "E3", "reason": "active_listing", "fee_basis": shipping_status or "unknown", "comparable_price": None}
+    if source == "yahoo_auctions" and status == "ended" and "落札" not in signal and "won" not in signal and (bid_count or 0) <= 0:
+        return {"tier": "E4", "reason": "auction_ended_no_bids", "fee_basis": "unknown", "comparable_price": None}
+    if status == "unknown":
+        return {"tier": "E4", "reason": "status_unknown", "fee_basis": "unknown", "comparable_price": None}
+
+    is_cod = shipping_status in ("cod", "buyer_cod", "buyer_paid")
+    if is_cod:
+        fee_basis = "buyer_cod"
+        comparable = None
+    elif shipping_fee == 0 or shipping_status in ("free", "seller_included"):
+        fee_basis = "seller_included"
+        comparable = int(price) if price is not None else None
+    elif isinstance(shipping_fee, (int, float)) and shipping_fee > 0:
+        fee_basis = "fixed_known"
+        comparable = int(price + shipping_fee) if price is not None else None
+    else:
+        fee_basis = "unknown"
+        comparable = None
+
+    is_auction_won = source == "yahoo_auctions" and ("落札" in signal or "won" in signal or (bid_count or 0) >= 1)
+    is_explicit_sale = is_auction_won or "explicit_sold_price" in signal or "confirmed_sale" in signal
+    if source not in ("jimoty", "surugaya") and is_explicit_sale and event_ts is not None and (price or 0) > 0:
+        return {
+            "tier": "E1",
+            "reason": "confirmed_sale_exact_time",
+            "fee_basis": fee_basis,
+            "comparable_price": comparable,
+            "event_precision": "exact",
+        }
+
+    precision = "exact" if event_ts is not None else ("interval" if (last_active_ts is not None or first_sold_ts is not None) else "unknown")
+    return {
+        "tier": "E2",
+        "reason": "sold_last_visible_or_interval",
+        "fee_basis": fee_basis,
+        "comparable_price": comparable,
+        "event_precision": precision,
+    }
+
+
+def compare_old_vs_new_window_bias(records: list[dict], now_ts: float, window_days: int) -> dict:
+    """K11 read-only comparison of legacy detectedAt/priceTotalEst window vs
+    audited E1/E2 event-time/interval + physical-unit deduplicated window."""
+    cutoff = now_ts - window_days * 86400
+    old_prices = [
+        int(r["price_total_est"])
+        for r in records
+        if r.get("status") == "sold"
+        and not r.get("needs_review", False)
+        and r.get("detected_ts") is not None
+        and cutoff <= float(r["detected_ts"]) <= now_ts
+    ]
+
+    seen_units: set[str] = set()
+    e1_prices: list[int] = []
+    e2_prices: list[int] = []
+    dropped_e4 = 0
+    rescued_late_sold = 0
+    boundary_uncertain = 0
+    deduped_units = 0
+
+    for r in records:
+        audit = classify_sold_evidence_tier(r)
+        tier = audit["tier"]
+        if tier == "E4":
+            if r.get("status") == "sold":
+                dropped_e4 += 1
+            continue
+        if tier == "E3":
+            continue
+
+        unit_key = str(r.get("physical_unit_group_id") or r.get("id") or id(r))
+        if unit_key in seen_units:
+            deduped_units += 1
+            continue
+
+        price = audit["comparable_price"] if audit["comparable_price"] is not None else r.get("price")
+        if price is None or price <= 0:
+            continue
+
+        detected_ts = r.get("detected_ts")
+        event_ts = r.get("event_ts")
+        last_active_ts = r.get("last_active_ts")
+        first_sold_ts = r.get("first_sold_ts")
+
+        if event_ts is not None:
+            if not (cutoff <= float(event_ts) <= now_ts):
+                continue
+            seen_units.add(unit_key)
+            if detected_ts is not None and float(detected_ts) < cutoff:
+                rescued_late_sold += 1
+            if tier == "E1":
+                e1_prices.append(int(price))
+            else:
+                e2_prices.append(int(price))
+        elif last_active_ts is not None or first_sold_ts is not None:
+            if first_sold_ts is not None and float(first_sold_ts) < cutoff:
+                continue
+            if last_active_ts is not None and float(last_active_ts) > now_ts:
+                continue
+            if (
+                last_active_ts is not None
+                and first_sold_ts is not None
+                and float(last_active_ts) >= cutoff
+                and float(first_sold_ts) <= now_ts
+            ):
+                seen_units.add(unit_key)
+                if detected_ts is not None and float(detected_ts) < cutoff:
+                    rescued_late_sold += 1
+                e2_prices.append(int(price))
+            else:
+                seen_units.add(unit_key)
+                boundary_uncertain += 1
+
+    old_med = median_int(old_prices) if old_prices else None
+    e1_med = median_int(e1_prices) if e1_prices else None
+    e2_med = median_int(e2_prices) if e2_prices else None
+    combined = e1_prices + e2_prices
+    combined_med = median_int(combined) if combined else None
+    ref_med = e1_med if e1_med is not None else combined_med
+    bias_jpy = (old_med - ref_med) if (old_med is not None and ref_med is not None) else None
+    bias_pct = round(bias_jpy / ref_med * 100, 1) if (bias_jpy is not None and ref_med) else None
+
+    return {
+        "windowDays": window_days,
+        "oldCount": len(old_prices),
+        "oldMedianJpy": old_med,
+        "newE1Count": len(e1_prices),
+        "newE2Count": len(e2_prices),
+        "e2BoundaryUncertainCount": boundary_uncertain,
+        "droppedE4Count": dropped_e4,
+        "dedupedPhysicalUnitCount": deduped_units,
+        "rescuedLateSoldCount": rescued_late_sold,
+        "newE1MedianJpy": e1_med,
+        "newE2MedianJpy": e2_med,
+        "combinedMedianJpy": combined_med,
+        "medianBiasJpy": bias_jpy,
+        "medianBiasPct": bias_pct,
+    }
+
+
 def main() -> int:
     env = load_env()
     try:
@@ -365,6 +551,10 @@ def main() -> int:
         raise fail(f"checkout data dir missing: {out_path.parent}")
     out_path.write_text(json.dumps(export, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"[tokuprice-export] wrote {out_path} models={len(models)} sales90d={total_sales} rate={rate}")
+
+    if not is_push_allowed():
+        print("[tokuprice-export] push disabled (set TOKUPRICE_EXPORT_ALLOW_PUSH=true and AI_PUBLISH_DISABLED=false to enable)")
+        return 0
 
     def git(*args: str) -> subprocess.CompletedProcess:
         return subprocess.run(["git", "-C", str(CHECKOUT), *args],

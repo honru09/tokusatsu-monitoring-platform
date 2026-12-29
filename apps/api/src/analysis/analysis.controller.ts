@@ -1,7 +1,7 @@
 import { Body, Controller, Get, Headers, Param, Post, Query } from "@nestjs/common";
 import type { AiRequestPriority } from "../ai/ai-gateway.service.js";
 import { AnalysisService } from "./analysis.service.js";
-import { TranslateDto } from "./analysis.dto.js";
+import { LocalCostScenarioDto, TranslateDto } from "./analysis.dto.js";
 
 function resolvePriority(
   header: string | undefined,
@@ -24,6 +24,31 @@ export class AnalysisController {
   @Get("market")
   market() {
     return this.analysis.market();
+  }
+
+  @Get("channels/price-event-audit")
+  channelPriceEventAudit() {
+    return this.analysis.channelPriceEventAuditSpec();
+  }
+
+  @Get("item/:id/comparables")
+  itemComparables(
+    @Param("id") id: string,
+    @Query("asOf") asOf?: string,
+    @Query("requireSameCondition") requireSameCondition?: string,
+  ) {
+    return this.analysis.comparableMarket(id, {
+      asOf,
+      requireSameCondition: requireSameCondition === "true",
+    });
+  }
+
+  @Post("item/:id/cost-scenario")
+  itemCostScenario(
+    @Param("id") id: string,
+    @Body() body: LocalCostScenarioDto,
+  ) {
+    return this.analysis.costScenario(id, body);
   }
 
   @Post("translate")

@@ -15,10 +15,13 @@ import {
   DeleteItemDto,
   CreatePurchaseBundleDto,
   ItemChangesQuery,
+  LinkPhysicalUnitDto,
   ListItemsQuery,
   ListPurchaseBundlesQuery,
   ListSellersQuery,
   PurchaseDto,
+  RejectNeighborDto,
+  RevokePhysicalUnitLinkDto,
   UpdatePurchaseBundleDto,
   UpdateItemDto,
 } from "./items.dto.js";
@@ -132,5 +135,28 @@ export class ItemsController {
   @Get(":id/purchase/receipts/:receiptId")
   receipt(@Param("id") id: string, @Param("receiptId") receiptId: string) {
     return this.items.receipt(id, receiptId);
+  }
+
+  @Get(":id/entity-layering")
+  entityLayering(@Param("id") id: string) {
+    return this.items.getEntityLayering(id);
+  }
+
+  @Post(":id/entity-layering/reject-neighbor")
+  rejectNeighbor(@Param("id") id: string, @Body() body: RejectNeighborDto) {
+    return this.items.rejectEntityNeighbor(id, body);
+  }
+
+  @Post(":id/entity-layering/link-physical-unit")
+  linkPhysicalUnit(@Param("id") id: string, @Body() body: LinkPhysicalUnitDto) {
+    return this.items.linkPhysicalUnit(id, body);
+  }
+
+  @Post(":id/entity-layering/revoke-link")
+  revokePhysicalUnitLink(
+    @Param("id") id: string,
+    @Body() body: RevokePhysicalUnitLinkDto,
+  ) {
+    return this.items.revokePhysicalUnitLink(id, body);
   }
 }
