@@ -66,3 +66,26 @@ export class LocalCostScenarioDto {
   @IsOptional() @Type(() => Number) @IsNumber() targetMinContributionJpy?: number;
   @IsOptional() @IsString() asOf?: string;
 }
+
+export class BlindEvalRequestDto {
+  @IsString() packetId!: string;
+  @IsOptional() @IsString() asOf?: string;
+  @IsIn(["japan_value", "resale_candidate"])
+  board!: "japan_value" | "resale_candidate";
+  @IsOptional() @Type(() => Number) @IsNumber() @Min(1) @Max(50) targetTopK?: number;
+  @IsArray() baselineTopK!: Array<{
+    itemId: string;
+    physicalUnitGroupId: string;
+    titleRaw: string;
+    rank: number;
+    board: "japan_value" | "resale_candidate";
+  }>;
+  @IsArray() challengerTopK!: Array<{
+    itemId: string;
+    physicalUnitGroupId: string;
+    titleRaw: string;
+    rank: number;
+    board: "japan_value" | "resale_candidate";
+  }>;
+  @IsOptional() grades?: Record<string, "approved" | "rejected" | "unreviewed">;
+}

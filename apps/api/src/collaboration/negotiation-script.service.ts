@@ -1,4 +1,8 @@
 import { Injectable, NotFoundException, Optional } from "@nestjs/common";
+import {
+  buildLocalInquiryDraft,
+  type InquiryDraftResult,
+} from "@tokusatsu/shared";
 import { PrismaService } from "../prisma.service.js";
 import { AiGatewayService } from "../ai/ai-gateway.service.js";
 import { BUNDLE_NEGOTIATION_SCHEMA } from "../ai/ai-response-contracts.js";
@@ -439,5 +443,70 @@ export class NegotiationScriptService {
     } catch {
       return fallbackGroup;
     }
+  }
+
+  /**
+   * K13: Strictly draft-only inquiry script generator for decision cards.
+   * - Template-first: works 100% locally with zero AI calls when AI is off/unavailable.
+   * - Private target price / buyer inputs are merged ONLY locally and NEVER sent to AI.
+   * - NEVER calls any seller messaging, bidding, checkout, or purchase endpoint.
+   */
+  async decisionInquiryDraft(
+    itemId: string,
+    options: {
+      includeCombineShipping?: boolean;
+      localTargetPriceYen?: number | null;
+    } = {},
+  ): Promise<
+    InquiryDraftResult & {
+      itemId: string;
+      sourceUrl: string;
+    }
+  > {
+    const item = await this.prisma.item.findUnique({
+      where: { id: itemId },
+      select: {
+        id: true,
+        titleRaw: true,
+        descriptionRaw: true,
+        conditionRaw: true,
+        shippingFee: true,
+        imageCount: true,
+        sourceUrl: true,
+        sourceData: true,
+        source: { select: { key: true } },
+      },
+    });
+    if (!item) {
+      throw new NotFoundException(`Item ${itemId} not found`);
+    }
+
+    const sourceData =
+      item.sourceData &&
+      typeof item.sourceData === "object" &&
+      !Array.isArray(item.sourceData)
+        ? (item.sourceData as Record<string, unknown>)
+        : {};
+    const draft = buildLocalInquiryDraft({
+      itemId: item.id,
+      titleRaw: item.titleRaw,
+      descriptionRaw: item.descriptionRaw,
+      conditionRaw: item.conditionRaw,
+      shippingFee: item.shippingFee,
+      shippingStatus:
+        typeof sourceData.shippingStatus === "string"
+          ? sourceData.shippingStatus
+          : null,
+      imageCount: item.imageCount,
+      sourceKey: item.source?.key ?? null,
+      includeCombineShipping: options.includeCombineShipping,
+      localTargetPriceYen: options.localTargetPriceYen,
+    });
+
+    return {
+      ...draft,
+      itemId: item.id,
+      sourceUrl: item.sourceUrl,
+    };
   }
 }

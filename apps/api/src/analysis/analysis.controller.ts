@@ -1,7 +1,11 @@
 import { Body, Controller, Get, Headers, Param, Post, Query } from "@nestjs/common";
 import type { AiRequestPriority } from "../ai/ai-gateway.service.js";
 import { AnalysisService } from "./analysis.service.js";
-import { LocalCostScenarioDto, TranslateDto } from "./analysis.dto.js";
+import {
+  BlindEvalRequestDto,
+  LocalCostScenarioDto,
+  TranslateDto,
+} from "./analysis.dto.js";
 
 function resolvePriority(
   header: string | undefined,
@@ -49,6 +53,22 @@ export class AnalysisController {
     @Body() body: LocalCostScenarioDto,
   ) {
     return this.analysis.costScenario(id, body);
+  }
+
+  @Get("evaluation/truth-report")
+  truthEvaluationReport(
+    @Query("asOf") asOf?: string,
+    @Query("isolateByProductModel") isolateByProductModel?: string,
+  ) {
+    return this.analysis.truthEvaluationReport({
+      asOf,
+      isolateByProductModel: isolateByProductModel === "true",
+    });
+  }
+
+  @Post("evaluation/blind-eval")
+  blindTopKEvaluation(@Body() body: BlindEvalRequestDto) {
+    return this.analysis.blindTopKEvaluation(body);
   }
 
   @Post("translate")

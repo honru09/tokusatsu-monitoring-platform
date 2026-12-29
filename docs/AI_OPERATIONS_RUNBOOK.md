@@ -67,3 +67,19 @@ Each switch is independent and can be toggled in `.env` + container restart with
 1. **Instant switch rollback**: Set `ENTITY_LAYERING_SHADOW=true` (or `ENTITY_LAYERING_ENABLED=false`), `PRICE_EVENT_AUDIT_SHADOW=true`, `MARKET_VALUATION_V2_ENABLED=false`, and keep `TOKUPRICE_EXPORT_ALLOW_PUSH=false`; restart `api` + `worker`.
 2. **Per-link revocation (no data loss)**: Call `POST /items/:id/entity-layering/revoke-link` to mark any mistaken cross-platform/relist link `status="revoked"`, preserve audit history, and automatically rebuild `MarketSnapshot` price samples and `CrossMarketOpportunity` alerts.
 3. **Zero schema migration**: No database tables or columns were added or removed in K10–K12; `git revert` is safe with zero migration rollback risk.
+
+### 3.7 K13 Two-Person Decision Cards, K14 Truth Evaluation & K15 Local Rule Experiments / Diagnostics (K19)
+| Variable | Default | Scope / Effect |
+|---|---:|---|
+| `DECISION_CARDS_ENABLED` | `true` | Enables K13 dual boards (`japan_value` / `resale_candidate` / `needs_facts`), claim leasing, per-user feedback, deduplicated alerts, and draft-only inquiry scripts. Set `false` to disable immediately. |
+| `DECISION_CARDS_SHADOW` | `true` | Runs K13 decision cards in shadow mode without replacing legacy catalog workflows. |
+| `DECISION_CARD_LEASE_MS` | `900000` | Claim lease duration (15 min); expired leases automatically release for partner takeover. |
+| `DECISION_ALERT_DAILY_LIMIT` | `6` | Combined daily active alert cap across both partners (deduplicated by physical unit; urgent items tagged independently). |
+| `TRUTH_EVALUATION_ENABLED` / `TRUTH_EVALUATION_SHADOW` | `true` / `true` | Controls K14 truth-set evaluation, exact Clopper-Pearson confidence bounds (`n>=149/299/598`), IPW bias detection, blind A/B grading, and unsold-batch-safe realization. |
+| `RULE_EXPERIMENTS_ENABLED` / `RULE_EXPERIMENTS_SHADOW` | `true` / `true` | Controls K15 local declarative rule experiments. Even when `RULE_EXPERIMENTS_SHADOW=false`, unapproved rules stay shadow-only and never affect live traffic until explicit human approval (starting at 5% canary). |
+| `RULE_AUTO_ROLLBACK_ENABLED` | `true` | Automatically rolls back approved canary rules (`canaryPercent -> 0`, `status -> rolled_back`) with a durable revocation record if false-positive rate, counter-example hits, or unknown-rate spike breaches threshold. |
+
+#### K13–K15 Rollback Procedure
+1. **Zero-downtime switch rollback**: Set `DECISION_CARDS_ENABLED=false` (or `DECISION_CARDS_SHADOW=true`), `TRUTH_EVALUATION_ENABLED=false`, and `RULE_EXPERIMENTS_SHADOW=true` (or `RULE_EXPERIMENTS_ENABLED=false`); restart `api`.
+2. **Per-rule & per-source instant rollback**: Call `POST /monitoring/rule-experiments/:ruleId/revoke` to immediately revert an approved rule with full revocation audit, or `POST /monitoring/sources/:sourceKey/pause` to isolate a degraded crawler channel without impacting healthy channels.
+3. **Zero schema migration**: No database tables or columns were modified in K13–K15; `git revert` is safe with zero migration rollback risk.

@@ -27,6 +27,7 @@ import { LogisticsModule } from "./logistics/logistics.module.js";
 import { InventoryOrdersModule } from "./inventory-orders/inventory-orders.module.js";
 import { CollaborationController } from "./collaboration/collaboration.controller.js";
 import { CollaborationService } from "./collaboration/collaboration.service.js";
+import { DecisionCardService } from "./collaboration/decision-card.service.js";
 import { FinanceModule } from "./finance/finance.module.js";
 import { ShipmentsModule } from "./shipments/shipments.module.js";
 import { PushController } from "./push/push.controller.js";
@@ -71,6 +72,7 @@ import { ResaleModule } from "./resale/resale.module.js";
     CartService,
     ExchangeRateService,
     CollaborationService,
+    DecisionCardService,
     NegotiationScriptService,
     PushService,
   ],

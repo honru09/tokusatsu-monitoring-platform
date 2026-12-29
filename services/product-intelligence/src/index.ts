@@ -539,3 +539,5 @@ export async function backfillUnmatchedListings(limit = 2000) {
 }
 
 export * from "./entity-layering.service.js";
+export * from "./truth-evaluation.service.js";
+export * from "./local-diagnostics.service.js";
