@@ -658,3 +658,4 @@ export function lookupBilingualCatalog(
 }
 
 export * from "./rule-experiments.js";
+export * from "./accessory-evidence.js";

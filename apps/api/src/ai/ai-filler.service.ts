@@ -14,6 +14,7 @@ import {
   planUnifiedBatches,
   productExtractionConfigFromEnv,
   pruneDetailTextForBatch,
+  remainingUtcDaySeconds,
   unifiedBatcherConfigFromEnv,
 } from "@tokusatsu/shared";
 import { PrismaService } from "../prisma.service.js";
@@ -31,6 +32,10 @@ import {
   MEGASEEK_DAILY_GROUP,
   MEGASEEK_MAX_OUTPUT_TOKENS,
 } from "./ai-config.js";
+import {
+  evaluateMegaseekSprintAllowance,
+  megaseekSprintPolicy,
+} from "./megaseek.policy.js";
 import { readAiOpsSwitches } from "./ai-ops-switches.js";
 import {
   buildTaskIdempotencyKey,
@@ -707,6 +712,15 @@ export class AiFillerService {
     shouldContinue?: () => boolean;
     foregroundActive?: boolean;
     freshPendingCount?: number;
+    now?: Date;
+    pendingHumanReviews?: number;
+    coreApiP95Ms?: number;
+    coreApiBaselineP95Ms?: number;
+    coreLatencyDegradedMinutes?: number;
+    reconciliationDriftRatio?: number;
+    rate429CountLast15m?: number;
+    upstreamOutageOrCircuitOpen?: boolean;
+    eligibleRequestCount?: number;
   } = {}): Promise<FillerRunResult> {
     const requestedKind = options.kind ?? "auto";
     const cfg = this.config();
@@ -824,6 +838,102 @@ export class AiFillerService {
         requests: 0,
         interrupted: false,
       };
+    }
+
+    // K16 conditional sprint & safety gates (blocks expansion on 80%-95% outside
+    // late window / non-whitelisted, human review backlog, core latency degradation,
+    // reconciliation drift > 1%, UTC midnight cutoff, burst 429, or upstream outage).
+    const statusLedger =
+      "ledger" in status && status.ledger
+        ? (status.ledger as {
+            effectiveLimit?: number;
+            conservativeCommittedTokens?: number;
+            safeAvailableTokens?: number;
+            reconciliationDriftRatio?: number;
+          })
+        : undefined;
+    const sprintPolicy = megaseekSprintPolicy();
+    const effectiveNow = options.now ?? new Date();
+    const inUtcCutoff =
+      remainingUtcDaySeconds(effectiveNow) <=
+      sprintPolicy.utcCutoffStopLongBatchSeconds;
+    const hasK16Telemetry =
+      quotaState === "degraded" ||
+      inUtcCutoff ||
+      options.now !== undefined ||
+      options.pendingHumanReviews !== undefined ||
+      options.coreApiP95Ms !== undefined ||
+      options.reconciliationDriftRatio !== undefined ||
+      options.rate429CountLast15m !== undefined ||
+      options.upstreamOutageOrCircuitOpen !== undefined ||
+      (statusLedger?.reconciliationDriftRatio ?? 0) > 0.01;
+    if (hasK16Telemetry) {
+      const effectiveLimit = statusLedger?.effectiveLimit ?? 100_000_000;
+      const committed =
+        statusLedger?.conservativeCommittedTokens ??
+        (quotaState === "degraded" ? Math.ceil(effectiveLimit * 0.82) : 0);
+      const safeAvailable =
+        statusLedger?.safeAvailableTokens ??
+        Math.max(0, effectiveLimit - committed - Math.ceil(effectiveLimit * 0.01));
+      const requestedCategory =
+        requestedKind === "market_content"
+          ? "content"
+          : requestedKind === "deep_analysis"
+            ? "deep_analysis"
+            : requestedKind === "duplicate_detection"
+              ? "match"
+              : "title";
+      const sprintGate = evaluateMegaseekSprintAllowance({
+        now: effectiveNow,
+        effectiveDailyLimit: effectiveLimit,
+        committedTokens: committed,
+        safeAvailableTokens: safeAvailable,
+        reconciliationDriftRatio:
+          options.reconciliationDriftRatio ??
+          statusLedger?.reconciliationDriftRatio ??
+          0,
+        egressDisabled: opsSwitches.egressDisabled,
+        backgroundDisabled: opsSwitches.backgroundDisabled,
+        sprintDisabled: opsSwitches.sprintDisabled,
+        sprintShadow: sprintPolicy.sprintShadow,
+        pendingHumanReviews: options.pendingHumanReviews ?? 0,
+        coreApiP95Ms: options.coreApiP95Ms,
+        coreApiBaselineP95Ms: options.coreApiBaselineP95Ms,
+        coreLatencyDegradedMinutes: options.coreLatencyDegradedMinutes,
+        rate429CountLast15m: options.rate429CountLast15m ?? 0,
+        upstreamOutageOrCircuitOpen: options.upstreamOutageOrCircuitOpen ?? false,
+        eligibleRequestCount: options.eligibleRequestCount ?? 1,
+        requestedCategory,
+      });
+
+      const hardBlockers = sprintGate.blockers.filter(
+        (b) =>
+          b === "human_review_backlog" ||
+          b === "core_latency_degraded" ||
+          b === "reconciliation_drift_exceeded" ||
+          b === "utc_midnight_cutoff" ||
+          b === "burst_429_rate_limit" ||
+          b === "upstream_outage_or_circuit_open" ||
+          b === "empty_eligible_inventory" ||
+          b === "quota_95_hard_stop" ||
+          b === "quota_exhausted",
+      );
+      if (hardBlockers.length > 0 || (quotaState === "degraded" && !sprintGate.sprintAllowed)) {
+        const primaryBlocker = hardBlockers[0] ?? sprintGate.blockers[0] ?? "sprint_blocked";
+        return {
+          kind: requestedKind,
+          skipped: `k16_gate_${primaryBlocker}`,
+          stopped: true,
+          quotaState,
+          quotaResetAt: "resetAt" in status ? String(status.resetAt ?? "") : undefined,
+          processed: 0,
+          failed: 0,
+          splits: 0,
+          requests: 0,
+          interrupted: false,
+          details: { sprintGate },
+        };
+      }
     }
 
     const candidates: FillerWorkloadKind[] =

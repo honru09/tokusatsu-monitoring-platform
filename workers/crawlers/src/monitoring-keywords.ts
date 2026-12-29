@@ -285,3 +285,66 @@ export function matchesMonitoringKeywordUniverse(
   return false;
 }
 
+/**
+ * K17 worker dispatch guard: ensures any experimental search term swaps stay
+ * strictly within the established crawl quota (zero net quota increase) and
+ * skips sites that are paused or rate-throttled.
+ */
+export function applySearchExperimentBudgetCap(params: {
+  baselineKeywords: ReadonlyArray<{ id: string; keyword: string; sourceKeys: readonly string[] }>;
+  approvedSwaps: ReadonlyArray<{
+    replacedBaselineKeywordId: string;
+    experimentCandidateId: string;
+    experimentTerm: string;
+    allowedSourceKeys: readonly string[];
+  }>;
+  throttledSourceKeys?: ReadonlySet<string>;
+  maxShare?: number;
+}) {
+  const maxShare = Math.min(0.05, Math.max(0, params.maxShare ?? 0.05));
+  const maxAllowedSwaps = Math.floor(params.baselineKeywords.length * maxShare);
+  const throttled = params.throttledSourceKeys ?? new Set<string>();
+  const swapByBaselineId = new Map<
+    string,
+    (typeof params.approvedSwaps)[number]
+  >();
+  for (const swap of params.approvedSwaps) {
+    if (swapByBaselineId.size >= maxAllowedSwaps) break;
+    const usableSources = swap.allowedSourceKeys.filter(
+      (key) => !throttled.has(key),
+    );
+    if (usableSources.length === 0) continue;
+    swapByBaselineId.set(swap.replacedBaselineKeywordId, {
+      ...swap,
+      allowedSourceKeys: usableSources,
+    });
+  }
+
+  const effectivePlan = params.baselineKeywords.map((kw) => {
+    const swap = swapByBaselineId.get(kw.id);
+    if (!swap) {
+      return {
+        id: kw.id,
+        keyword: kw.keyword,
+        sourceKeys: [...kw.sourceKeys],
+        isExperiment: false,
+      };
+    }
+    return {
+      id: swap.experimentCandidateId,
+      keyword: swap.experimentTerm,
+      sourceKeys: [...swap.allowedSourceKeys],
+      isExperiment: true,
+      replacedBaselineKeywordId: kw.id,
+    };
+  });
+
+  return {
+    baselineCount: params.baselineKeywords.length,
+    effectiveCount: effectivePlan.length,
+    netQuotaIncrease: 0 as const,
+    activeExperimentCount: effectivePlan.filter((e) => e.isExperiment).length,
+    effectivePlan,
+  };
+}
+

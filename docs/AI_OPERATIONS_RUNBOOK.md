@@ -83,3 +83,16 @@ Each switch is independent and can be toggled in `.env` + container restart with
 1. **Zero-downtime switch rollback**: Set `DECISION_CARDS_ENABLED=false` (or `DECISION_CARDS_SHADOW=true`), `TRUTH_EVALUATION_ENABLED=false`, and `RULE_EXPERIMENTS_SHADOW=true` (or `RULE_EXPERIMENTS_ENABLED=false`); restart `api`.
 2. **Per-rule & per-source instant rollback**: Call `POST /monitoring/rule-experiments/:ruleId/revoke` to immediately revert an approved rule with full revocation audit, or `POST /monitoring/sources/:sourceKey/pause` to isolate a degraded crawler channel without impacting healthy channels.
 3. **Zero schema migration**: No database tables or columns were modified in K13–K15; `git revert` is safe with zero migration rollback risk.
+
+### 3.8 K16 Conditional Sprint & Dual Dashboards, K17 Accessory Evidence & Search Gain, K18 Content Drafts & Controlled Publish (K19)
+| Variable | Default | Scope / Effect |
+|---|---:|---|
+| `AI_SPRINT_DISABLED` / `AI_SPRINT_SHADOW` | `true` / `true` | Keeps conditional >80% late-window sprint OFF / shadow-forecast only. Even when enabled, 80%/95% gates, human review backlog (>2d capacity), core p95 latency degradation (>20% for >=10m), reconciliation drift (>1%), UTC countdown cutoff (<=600s before 00:00 UTC), burst 429 (>=2/15m), empty inventory, or upstream outage all block sprint while preserving urgent realtime traffic at >=95%. |
+| `ACCESSORY_EVIDENCE_ENABLED` / `ACCESSORY_EVIDENCE_SHADOW` | `true` / `true` | Collects candidate-only accessory relations (`usually_included_candidate`, `commonly_missing_candidate`) without asserting official specs or cross-edition compatibility. |
+| `SEARCH_GAIN_EXPERIMENTS_ENABLED` / `SEARCH_GAIN_EXPERIMENTS_SHADOW` | `true` / `true` | Plans strictly budget-neutral (<=5% 1-for-1 swap, zero net crawl quota increase) search experiments with synonym dedup, homonym guard, per-site throttle exclusion, and automatic stop when net new independent valid supply per 100 searches shows no lift. |
+| `CONTENT_PUBLISHING_ENABLED` / `CONTENT_PUBLISHING_SHADOW` / `AI_PUBLISH_DISABLED` | `true` / `true` / `true` | Enforces snapshot-bound content drafts (`noindex`, auth-protected via `AccountSessionGuard`), separate human approvals for site publish vs external push, retraction with cache + sitemap purge, and read-only `scripts/tokuprice-export.py` (requires `TOKUPRICE_EXPORT_ALLOW_PUSH=true` + `AI_PUBLISH_DISABLED=false` + non-empty `TOKUPRICE_EXPORT_APPROVAL_ID` to commit/push). |
+
+#### K16–K18 Rollback Procedure
+1. **Instant switch rollback**: Set `AI_SPRINT_DISABLED=true`, `AI_SPRINT_SHADOW=true`, `ACCESSORY_EVIDENCE_SHADOW=true`, `SEARCH_GAIN_EXPERIMENTS_SHADOW=true`, `CONTENT_PUBLISHING_SHADOW=true`, `AI_PUBLISH_DISABLED=true`, `TOKUPRICE_EXPORT_ALLOW_PUSH=false`, and clear `TOKUPRICE_EXPORT_APPROVAL_ID`; restart `api` + `worker`.
+2. **Published guide instant retraction**: Call `POST /content-guides/drafts/:id/retract` to immediately retract a published guide, clear public render & derived summary caches, revoke external push approval, and remove the URL from `GET /content-guides/sitemap.xml`.
+3. **Zero schema migration**: No database tables or columns were added or modified in K16–K18; `git revert` is safe with zero migration rollback risk.

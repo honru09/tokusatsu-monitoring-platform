@@ -30,8 +30,16 @@ import {
   type UpstreamQuotaHeaders,
 } from "./ai-quota-ledger.js";
 import {
+  computeDualAiDashboards,
+  formatAiPrometheusMetrics,
+  type SprintTaskInventorySlice,
+} from "@tokusatsu/shared";
+import {
   conservativeTextTokenReservation,
+  evaluateMegaseekSprintAllowance,
+  forecastMegaseekCapacity,
   megaseekResourcePolicy,
+  megaseekSprintPolicy,
   normalizeAiRequest,
   type AiPurpose,
 } from "./megaseek.policy.js";
@@ -1024,6 +1032,17 @@ export class AiGatewayService implements OnApplicationBootstrap {
     const exhausted = this.quotaLedger.isExhausted(now);
     const baseline = buildRuntimeBaselineSummary(process.env, now);
     const admission = this.globalAdmission.localDiagnostics(now.getTime());
+    const sprintPolicy = megaseekSprintPolicy();
+    const k16Summary = this.buildSprintAndDashboards({
+      now,
+      policy,
+      todayTokens,
+      todayTokensByTask,
+      ledger,
+      admission,
+      switches,
+      tokenBucket,
+    });
     return {
       ...policy,
       expiresAt: null,
@@ -1045,6 +1064,10 @@ export class AiGatewayService implements OnApplicationBootstrap {
       ledger,
       admission,
       baseline,
+      sprintPolicy,
+      sprintForecast: k16Summary.forecast,
+      sprintGate: k16Summary.gate,
+      dashboards: k16Summary.dashboards,
       available:
         this.configured() &&
         !switches.egressDisabled &&
@@ -1052,6 +1075,247 @@ export class AiGatewayService implements OnApplicationBootstrap {
         todayTokens < policy.dailyTokenLimit,
       note: "MegaSeek 每日 1 亿 token 免费额度（UTC 0 点重置）；80% 后台降速、95% 后台暂停并仅保留实时任务，UTC 午夜自动恢复。",
     };
+  }
+
+  private buildSprintAndDashboards(params: {
+    now: Date;
+    policy: ReturnType<typeof megaseekResourcePolicy>;
+    todayTokens: number;
+    todayTokensByTask: Record<
+      string,
+      { tokens: number; inputTokens: number; outputTokens: number; requests: number }
+    >;
+    ledger: ReturnType<AccountQuotaLedger["snapshot"]>;
+    admission: ReturnType<GlobalAiAdmissionController["localDiagnostics"]>;
+    switches: ReturnType<typeof readAiOpsSwitches>;
+    tokenBucket: ReturnType<GatewayTokenBucket["snapshot"]>;
+    inventory?: readonly SprintTaskInventorySlice[];
+    pendingHumanReviews?: number;
+    coreApiP95Ms?: number;
+    coreApiBaselineP95Ms?: number;
+    coreLatencyDegradedMinutes?: number;
+    rate429CountLast15m?: number;
+    emptyContentCount?: number;
+    upstreamOutageOrCircuitOpen?: boolean;
+  }) {
+    const { now, policy, todayTokens, todayTokensByTask, ledger, admission, switches, tokenBucket } =
+      params;
+    const defaultInventory: SprintTaskInventorySlice[] = params.inventory
+      ? [...params.inventory]
+      : [
+          {
+            category: "title",
+            eligibleItems: 0,
+            avgBatchSize: 30,
+            avgTokensPerRequest: 4_500,
+            avgServiceSeconds: 10,
+            whitelistedForLateBorrow: true,
+          },
+          {
+            category: "detail",
+            eligibleItems: 0,
+            avgBatchSize: 8,
+            avgTokensPerRequest: 9_600,
+            avgServiceSeconds: 20,
+            whitelistedForLateBorrow: true,
+          },
+        ];
+    const forecast = forecastMegaseekCapacity({
+      now,
+      effectiveDailyLimit: ledger.effectiveLimit,
+      committedTokens: ledger.conservativeCommittedTokens,
+      safeAvailableTokens: ledger.safeAvailableTokens,
+      availableSlots: admission.limits.backgroundMaxConcurrency,
+      effectiveRpm: tokenBucket.effectiveBackgroundRpm,
+      inventory: defaultInventory,
+    });
+    const gate = evaluateMegaseekSprintAllowance({
+      now,
+      effectiveDailyLimit: ledger.effectiveLimit,
+      committedTokens: ledger.conservativeCommittedTokens,
+      safeAvailableTokens: ledger.safeAvailableTokens,
+      reconciliationDriftRatio: ledger.reconciliationDriftRatio,
+      egressDisabled: switches.egressDisabled,
+      backgroundDisabled: switches.backgroundDisabled,
+      sprintDisabled: switches.sprintDisabled,
+      pendingHumanReviews: params.pendingHumanReviews ?? 0,
+      coreApiP95Ms: params.coreApiP95Ms,
+      coreApiBaselineP95Ms: params.coreApiBaselineP95Ms,
+      coreLatencyDegradedMinutes: params.coreLatencyDegradedMinutes,
+      rate429CountLast15m: params.rate429CountLast15m ?? 0,
+      quota429Exhausted: Boolean(ledger.exhaustedUntil),
+      emptyOrTruncatedCount: params.emptyContentCount ?? 0,
+      totalCompletedSampleCount: Object.values(todayTokensByTask).reduce(
+        (sum, row) => sum + row.requests,
+        0,
+      ),
+      upstreamOutageOrCircuitOpen:
+        params.upstreamOutageOrCircuitOpen ?? admission.cooldownActive,
+      eligibleRequestCount: forecast.eligibleRequestCount,
+      requestedCategory: "title",
+    });
+
+    const requestsByBucket = Object.fromEntries(
+      Object.entries(todayTokensByTask).map(([task, row]) => [task, row.requests]),
+    );
+    const totalRequests = Object.values(requestsByBucket).reduce(
+      (sum, n) => sum + n,
+      0,
+    );
+    const dashboards = computeDualAiDashboards({
+      now,
+      utilization: {
+        verifiedDailyTokens: todayTokens,
+        effectiveDailyLimit: ledger.effectiveLimit,
+        requestsByBucket,
+        totalAttempts: totalRequests,
+        uniqueTasks: totalRequests,
+        rollingRpmPeak: tokenBucket.recentWindowRequests,
+        inFlightSlotSeconds: totalRequests * 15,
+        totalAvailableSlotSeconds: Math.max(
+          1,
+          admission.limits.maxConcurrency * 86_400,
+        ),
+        nonEmptyQueueMinutes: totalRequests > 0 ? Math.min(1440, totalRequests) : 0,
+        reachableTokens: todayTokens + forecast.reachableTokens,
+        unusedQuotaBreakdown: {
+          ineligible:
+            forecast.unusedReason === "empty_inventory" ||
+            forecast.unusedReason === "insufficient_eligible_inventory"
+              ? forecast.unusedSafeTokens
+              : 0,
+          noData: 0,
+          timeConstrained:
+            forecast.unusedReason === "utc_time_exhausted"
+              ? forecast.unusedSafeTokens
+              : 0,
+          capacityConstrained:
+            forecast.unusedReason === "slot_seconds_constrained" ||
+            forecast.unusedReason === "rpm_constrained"
+              ? forecast.unusedSafeTokens
+              : 0,
+          outageOrGateBlocked:
+            gate.sprintAllowed || gate.normalBackgroundAllowed
+              ? 0
+              : forecast.reachableTokens,
+        },
+        rate429Count: params.rate429CountLast15m ?? 0,
+        quota429Count: ledger.exhaustedUntil ? 1 : 0,
+        unreconciledTokens: ledger.reconciliationDrift,
+        emptyContentCount: params.emptyContentCount ?? 0,
+        completedResponsesCount: totalRequests,
+        coreRefreshP95Ms: params.coreApiP95Ms ?? 0,
+        realtimeQueueWaitP95Ms: 0,
+        vmIncrementalCostJpy: 0,
+        privateEgressViolations: 0,
+        paidMisrouteCount: 0,
+        unauthorizedPublishCount: 0,
+        unauthorizedPaymentCount: 0,
+      },
+      business: {
+        verifiedDailyTokens: todayTokens,
+        newVerifiedIndependentAssets: totalRequests,
+        expectedAssetOutputs: totalRequests,
+        reused7dAssets: 0,
+        totalVerifiedAssets: totalRequests,
+        corrected30dAssets: 0,
+        unknownOutputCount: 0,
+        versionMismergeCount: 0,
+        totalLinkDecisions: 0,
+        qualifiedCandidatesConfirmed: 0,
+        activeEvaluationHours: 0,
+        baselineHumanMinutesForSameLoad: 0,
+        actualEvaluationMinutes: 0,
+        actualCorrectionMinutes: 0,
+        actualMaintenanceMinutes: 0,
+        reviewedItemsCount: 0,
+        duplicateClaimsCount: 0,
+        totalClaimsCount: 0,
+        top20ApprovedCount: 0,
+        top20ShownCount: 0,
+        top20TargetSlots: 20,
+        weightedMissedHighValueCount: 0,
+        e1MedianAbsoluteErrorJpy: null,
+        e1DirectionalBiasJpy: null,
+        e1P25P75CoveredCount: 0,
+        e1EvaluableCount: 0,
+        e1TotalCandidatesCount: 0,
+        realizedContribution30dJpy: 0,
+        unsoldInventoryCount: 0,
+        ruleSavedHumanMinutes: 0,
+        ruleNewErrorAndMaintenanceMinutes: 0,
+        repeatErrorCount: 0,
+        totalAuditedItems: 0,
+        offlineCompletedCoreOps: 0,
+        totalCoreOpsDuringOutage: 0,
+      },
+    });
+    return { forecast, gate, dashboards, policy };
+  }
+
+  async sprintAndDashboardSnapshot(options: {
+    now?: Date;
+    inventory?: readonly SprintTaskInventorySlice[];
+    pendingHumanReviews?: number;
+    coreApiP95Ms?: number;
+    coreApiBaselineP95Ms?: number;
+    coreLatencyDegradedMinutes?: number;
+    rate429CountLast15m?: number;
+    upstreamOutageOrCircuitOpen?: boolean;
+  } = {}) {
+    const status = await this.resourceStatus();
+    if (status.provider !== "megaseek") {
+      return {
+        provider: status.provider,
+        sprintForecast: null,
+        sprintGate: null,
+        dashboards: null,
+      };
+    }
+    const now = options.now ?? new Date();
+    const policy = megaseekResourcePolicy();
+    const rebuilt = this.buildSprintAndDashboards({
+      now,
+      policy,
+      todayTokens: status.todayTokens,
+      todayTokensByTask: status.todayTokensByTask,
+      ledger: status.ledger,
+      admission: status.admission,
+      switches: status.switches,
+      tokenBucket: status.tokenBucket,
+      inventory: options.inventory,
+      pendingHumanReviews: options.pendingHumanReviews,
+      coreApiP95Ms: options.coreApiP95Ms,
+      coreApiBaselineP95Ms: options.coreApiBaselineP95Ms,
+      coreLatencyDegradedMinutes: options.coreLatencyDegradedMinutes,
+      rate429CountLast15m: options.rate429CountLast15m,
+      upstreamOutageOrCircuitOpen: options.upstreamOutageOrCircuitOpen,
+    });
+    return {
+      provider: status.provider,
+      model: status.model,
+      sprintForecast: rebuilt.forecast,
+      sprintGate: rebuilt.gate,
+      dashboards: rebuilt.dashboards,
+    };
+  }
+
+  async prometheusMetricsText(options: {
+    now?: Date;
+    inventory?: readonly SprintTaskInventorySlice[];
+    pendingHumanReviews?: number;
+  } = {}): Promise<string> {
+    const snap = await this.sprintAndDashboardSnapshot(options);
+    if (!snap.sprintForecast || !snap.sprintGate || !snap.dashboards) {
+      return `# HELP tokusatsu_ai_provider_active Active AI provider status\n# TYPE tokusatsu_ai_provider_active gauge\ntokusatsu_ai_provider_active{provider="${snap.provider}"} 1\n`;
+    }
+    return formatAiPrometheusMetrics({
+      provider: snap.provider,
+      model: snap.model ?? megaseekResourcePolicy().model,
+      forecast: snap.sprintForecast,
+      gate: snap.sprintGate,
+      dashboards: snap.dashboards,
+    });
   }
 
   async baselineStatus(now = new Date()) {

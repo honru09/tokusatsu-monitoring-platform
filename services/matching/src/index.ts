@@ -181,3 +181,4 @@ export function scoreProductMatch(
 }
 
 export * from "./entity-layering.js";
+export * from "./search-gain.js";

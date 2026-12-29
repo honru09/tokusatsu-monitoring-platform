@@ -7,6 +7,24 @@ import {
   type OnModuleDestroy,
 } from "@nestjs/common";
 import { Prisma, type MonitoringKeyword } from "@tokusatsu/db";
+import {
+  k17AccessoryEvidenceConfigFromEnv as accessoryEvidenceConfigFromEnv,
+  k17CheckAccessoryCompatibility as checkAccessoryVersionCompatibility,
+  k17EvaluateSearchExperimentGain as evaluateSearchExperimentGain,
+  k17ExtractAccessoryCandidates as extractAccessoryCandidates,
+  k17GuardMissingPartRecommendation as guardMissingPartRecommendation,
+  k17PlanBudgetNeutralSearchExperiments as planBudgetNeutralSearchExperiments,
+  k17ReviewAccessoryCandidate as reviewAccessoryCandidate,
+  k17SearchGainConfigFromEnv as searchGainConfigFromEnv,
+  type K17AccessoryEvidenceListing as AccessoryEvidenceListing,
+  type K17BaselineKeywordSlot as BaselineKeywordSlot,
+  type K17CandidateAccessoryRelation as CandidateAccessoryRelation,
+  type K17CandidateSearchTerm as CandidateSearchTerm,
+  type K17EditionLineKey as EditionLineKey,
+  type K17SearchExperimentEvalInput as SearchExperimentEvalInput,
+  type K17SearchExperimentEvalResult as SearchExperimentEvalResult,
+  type K17SiteThrottleStatus as SiteThrottleStatus,
+} from "@tokusatsu/shared";
 import { Queue } from "bullmq";
 import { Redis } from "ioredis";
 import { PrismaService } from "../prisma.service.js";
@@ -99,6 +117,14 @@ function publicConflict(error: unknown): never {
 export class MonitoringConfigService implements OnModuleDestroy {
   private redis?: Redis;
   private searchQueue?: Queue;
+  private readonly accessoryCandidates = new Map<
+    string,
+    CandidateAccessoryRelation
+  >();
+  private readonly searchExperimentEvaluations = new Map<
+    string,
+    SearchExperimentEvalResult
+  >();
 
   constructor(private readonly prisma: PrismaService) {}
 
@@ -569,6 +595,152 @@ export class MonitoringConfigService implements OnModuleDestroy {
       where: { enabled: true },
     });
     return this.enqueue(keywords);
+  }
+
+  getK17Status() {
+    const accessoryConfig = accessoryEvidenceConfigFromEnv();
+    const searchConfig = searchGainConfigFromEnv();
+    const candidates = [...this.accessoryCandidates.values()];
+    const experiments = [...this.searchExperimentEvaluations.values()];
+    return {
+      accessoryConfig,
+      searchConfig,
+      accessoryCandidateSummary: {
+        total: candidates.length,
+        pendingReview: candidates.filter(
+          (c) => c.verificationStatus === "candidate",
+        ).length,
+        approved: candidates.filter((c) => c.verificationStatus === "approved")
+          .length,
+        rejected: candidates.filter((c) => c.verificationStatus === "rejected")
+          .length,
+      },
+      candidates,
+      experiments,
+    };
+  }
+
+  evaluateAccessoryEvidence(input: {
+    listings: readonly AccessoryEvidenceListing[];
+    compatibilityCheck?: {
+      sourceProductKey: string;
+      sourceEditionLine: EditionLineKey;
+      targetProductKey: string;
+      targetEditionLine: EditionLineKey;
+      partName: string;
+    };
+    missingPartCheck?: {
+      listing: AccessoryEvidenceListing;
+      proposedComplementaryPart?: {
+        partName: string;
+        donorProductKey: string;
+        donorEditionLine: EditionLineKey;
+        humanApprovedRelation?: boolean;
+      };
+    };
+  }) {
+    const cfg = accessoryEvidenceConfigFromEnv();
+    const extracted = extractAccessoryCandidates(input.listings, cfg);
+    for (const candidate of extracted) {
+      const existing = this.accessoryCandidates.get(candidate.candidateId);
+      if (!existing || existing.verificationStatus === "candidate") {
+        this.accessoryCandidates.set(candidate.candidateId, candidate);
+      }
+    }
+    const compatibility = input.compatibilityCheck
+      ? checkAccessoryVersionCompatibility(input.compatibilityCheck)
+      : null;
+    const missingPartGuard = input.missingPartCheck
+      ? guardMissingPartRecommendation({
+          listing: input.missingPartCheck.listing,
+          knownCandidates: [...this.accessoryCandidates.values()],
+          proposedComplementaryPart:
+            input.missingPartCheck.proposedComplementaryPart,
+        })
+      : null;
+    return {
+      shadowOnly: cfg.shadow,
+      candidateOnly: true as const,
+      extractedCount: extracted.length,
+      candidates: extracted,
+      compatibility,
+      missingPartGuard,
+    };
+  }
+
+  reviewAccessoryCandidateDecision(
+    candidateId: string,
+    decision: {
+      accountId: string;
+      status: "approved" | "rejected";
+      reason?: string;
+    },
+  ) {
+    const existing = this.accessoryCandidates.get(candidateId);
+    if (!existing) throw new NotFoundException("配件候选关系不存在");
+    const updated = reviewAccessoryCandidate(existing, {
+      status: decision.status,
+      accountId: decision.accountId,
+      reason: decision.reason,
+    });
+    this.accessoryCandidates.set(candidateId, updated);
+    return updated;
+  }
+
+  async planSearchGainExperiments(input: {
+    candidates: readonly CandidateSearchTerm[];
+    baselineSlots?: readonly BaselineKeywordSlot[];
+    siteThrottleStatuses?: readonly SiteThrottleStatus[];
+    requireHumanApproval?: boolean;
+  }) {
+    const cfg = searchGainConfigFromEnv();
+    let baselineSlots: BaselineKeywordSlot[] = input.baselineSlots
+      ? [...input.baselineSlots]
+      : [];
+    if (baselineSlots.length === 0 && this.prisma.monitoringKeyword?.findMany) {
+      const keywords = await this.prisma.monitoringKeyword.findMany({
+        where: { enabled: true },
+        select: { id: true, keyword: true, sourceKeys: true },
+        orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+      });
+      baselineSlots = keywords.map((kw, index) => ({
+        keywordId: kw.id,
+        keyword: kw.keyword,
+        sourceKeys: kw.sourceKeys,
+        historicalNetValidPer100: index + 1,
+      }));
+    }
+
+    let siteThrottleStatuses: SiteThrottleStatus[] = input.siteThrottleStatuses
+      ? [...input.siteThrottleStatuses]
+      : [];
+    if (siteThrottleStatuses.length === 0 && this.prisma.source?.findMany) {
+      const sources = await this.prisma.source.findMany({
+        where: { key: { in: [...searchableMonitoringSources] } },
+        select: { key: true, enabled: true, rateLimitMs: true },
+      });
+      siteThrottleStatuses = sources.map((src) => ({
+        sourceKey: src.key,
+        paused: !src.enabled,
+        throttled: (src.rateLimitMs ?? 0) >= 15_000,
+        crawlDelayMs: src.rateLimitMs ?? 3_000,
+      }));
+    }
+
+    return planBudgetNeutralSearchExperiments({
+      baselineSlots,
+      candidates: input.candidates,
+      siteThrottleStatuses,
+      requireHumanApproval: input.requireHumanApproval ?? true,
+      config: cfg,
+    });
+  }
+
+  evaluateSearchGainExperiment(input: SearchExperimentEvalInput) {
+    const cfg = searchGainConfigFromEnv();
+    const result = evaluateSearchExperimentGain(input, cfg);
+    this.searchExperimentEvaluations.set(result.experimentId, result);
+    return result;
   }
 
   private queue() {
