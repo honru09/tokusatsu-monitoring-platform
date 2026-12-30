@@ -80,6 +80,141 @@ export function extractGatewayErrorCode(error: unknown): string | undefined {
   return undefined;
 }
 
+const MAX_ERROR_REASON_CHARS = 200;
+
+function redactErrorSummaryText(raw: string): string {
+  return raw
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u001F\u007F]/g, " ")
+    .replace(
+      /(?:postgres(?:ql)?|rediss?|mysql|mongodb(?:\+srv)?):\/\/[^\s"'`)\]]+/gi,
+      "[DB_URL]",
+    )
+    .replace(/Failing row contains\s*\([^)]*\)/gi, "Failing row contains ([REDACTED])")
+    .replace(/Bearer\s+[A-Za-z0-9._-]{8,}/gi, "Bearer [REDACTED]")
+    .replace(/\b(?:sk|ms)-[A-Za-z0-9_-]{8,}\b/gi, "[REDACTED]")
+    .replace(/https?:\/\/[^\s"'`)\]]+/gi, "[URL]")
+    .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, "[REDACTED]")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function unescapeRustString(raw: string): string {
+  return raw.replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+}
+
+/**
+ * Extracts a compact, redacted diagnostic summary (<= 200 chars) from Prisma
+ * errors (PrismaClientUnknownRequestError, PrismaClientKnownRequestError,
+ * PrismaClientValidationError) by stripping verbose invocation/argument dumps
+ * and surfacing the underlying PostgresError or constraint/argument failure.
+ */
+export function extractPrismaErrorSummary(error: Error): string | null {
+  const code =
+    "code" in error && typeof (error as { code?: unknown }).code === "string"
+      ? (error as { code: string }).code
+      : undefined;
+  const rawMessage = typeof error.message === "string" ? error.message : "";
+  const isPrismaError =
+    /^PrismaClient/i.test(error.name) ||
+    (typeof code === "string" && /^P\d{4}$/.test(code)) ||
+    /Invalid\s+`[^`]+`\s+invocation|ConnectorError|PostgresError/.test(
+      rawMessage,
+    );
+  if (!isPrismaError) return null;
+
+  // 1. Prefer structured PostgresError (code + message + optional constraint),
+  //    deliberately excluding `detail: Some("Failing row contains (...)")`.
+  const pgIndex = rawMessage.indexOf("PostgresError");
+  if (pgIndex >= 0) {
+    const pgTail = rawMessage.slice(pgIndex);
+    const pgCode = pgTail.match(/\bcode:\s*"((?:\\.|[^"\\])*)"/)?.[1];
+    const pgMsg = pgTail.match(/\bmessage:\s*"((?:\\.|[^"\\])*)"/)?.[1];
+    const pgConstraint =
+      pgTail.match(/\bconstraint:\s*Some\("((?:\\.|[^"\\])*)"\)/)?.[1] ??
+      pgTail.match(/\bconstraint:\s*"((?:\\.|[^"\\])*)"/)?.[1];
+    if (pgMsg) {
+      const parts = [
+        pgCode ? `PostgresError(${unescapeRustString(pgCode)})` : "PostgresError",
+        unescapeRustString(pgMsg),
+      ];
+      if (pgConstraint && !pgMsg.includes(pgConstraint)) {
+        parts.push(`constraint=${unescapeRustString(pgConstraint)}`);
+      }
+      return redactErrorSummaryText(parts.join(": ")).slice(
+        0,
+        MAX_ERROR_REASON_CHARS,
+      );
+    }
+  }
+
+  // 2. Strip verbose Prisma invocation header, stack/code-frame lines, and
+  //    serialized query argument blocks so the real diagnostic survives 200 chars.
+  let cleaned = rawMessage
+    .replace(/\r/g, "")
+    .replace(/^\s*Invalid\s+`[^`]+`\s+invocation:\s*/i, "");
+
+  // Drop code-frame / argument dump lines before the actual diagnostic line
+  const lines = cleaned
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const diagnosticStartIdx = lines.findIndex((line) =>
+    /^(?:Error occurred during query execution|ConnectorError|Argument\s+`|Unknown argument|Unique constraint|Foreign key constraint|Null constraint|Invalid\s+value|The\s+(?:table|column)|Can't reach database|Timed out|Transaction)/i.test(
+      line,
+    ),
+  );
+  if (diagnosticStartIdx >= 0) {
+    cleaned = lines.slice(diagnosticStartIdx).join(" ");
+  } else {
+    // Filter out pure file-path / code-frame noise lines
+    const nonFrame = lines.filter(
+      (line) =>
+        !/^(?:in\s+\/|at\s+|\d+\s+[│|]|→\s*\d+)/.test(line) &&
+        !/^[{}\[\],]+$/.test(line),
+    );
+    cleaned = (nonFrame.length > 0 ? nonFrame : lines).join(" ");
+  }
+
+  // Append safe Prisma meta fields (never raw row values) when useful
+  const metaParts: string[] = [];
+  if (
+    "meta" in error &&
+    error.meta &&
+    typeof error.meta === "object" &&
+    !Array.isArray(error.meta)
+  ) {
+    const meta = error.meta as Record<string, unknown>;
+    for (const key of [
+      "modelName",
+      "constraint",
+      "target",
+      "column_name",
+      "field_name",
+      "cause",
+    ]) {
+      const val = meta[key];
+      if (typeof val === "string" && val.trim()) {
+        if (!cleaned.includes(val.trim())) metaParts.push(`${key}=${val.trim()}`);
+      } else if (Array.isArray(val)) {
+        const safeItems = val.filter(
+          (entry): entry is string => typeof entry === "string" && !!entry.trim(),
+        );
+        if (safeItems.length > 0) {
+          const joined = safeItems.join(",");
+          if (!cleaned.includes(joined)) metaParts.push(`${key}=${joined}`);
+        }
+      }
+    }
+  }
+
+  const combined =
+    metaParts.length > 0
+      ? `${cleaned} [${metaParts.join("; ")}]`
+      : cleaned || code || error.name;
+  return redactErrorSummaryText(combined).slice(0, MAX_ERROR_REASON_CHARS);
+}
+
 export function extractGatewayErrorDetails(error: unknown): {
   code: string;
   reason: string;
@@ -119,18 +254,28 @@ export function extractGatewayErrorDetails(error: unknown): {
           : error.message;
       return {
         code,
-        reason: (attemptMessage ?? topMessage ?? code).slice(0, 160),
+        reason: (attemptMessage ?? topMessage ?? code).slice(
+          0,
+          MAX_ERROR_REASON_CHARS,
+        ),
       };
     }
   }
   if (error instanceof Error) {
     const code = topCode ?? error.name ?? "ERROR";
+    const prismaSummary = extractPrismaErrorSummary(error);
     return {
       code,
-      reason: (error.message || code).slice(0, 160),
+      reason: (prismaSummary || error.message || code).slice(
+        0,
+        MAX_ERROR_REASON_CHARS,
+      ),
     };
   }
-  const text = String(error ?? "unknown_error").slice(0, 160);
+  const text = String(error ?? "unknown_error").slice(
+    0,
+    MAX_ERROR_REASON_CHARS,
+  );
   return { code: topCode ?? "UNKNOWN_ERROR", reason: text };
 }
 

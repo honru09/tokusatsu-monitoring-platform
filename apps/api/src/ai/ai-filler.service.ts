@@ -196,19 +196,29 @@ export function redactPublicListingText(
   return redacted || null;
 }
 
+const MAX_FILLER_ERROR_REASON_CHARS = 200;
+
 function sanitizeFillerErrorReason(raw: string): string {
   return (
     redactPublicListingText(
       raw
         // eslint-disable-next-line no-control-regex
         .replace(/[\u0000-\u001F\u007F]/g, " ")
+        .replace(
+          /(?:postgres(?:ql)?|rediss?|mysql|mongodb(?:\+srv)?):\/\/[^\s"'`)\]]+/gi,
+          "[DB_URL]",
+        )
+        .replace(
+          /Failing row contains\s*\([^)]*\)/gi,
+          "Failing row contains ([REDACTED])",
+        )
         .replace(/Bearer\s+[A-Za-z0-9._-]{8,}/gi, "Bearer [REDACTED]")
         .replace(/\b(?:sk|ms)-[A-Za-z0-9_-]{8,}\b/gi, "[REDACTED]")
-        .replace(/https?:\/\/[^\s]+/gi, "[URL]")
+        .replace(/https?:\/\/[^\s"'`)\]]+/gi, "[URL]")
         .replace(/\s+/g, " ")
         .trim(),
     ) ?? "unknown_error"
-  ).slice(0, 160);
+  ).slice(0, MAX_FILLER_ERROR_REASON_CHARS);
 }
 
 async function runWithConcurrency<T>(
@@ -412,6 +422,326 @@ export type MarketSegmentSpec = {
   labelZh: string;
   where: Prisma.ItemWhereInput;
 };
+
+export type MarketContentKind = "price_guide" | "weekly_report";
+
+/**
+ * Mirrors PostgreSQL CHECK constraint `ai_briefs_period_check`:
+ *   CHECK ("period" IN ('24h', '7d', '30d', '90d', 'system'))
+ * `ai-system.service.ts` writes 24h/7d/30d/90d operational briefs; filler
+ * market content briefs use `period = "system"` with deterministic per-target
+ * second offsets on `periodStart` so all 16 targets coexist without violating
+ * `ai_briefs_period_check`, `ai_briefs_range_check`, or the unique key
+ * `(period, period_start)` — even on Mondays when `dayStart === weekStart`.
+ */
+export const AI_BRIEF_ALLOWED_PERIODS = [
+  "24h",
+  "7d",
+  "30d",
+  "90d",
+  "system",
+] as const;
+
+export const MARKET_BRIEF_DB_PERIOD = "system" as const;
+const MARKET_BRIEF_PRICE_GUIDE_SLOT_BASE_SEC = 1;
+const MARKET_BRIEF_WEEKLY_REPORT_SLOT_BASE_SEC = 1_001;
+const MAX_MARKET_BRIEF_MODEL_LENGTH = 128;
+const MAX_JSON_SANITIZE_DEPTH = 16;
+
+export function marketBriefDbPeriodStart(
+  kind: MarketContentKind,
+  windowStart: Date,
+  segmentIndex: number,
+): Date {
+  const baseMs = Number.isNaN(windowStart.getTime())
+    ? utcDayStart(new Date()).getTime()
+    : windowStart.getTime();
+  const safeIndex = Math.max(
+    0,
+    Math.min(998, Math.floor(Number.isFinite(segmentIndex) ? segmentIndex : 0)),
+  );
+  const slotSec =
+    (kind === "price_guide"
+      ? MARKET_BRIEF_PRICE_GUIDE_SLOT_BASE_SEC
+      : MARKET_BRIEF_WEEKLY_REPORT_SLOT_BASE_SEC) + safeIndex;
+  return new Date(baseMs + slotSec * 1_000);
+}
+
+function stripPostgresUnsafeChars(value: string): string {
+  // PostgreSQL JSONB rejects NUL bytes (\u0000) and unpaired UTF-16 surrogates.
+  let out = "";
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code === 0) continue;
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < value.length ? value.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += value[i]! + value[i + 1]!;
+        i += 1;
+      }
+      continue;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) continue;
+    out += value[i]!;
+  }
+  return out;
+}
+
+function clampFiniteNumber(
+  value: number,
+  min = -Number.MAX_SAFE_INTEGER,
+  max = Number.MAX_SAFE_INTEGER,
+): number | null {
+  if (!Number.isFinite(value)) return null;
+  const clamped = Math.max(min, Math.min(max, value));
+  return Object.is(clamped, -0) ? 0 : clamped;
+}
+
+function clampBoundedInt(
+  value: unknown,
+  min: number,
+  max: number,
+  fallback: number,
+): number {
+  const num = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(num)));
+}
+
+function clampConfidenceValue(value: unknown, fallback = 0.5): number {
+  const num = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(0, Math.min(1, num));
+}
+
+/**
+ * Recursively sanitizes an arbitrary value into a strictly JSON-serializable,
+ * PostgreSQL-JSONB-safe Prisma InputJsonValue:
+ * - strips `undefined`, `function`, `symbol`, and circular back-references
+ * - converts `BigInt` safely (number within safe integer range, else string)
+ * - converts `NaN`/`±Infinity` to `null` and clamps extreme finite numbers
+ * - strips `\u0000` NUL bytes and unpaired UTF-16 surrogates from strings/keys
+ * - converts valid `Date` instances to ISO strings and bounds recursion depth
+ */
+export function sanitizeJsonValueForPrisma(
+  value: unknown,
+  depth = 0,
+  ancestors: WeakSet<object> = new WeakSet(),
+): Prisma.InputJsonValue | null | undefined {
+  if (
+    value === undefined ||
+    typeof value === "function" ||
+    typeof value === "symbol"
+  ) {
+    return undefined;
+  }
+  if (value === null || typeof value === "boolean") return value;
+  if (typeof value === "number") return clampFiniteNumber(value);
+  if (typeof value === "bigint") {
+    if (
+      value >= BigInt(Number.MIN_SAFE_INTEGER) &&
+      value <= BigInt(Number.MAX_SAFE_INTEGER)
+    ) {
+      return Number(value);
+    }
+    return value.toString();
+  }
+  if (typeof value === "string") return stripPostgresUnsafeChars(value);
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? null : value.toISOString();
+  }
+  if (typeof value !== "object") return undefined;
+  if (ancestors.has(value)) return undefined;
+  if (depth >= MAX_JSON_SANITIZE_DEPTH) {
+    return Array.isArray(value) || value instanceof Set ? [] : {};
+  }
+
+  ancestors.add(value);
+  try {
+    if (Array.isArray(value) || value instanceof Set) {
+      const source = Array.isArray(value) ? value : [...value.values()];
+      const out: Array<Prisma.InputJsonValue | null> = [];
+      for (const entry of source) {
+        const sanitized = sanitizeJsonValueForPrisma(entry, depth + 1, ancestors);
+        if (sanitized !== undefined) out.push(sanitized);
+      }
+      return out as Prisma.InputJsonArray;
+    }
+
+    const entries =
+      value instanceof Map
+        ? [...value.entries()].map(([k, v]) => [String(k), v] as const)
+        : Object.entries(value as Record<string, unknown>);
+    const out: Record<string, Prisma.InputJsonValue | null> = {};
+    for (const [rawKey, rawVal] of entries) {
+      const key = stripPostgresUnsafeChars(rawKey);
+      if (!key) continue;
+      const sanitized = sanitizeJsonValueForPrisma(rawVal, depth + 1, ancestors);
+      if (sanitized !== undefined) out[key] = sanitized;
+    }
+    return out as Prisma.InputJsonObject;
+  } finally {
+    ancestors.delete(value);
+  }
+}
+
+export function sanitizeMarketBriefModel(model: unknown): string {
+  if (typeof model !== "string") return "unknown";
+  const cleaned = stripPostgresUnsafeChars(model)
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u001F\u007F]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, MAX_MARKET_BRIEF_MODEL_LENGTH);
+  return cleaned || "unknown";
+}
+
+function sanitizePriceStatsForPrisma(
+  stats: PeerPriceSummary | null | undefined,
+): PeerPriceSummary | null {
+  if (!stats || typeof stats !== "object") return null;
+  const count = clampBoundedInt(stats.count, 0, 1_000_000, 0);
+  if (count <= 0) return null;
+  return {
+    count,
+    minJpy: clampBoundedInt(stats.minJpy, 0, Number.MAX_SAFE_INTEGER, 0),
+    p25Jpy: clampBoundedInt(stats.p25Jpy, 0, Number.MAX_SAFE_INTEGER, 0),
+    medianJpy: clampBoundedInt(stats.medianJpy, 0, Number.MAX_SAFE_INTEGER, 0),
+    p75Jpy: clampBoundedInt(stats.p75Jpy, 0, Number.MAX_SAFE_INTEGER, 0),
+    maxJpy: clampBoundedInt(stats.maxJpy, 0, Number.MAX_SAFE_INTEGER, 0),
+    avgJpy: clampBoundedInt(stats.avgJpy, 0, Number.MAX_SAFE_INTEGER, 0),
+  };
+}
+
+export function sanitizeMarketBriefResult(
+  rawData: Record<string, unknown> | null | undefined,
+  meta: {
+    kind: MarketContentKind;
+    targetKey: string;
+    segmentKey: string;
+    periodStart: Date;
+    periodEnd: Date;
+    sampleCount: number;
+    overallPriceStatsJpy: PeerPriceSummary | null;
+  },
+): Prisma.InputJsonObject {
+  const sanitizedBase =
+    rawData && typeof rawData === "object" && !Array.isArray(rawData)
+      ? sanitizeJsonValueForPrisma(rawData)
+      : {};
+  const baseObj =
+    sanitizedBase &&
+    typeof sanitizedBase === "object" &&
+    !Array.isArray(sanitizedBase)
+      ? (sanitizedBase as Record<string, Prisma.InputJsonValue | null>)
+      : {};
+
+  const rawSegmentKey = baseObj.segmentKey;
+  const resolvedSegmentKey =
+    typeof rawSegmentKey === "string" &&
+    rawSegmentKey.trim() &&
+    rawSegmentKey !== "unknown"
+      ? rawSegmentKey.trim().slice(0, 120)
+      : meta.segmentKey;
+
+  const combined: Record<string, unknown> = {
+    ...baseObj,
+    kind: meta.kind,
+    targetKey: meta.targetKey,
+    segmentKey: resolvedSegmentKey,
+    periodStart: meta.periodStart.toISOString(),
+    periodEnd: meta.periodEnd.toISOString(),
+    published: false,
+    generatedBy: "ai_filler",
+    sampleCount: clampBoundedInt(meta.sampleCount, 0, 1_000_000, 0),
+    overallPriceStatsJpy: sanitizePriceStatsForPrisma(
+      meta.overallPriceStatsJpy,
+    ),
+    confidence: clampConfidenceValue(baseObj.confidence, 0.5),
+  };
+
+  const finalSanitized = sanitizeJsonValueForPrisma(combined);
+  if (
+    finalSanitized &&
+    typeof finalSanitized === "object" &&
+    !Array.isArray(finalSanitized)
+  ) {
+    return finalSanitized as Prisma.InputJsonObject;
+  }
+  return {
+    kind: meta.kind,
+    targetKey: meta.targetKey,
+    segmentKey: meta.segmentKey,
+    published: false,
+    generatedBy: "ai_filler",
+    sampleCount: 0,
+    confidence: 0.5,
+  };
+}
+
+export function buildMarketBriefUpsertArgs(params: {
+  kind: MarketContentKind;
+  targetKey: string;
+  segmentKey: string;
+  dbPeriod?: typeof MARKET_BRIEF_DB_PERIOD;
+  dbPeriodStart: Date;
+  logicalPeriodStart: Date;
+  periodEnd: Date;
+  model: unknown;
+  data: Record<string, unknown> | null | undefined;
+  sampleCount: number;
+  overallPriceStatsJpy: PeerPriceSummary | null;
+}) {
+  const period =
+    params.dbPeriod &&
+    (AI_BRIEF_ALLOWED_PERIODS as readonly string[]).includes(params.dbPeriod)
+      ? params.dbPeriod
+      : MARKET_BRIEF_DB_PERIOD;
+  const periodStart = Number.isNaN(params.dbPeriodStart.getTime())
+    ? new Date(utcDayStart(new Date()).getTime() + 1_000)
+    : new Date(params.dbPeriodStart.getTime());
+  const rawPeriodEnd = Number.isNaN(params.periodEnd.getTime())
+    ? new Date(periodStart.getTime() + 86_400_000)
+    : new Date(params.periodEnd.getTime());
+  const periodEnd =
+    rawPeriodEnd.getTime() > periodStart.getTime()
+      ? rawPeriodEnd
+      : new Date(periodStart.getTime() + 1_000);
+  const logicalPeriodStart = Number.isNaN(params.logicalPeriodStart.getTime())
+    ? periodStart
+    : params.logicalPeriodStart;
+  const model = sanitizeMarketBriefModel(params.model);
+  const result = sanitizeMarketBriefResult(params.data, {
+    kind: params.kind,
+    targetKey: params.targetKey,
+    segmentKey: params.segmentKey,
+    periodStart: logicalPeriodStart,
+    periodEnd,
+    sampleCount: params.sampleCount,
+    overallPriceStatsJpy: params.overallPriceStatsJpy,
+  });
+
+  return {
+    where: {
+      period_periodStart: {
+        period,
+        periodStart,
+      },
+    },
+    update: {
+      periodEnd,
+      model,
+      result,
+    },
+    create: {
+      period,
+      periodStart,
+      periodEnd,
+      model,
+      result,
+    },
+  };
+}
 
 export const MARKET_CONTENT_SEGMENTS: readonly MarketSegmentSpec[] = [
   {
@@ -940,6 +1270,13 @@ export class AiFillerService {
     const canQueryBrief = typeof this.prisma.aiBrief?.count === "function";
     const canGroupRuns = typeof this.prisma.aiRun?.groupBy === "function";
 
+    const priceGuideSlotStarts = MARKET_CONTENT_SEGMENTS.map((_, index) =>
+      marketBriefDbPeriodStart("price_guide", dayStart, index),
+    );
+    const weeklyReportSlotStarts = MARKET_CONTENT_SEGMENTS.map((_, index) =>
+      marketBriefDbPeriodStart("weekly_report", weekStart, index),
+    );
+
     const [
       publicTotal,
       backfillRemaining,
@@ -996,8 +1333,8 @@ export class AiFillerService {
         ? this.prisma.aiBrief
             .count({
               where: {
-                period: { startsWith: "price_guide:" },
-                periodStart: dayStart,
+                period: MARKET_BRIEF_DB_PERIOD,
+                periodStart: { in: priceGuideSlotStarts },
               },
             })
             .catch(() => 0)
@@ -1006,8 +1343,8 @@ export class AiFillerService {
         ? this.prisma.aiBrief
             .count({
               where: {
-                period: { startsWith: "weekly_report:" },
-                periodStart: weekStart,
+                period: MARKET_BRIEF_DB_PERIOD,
+                periodStart: { in: weeklyReportSlotStarts },
               },
             })
             .catch(() => 0)
@@ -2735,27 +3072,42 @@ export class AiFillerService {
     const dayStart = utcDayStart(now);
     const weekStart = utcWeekStart(now);
     type MarketTarget = {
-      kind: "price_guide" | "weekly_report";
+      kind: MarketContentKind;
       segment: MarketSegmentSpec;
-      period: string;
-      periodStart: Date;
+      targetKey: string;
+      dbPeriod: typeof MARKET_BRIEF_DB_PERIOD;
+      dbPeriodStart: Date;
+      logicalPeriodStart: Date;
       periodEnd: Date;
     };
     const targets: MarketTarget[] = [];
 
-    for (const segment of MARKET_CONTENT_SEGMENTS) {
+    for (let segmentIndex = 0; segmentIndex < MARKET_CONTENT_SEGMENTS.length; segmentIndex += 1) {
+      const segment = MARKET_CONTENT_SEGMENTS[segmentIndex]!;
       targets.push({
         kind: "price_guide",
         segment,
-        period: `price_guide:${segment.key}`,
-        periodStart: dayStart,
+        targetKey: `price_guide:${segment.key}`,
+        dbPeriod: MARKET_BRIEF_DB_PERIOD,
+        dbPeriodStart: marketBriefDbPeriodStart(
+          "price_guide",
+          dayStart,
+          segmentIndex,
+        ),
+        logicalPeriodStart: dayStart,
         periodEnd: new Date(dayStart.getTime() + 86_400_000),
       });
       targets.push({
         kind: "weekly_report",
         segment,
-        period: `weekly_report:${segment.key}`,
-        periodStart: weekStart,
+        targetKey: `weekly_report:${segment.key}`,
+        dbPeriod: MARKET_BRIEF_DB_PERIOD,
+        dbPeriodStart: marketBriefDbPeriodStart(
+          "weekly_report",
+          weekStart,
+          segmentIndex,
+        ),
+        logicalPeriodStart: weekStart,
         periodEnd: new Date(weekStart.getTime() + 7 * 86_400_000),
       });
     }
@@ -2813,7 +3165,7 @@ export class AiFillerService {
       while (cursor < targets.length && wave.length < waveLimit) {
         const target = targets[cursor]!;
         cursor += 1;
-        const cooldownKey = `${target.period}:${target.periodStart.toISOString()}`;
+        const cooldownKey = `${target.targetKey}:${target.logicalPeriodStart.toISOString()}`;
         const cooledUntil = this.failedMarketTargetCooldowns.get(cooldownKey);
         if (cooledUntil !== undefined && cooledUntil > nowMs) {
           targetsSkippedCooldown += 1;
@@ -2823,8 +3175,8 @@ export class AiFillerService {
         const existing = await this.prisma.aiBrief.findUnique({
           where: {
             period_periodStart: {
-              period: target.period,
-              periodStart: target.periodStart,
+              period: target.dbPeriod,
+              periodStart: target.dbPeriodStart,
             },
           },
           select: { id: true },
@@ -2903,7 +3255,7 @@ export class AiFillerService {
                     kind: target.kind,
                     segmentKey: target.segment.key,
                     segmentLabelZh: target.segment.labelZh,
-                    periodStart: target.periodStart.toISOString(),
+                    periodStart: target.logicalPeriodStart.toISOString(),
                     sampleCount: sampleItems.length,
                     overallPriceStatsJpy: priceStats,
                     toyTypeBreakdown,
@@ -2930,41 +3282,21 @@ export class AiFillerService {
               ],
             });
 
-            const normalizedResult = {
-              ...execution.data,
+            const upsertArgs = buildMarketBriefUpsertArgs({
               kind: target.kind,
-              segmentKey:
-                typeof execution.data.segmentKey === "string" &&
-                execution.data.segmentKey.trim() &&
-                execution.data.segmentKey !== "unknown"
-                  ? execution.data.segmentKey
-                  : target.segment.key,
-              published: false,
-              generatedBy: "ai_filler",
+              targetKey: target.targetKey,
+              segmentKey: target.segment.key,
+              dbPeriod: target.dbPeriod,
+              dbPeriodStart: target.dbPeriodStart,
+              logicalPeriodStart: target.logicalPeriodStart,
+              periodEnd: target.periodEnd,
+              model: execution.model,
+              data: execution.data,
               sampleCount: sampleItems.length,
               overallPriceStatsJpy: priceStats,
-            };
-
-            await this.prisma.aiBrief.upsert({
-              where: {
-                period_periodStart: {
-                  period: target.period,
-                  periodStart: target.periodStart,
-                },
-              },
-              update: {
-                periodEnd: target.periodEnd,
-                model: execution.model,
-                result: normalizedResult as Prisma.InputJsonValue,
-              },
-              create: {
-                period: target.period,
-                periodStart: target.periodStart,
-                periodEnd: target.periodEnd,
-                model: execution.model,
-                result: normalizedResult as Prisma.InputJsonValue,
-              },
             });
+
+            await this.prisma.aiBrief.upsert(upsertArgs);
             this.failedMarketTargetCooldowns.delete(cooldownKey);
             generated += 1;
             this.recordCategoryRunStats(
@@ -2979,7 +3311,7 @@ export class AiFillerService {
             this.recordCategoryError(
               "market_content",
               detail.code,
-              `${target.period}: ${detail.reason}`,
+              `${target.targetKey}: ${detail.reason}`,
               errNow,
             );
             if (code === "AI_BACKGROUND_QUOTA_STOPPED") {
@@ -3006,7 +3338,7 @@ export class AiFillerService {
               errNow,
             );
             this.logger.warn(
-              `Market content target ${target.period} (${target.periodStart.toISOString()}) failed (${detail.code}); cooling down for period: ${sanitizeFillerErrorReason(detail.reason)}`,
+              `Market content target ${target.targetKey} (${target.logicalPeriodStart.toISOString()}) failed (${detail.code}); cooling down for period: ${sanitizeFillerErrorReason(detail.reason)}`,
             );
           }
         }),
