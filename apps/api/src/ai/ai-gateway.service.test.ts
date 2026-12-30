@@ -1506,7 +1506,9 @@ describe("AI task timeout budgets", () => {
     expect(snap.telemetry.impressions).toBe(1);
     expect(snap.telemetry.clicks).toBe(1);
     expect(snap.telemetry.ctr).toBe(1);
-    expect(snap.baseline.limits.batchSizes.fillerBackfill).toBe(6);
+    expect(snap.baseline.limits.batchSizes.fillerBackfill).toBe(10);
+    expect(snap.baseline.limits.batchSizes.fillerDeepAnalysis).toBe(10);
+    expect(snap.baseline.limits.batchSizes.fillerDuplicateGroup).toBe(12);
     expect(snap.baseline.limits.backgroundModelTimeoutCeilingMs).toBe(180_000);
   });
 });

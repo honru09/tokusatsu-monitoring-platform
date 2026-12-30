@@ -268,6 +268,7 @@ export function DecisionCardsWorkspace({
   async function handleRevokeClaim(
     card: DecisionCard,
     returnToNeedsFacts: boolean,
+    rankPosition: number,
   ) {
     setBusyItemId(card.itemId);
     setConflictBanner("");
@@ -301,6 +302,7 @@ export function DecisionCardsWorkspace({
           rejectReason: returnToNeedsFacts
             ? "revoke_needs_facts"
             : "revoke_claim",
+          rankPosition,
         },
       ]);
       await loadBoards();
@@ -450,7 +452,7 @@ export function DecisionCardsWorkspace({
       if (!cardFirstSeenAtRef.current.has(card.itemId)) {
         cardFirstSeenAtRef.current.set(card.itemId, nowMs);
       }
-      const key = `${activeBoard}:${card.itemId}`;
+      const key = `${accountId}:${activeBoard}:${card.itemId}`;
       if (!reportedImpressionsRef.current.has(key)) {
         reportedImpressionsRef.current.add(key);
         pendingImpressions.push({
@@ -751,6 +753,7 @@ export function DecisionCardsWorkspace({
                       void handleRevokeClaim(
                         card,
                         card.board === "needs_facts",
+                        rankPosition,
                       )
                     }
                   >

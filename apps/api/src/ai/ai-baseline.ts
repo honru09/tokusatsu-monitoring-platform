@@ -425,22 +425,22 @@ export function buildRuntimeBaselineSummary(
       batchSizes: {
         titleTranslation: intEnv(env, "TITLE_TRANSLATION_BATCH_SIZE", 60),
         detailTranslation: intEnv(env, "DETAIL_TRANSLATION_BATCH_SIZE", 8),
-        fillerBackfill: intEnv(env, "AI_FILLER_BACKFILL_BATCH_SIZE", 6),
+        fillerBackfill: intEnv(env, "AI_FILLER_BACKFILL_BATCH_SIZE", 10),
         fillerDeepAnalysis: intEnv(
           env,
           "AI_FILLER_DEEP_ANALYSIS_BATCH_SIZE",
-          6,
+          10,
         ),
         fillerDuplicateGroup: intEnv(
           env,
           "AI_FILLER_DUPLICATE_GROUP_BATCH_SIZE",
-          8,
+          12,
         ),
       },
       backgroundModelTimeoutMs: intEnv(
         env,
         "AI_BACKGROUND_MODEL_TIMEOUT_MS",
-        90_000,
+        120_000,
       ),
       backgroundModelTimeoutCeilingMs: intEnv(
         env,

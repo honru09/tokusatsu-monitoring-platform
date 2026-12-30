@@ -153,8 +153,23 @@ export const DEFAULT_FILLER_FAILURE_COOLDOWN_MS = 6 * 60 * 60_000;
 export const DEFAULT_FILLER_CYCLE_TIME_BUDGET_MS = 180_000;
 export const DEFAULT_FILLER_MARKET_RETRY_COOLDOWN_MS = 15 * 60_000;
 const MAX_LAST_ERRORS_PER_CATEGORY = 3;
-const ADAPTIVE_BATCH_CLEAN_RECOVERY_STREAK = 4;
-const ADAPTIVE_BATCH_STALE_RESET_MS = 60 * 60_000;
+const ADAPTIVE_BATCH_CLEAN_RECOVERY_STREAK = 2;
+const ADAPTIVE_BATCH_STALE_RESET_MS = 30 * 60_000;
+const ADAPTIVE_BATCH_HEALTHY_SUCCESS_RATE = 0.95;
+const ADAPTIVE_BATCH_HEALTHY_MIN_ATTEMPTS = 5;
+const ADAPTIVE_BATCH_HEALTHY_TIMEOUT_WINDOW_MS = 10 * 60_000;
+const ADAPTIVE_BATCH_HEALTHY_TIMEOUT_THRESHOLD = 2;
+const DEFAULT_ADAPTIVE_HEALTHY_FLOOR = 8;
+const DEFAULT_ADAPTIVE_DEGRADED_FLOOR = 4;
+const FILLER_SETTLED_RATE_WINDOW_MS = 60 * 60_000;
+const FILLER_AI_TASKS = [
+  "translation",
+  "classification",
+  "bulk_filter",
+  "cross_validation",
+  "market_analysis",
+] as const;
+const FILLER_AI_TASK_SET = new Set<string>(FILLER_AI_TASKS);
 
 const MARKET_HARD_STOP_CODES = new Set([
   "AI_GATEWAY_NOT_CONFIGURED",
@@ -276,6 +291,8 @@ export type FillerConfig = {
   backfillBatchSize: number;
   deepAnalysisBatchSize: number;
   duplicateGroupBatchSize: number;
+  adaptiveHealthyFloor: number;
+  adaptiveDegradedFloor: number;
   marketSegmentsPerCycle: number;
   batchCharBudget: number;
   maxBatchesPerCycle: number;
@@ -313,6 +330,23 @@ export function fillerConfigFromEnv(
   env: Record<string, string | undefined> = process.env,
 ): FillerConfig {
   const master = envFlag(env, "AI_FILLER_ENABLED", true);
+  const adaptiveHealthyFloor = envPositiveInt(
+    env,
+    "AI_FILLER_ADAPTIVE_HEALTHY_FLOOR",
+    DEFAULT_ADAPTIVE_HEALTHY_FLOOR,
+    2,
+    40,
+  );
+  const adaptiveDegradedFloor = Math.min(
+    adaptiveHealthyFloor,
+    envPositiveInt(
+      env,
+      "AI_FILLER_ADAPTIVE_DEGRADED_FLOOR",
+      DEFAULT_ADAPTIVE_DEGRADED_FLOOR,
+      2,
+      40,
+    ),
+  );
   return {
     enabled: master,
     switches: {
@@ -327,24 +361,26 @@ export function fillerConfigFromEnv(
     backfillBatchSize: envPositiveInt(
       env,
       "AI_FILLER_BACKFILL_BATCH_SIZE",
-      6,
+      10,
       1,
       80,
     ),
     deepAnalysisBatchSize: envPositiveInt(
       env,
       "AI_FILLER_DEEP_ANALYSIS_BATCH_SIZE",
-      6,
+      10,
       1,
       80,
     ),
     duplicateGroupBatchSize: envPositiveInt(
       env,
       "AI_FILLER_DUPLICATE_GROUP_BATCH_SIZE",
-      8,
+      12,
       1,
       60,
     ),
+    adaptiveHealthyFloor,
+    adaptiveDegradedFloor,
     marketSegmentsPerCycle: envPositiveInt(
       env,
       "AI_FILLER_MARKET_SEGMENTS_PER_CYCLE",
@@ -1318,7 +1354,13 @@ export class AiFillerService {
   private readonly adaptiveBatchState: Partial<
     Record<
       "backfill" | "deep_analysis" | "duplicate_detection",
-      { limit: number; cleanStreak: number; shrunkAtMs: number }
+      {
+        limit: number;
+        cleanStreak: number;
+        shrunkAtMs: number;
+        recentTimeoutCount: number;
+        lastTimeoutAtMs: number;
+      }
     >
   > = {};
 
@@ -1327,6 +1369,37 @@ export class AiFillerService {
     private readonly gateway: AiGatewayService,
     private readonly productAi: ProductAiService,
   ) {}
+
+  private isAdaptiveHealthy(
+    kind: "backfill" | "deep_analysis" | "duplicate_detection",
+  ): { provenHealthy: boolean; degraded: boolean; successRate: number | null } {
+    const category = this.todayRunCounters[kind];
+    const categoryAttempts = category.processed + category.failed;
+    if (categoryAttempts >= ADAPTIVE_BATCH_HEALTHY_MIN_ATTEMPTS) {
+      const rate = category.processed / categoryAttempts;
+      return {
+        provenHealthy: rate >= ADAPTIVE_BATCH_HEALTHY_SUCCESS_RATE,
+        degraded: rate < ADAPTIVE_BATCH_HEALTHY_SUCCESS_RATE,
+        successRate: rate,
+      };
+    }
+    let totalProcessed = 0;
+    let totalFailed = 0;
+    for (const k of FILLER_WORKLOAD_ORDER) {
+      totalProcessed += this.todayRunCounters[k].processed;
+      totalFailed += this.todayRunCounters[k].failed;
+    }
+    const totalAttempts = totalProcessed + totalFailed;
+    if (totalAttempts >= ADAPTIVE_BATCH_HEALTHY_MIN_ATTEMPTS) {
+      const rate = totalProcessed / totalAttempts;
+      return {
+        provenHealthy: rate >= ADAPTIVE_BATCH_HEALTHY_SUCCESS_RATE,
+        degraded: rate < ADAPTIVE_BATCH_HEALTHY_SUCCESS_RATE,
+        successRate: rate,
+      };
+    }
+    return { provenHealthy: false, degraded: false, successRate: null };
+  }
 
   private effectiveBatchSizeFor(
     kind: "backfill" | "deep_analysis" | "duplicate_detection",
@@ -1346,30 +1419,92 @@ export class AiFillerService {
     kind: "backfill" | "deep_analysis" | "duplicate_detection",
     timedOutSliceSize: number,
     configuredBatchSize: number,
+    cfg: Pick<FillerConfig, "adaptiveHealthyFloor" | "adaptiveDegradedFloor">,
     nowMs: number,
   ): void {
+    const healthyFloor = Math.min(
+      configuredBatchSize,
+      cfg.adaptiveHealthyFloor,
+    );
+    const degradedFloor = Math.min(healthyFloor, cfg.adaptiveDegradedFloor);
+    const health = this.isAdaptiveHealthy(kind);
+    const existing = this.adaptiveBatchState[kind];
+    const withinTimeoutWindow =
+      existing != null &&
+      existing.lastTimeoutAtMs > 0 &&
+      nowMs - existing.lastTimeoutAtMs <=
+        ADAPTIVE_BATCH_HEALTHY_TIMEOUT_WINDOW_MS;
+    const recentTimeoutCount = withinTimeoutWindow
+      ? existing.recentTimeoutCount + 1
+      : 1;
+
+    if (health.provenHealthy) {
+      const currentLimit = existing?.limit ?? configuredBatchSize;
+      // When success rate is >=95%, tolerate a single isolated transient timeout
+      // so one outlier does not throttle throughput across the next cycles.
+      if (recentTimeoutCount < ADAPTIVE_BATCH_HEALTHY_TIMEOUT_THRESHOLD) {
+        this.adaptiveBatchState[kind] = {
+          limit: currentLimit,
+          cleanStreak: 0,
+          shrunkAtMs: existing?.shrunkAtMs ?? nowMs,
+          recentTimeoutCount,
+          lastTimeoutAtMs: nowMs,
+        };
+        return;
+      }
+      // Sustained timeouts while still >=95%: step down gently (-2) but hold at healthyFloor (default 8).
+      const steppedLimit = Math.max(
+        healthyFloor,
+        Math.min(
+          configuredBatchSize,
+          Math.min(currentLimit, timedOutSliceSize) - 2,
+        ),
+      );
+      this.adaptiveBatchState[kind] = {
+        limit: steppedLimit,
+        cleanStreak: 0,
+        shrunkAtMs: nowMs,
+        recentTimeoutCount: 0,
+        lastTimeoutAtMs: nowMs,
+      };
+      return;
+    }
+
+    // Cold start (<5 attempts) or degraded (<95% success): halve to stop timeout loops,
+    // floored at degradedFloor (default 4) unless configuredBatchSize is smaller.
     const nextLimit = Math.max(
-      2,
+      degradedFloor,
       Math.min(configuredBatchSize, Math.floor(timedOutSliceSize / 2)),
     );
-    const existing = this.adaptiveBatchState[kind];
     this.adaptiveBatchState[kind] = {
       limit: existing ? Math.min(existing.limit, nextLimit) : nextLimit,
       cleanStreak: 0,
       shrunkAtMs: nowMs,
+      recentTimeoutCount,
+      lastTimeoutAtMs: nowMs,
     };
   }
 
   private recordCleanBatchSuccess(
     kind: "backfill" | "deep_analysis" | "duplicate_detection",
     configuredBatchSize: number,
+    cfg: Pick<FillerConfig, "adaptiveHealthyFloor" | "adaptiveDegradedFloor">,
     nowMs: number,
   ): void {
     const state = this.adaptiveBatchState[kind];
     if (!state) return;
     state.cleanStreak += 1;
     if (state.cleanStreak >= ADAPTIVE_BATCH_CLEAN_RECOVERY_STREAK) {
-      const nextLimit = Math.min(configuredBatchSize, state.limit + 1);
+      const health = this.isAdaptiveHealthy(kind);
+      const healthyFloor = Math.min(
+        configuredBatchSize,
+        cfg.adaptiveHealthyFloor,
+      );
+      const step = health.degraded ? 1 : 2;
+      const nextCandidate = health.provenHealthy
+        ? Math.max(healthyFloor, state.limit + step)
+        : state.limit + step;
+      const nextLimit = Math.min(configuredBatchSize, nextCandidate);
       if (nextLimit >= configuredBatchSize) {
         delete this.adaptiveBatchState[kind];
       } else {
@@ -1377,6 +1512,8 @@ export class AiFillerService {
           limit: nextLimit,
           cleanStreak: 0,
           shrunkAtMs: nowMs,
+          recentTimeoutCount: 0,
+          lastTimeoutAtMs: 0,
         };
       }
     }
@@ -1505,6 +1642,10 @@ export class AiFillerService {
       marketBriefDbPeriodStart("weekly_report", weekStart, index),
     );
 
+    const recentWindowStart = new Date(
+      Math.max(dayStart.getTime(), now.getTime() - FILLER_SETTLED_RATE_WINDOW_MS),
+    );
+
     const [
       publicTotal,
       backfillRemaining,
@@ -1513,6 +1654,7 @@ export class AiFillerService {
       priceGuidesToday,
       weeklyReportsThisWeek,
       todayTaskRuns,
+      recentTaskRuns,
     ] = await Promise.all([
       canQueryItem
         ? this.prisma.item.count({ where: publicWhere }).catch(() => 0)
@@ -1594,6 +1736,24 @@ export class AiFillerService {
             })
             .catch(() => [])
         : Promise.resolve([]),
+      canGroupRuns
+        ? this.prisma.aiRun
+            .groupBy({
+              by: ["task", "status"],
+              where: {
+                quotaGroup: MEGASEEK_DAILY_GROUP,
+                task: { in: [...FILLER_AI_TASKS] },
+                startedAt: { gte: recentWindowStart, lte: now },
+              },
+              _sum: {
+                quotaReservation: true,
+                inputTokens: true,
+                outputTokens: true,
+              },
+              _count: { _all: true },
+            })
+            .catch(() => [])
+        : Promise.resolve([]),
     ]);
 
     const taskTokenMap = new Map<string, number>();
@@ -1624,13 +1784,47 @@ export class AiFillerService {
           row.task,
           (taskUncertainMap.get(row.task) ?? 0) + uncertain,
         );
-      } else if (status !== "running") {
+      } else if (status !== "running" && status !== "cached") {
         taskSettledMap.set(
           row.task,
           (taskSettledMap.get(row.task) ?? 0) + reserved,
         );
       }
     }
+
+    let recentWindowSettledTokens = 0;
+    for (const row of recentTaskRuns as Array<{
+      task: string;
+      status?: string | null;
+      _sum?: {
+        quotaReservation?: number | null;
+        inputTokens?: number | null;
+        outputTokens?: number | null;
+      };
+    }>) {
+      if (!FILLER_AI_TASK_SET.has(row.task)) continue;
+      const reserved = Number(row._sum?.quotaReservation ?? 0);
+      const measured =
+        Number(row._sum?.inputTokens ?? 0) + Number(row._sum?.outputTokens ?? 0);
+      const status = row.status ?? "succeeded";
+      if (status === "failed") {
+        if (measured > 0) {
+          recentWindowSettledTokens += Math.min(reserved, measured);
+        }
+      } else if (status !== "running" && status !== "cached") {
+        recentWindowSettledTokens += reserved;
+      }
+    }
+    const effectiveRecentWindowMs = Math.max(
+      60_000,
+      now.getTime() - recentWindowStart.getTime(),
+    );
+    const settledRatePerDay =
+      recentWindowSettledTokens > 0
+        ? Math.round(
+            (recentWindowSettledTokens / effectiveRecentWindowMs) * 86_400_000,
+          )
+        : null;
 
     const totalMarketTargets = MARKET_CONTENT_SEGMENTS.length * 2;
     const processedMarketTargets = Math.min(
@@ -1686,6 +1880,8 @@ export class AiFillerService {
     return {
       enabled: cfg.enabled,
       switches: cfg.switches,
+      successRate: runStats.todayRunStatsSummary.successRate,
+      settledRatePerDay,
       adaptiveBatchSizes: {
         backfill: this.effectiveBatchSizeFor("backfill", cfg.backfillBatchSize, nowMs),
         deep_analysis: this.effectiveBatchSizeFor(
@@ -2577,6 +2773,7 @@ export class AiFillerService {
           | undefined;
         let batchHardInterrupted = false;
         let batchErrorRequests = 0;
+        let batchRecordedAdaptiveTimeout = false;
 
         try {
           outcome = await executeSplittableBatch(
@@ -2679,11 +2876,19 @@ export class AiFillerService {
               onSplit: (slice, splitError) => {
                 const detail = extractGatewayErrorDetails(splitError);
                 const splitNow = currentNow();
-                if (/(?:TIMEOUT|GATEWAY_DEADLINE)/i.test(detail.code)) {
+                // Only actual upstream model TIMEOUT shrinks adaptive batch size
+                // (never queue-wait GATEWAY_DEADLINE false positives), and at most
+                // once per batch so recursive splits never cascade-collapse batch size.
+                if (
+                  !batchRecordedAdaptiveTimeout &&
+                  /\bTIMEOUT\b/i.test(detail.code)
+                ) {
+                  batchRecordedAdaptiveTimeout = true;
                   this.recordBatchTimeoutShrink(
                     mode,
                     slice.length,
                     configuredBatchSize,
+                    cfg,
                     splitNow.getTime(),
                   );
                 }
@@ -2770,6 +2975,7 @@ export class AiFillerService {
           this.recordCleanBatchSuccess(
             mode,
             configuredBatchSize,
+            cfg,
             currentNow().getTime(),
           );
         }
@@ -3241,6 +3447,7 @@ export class AiFillerService {
         let batchFailedGroups = 0;
         let batchErrorRequests = 0;
         let batchHardInterrupted = false;
+        let batchRecordedAdaptiveTimeout = false;
         let outcome:
           | Awaited<ReturnType<typeof executeSplittableBatch<DuplicateCandidateGroup, Record<string, unknown>>>>
           | undefined;
@@ -3455,11 +3662,16 @@ export class AiFillerService {
               onSplit: (slice, splitError) => {
                 const detail = extractGatewayErrorDetails(splitError);
                 const splitNow = currentNow();
-                if (/(?:TIMEOUT|GATEWAY_DEADLINE)/i.test(detail.code)) {
+                if (
+                  !batchRecordedAdaptiveTimeout &&
+                  /\bTIMEOUT\b/i.test(detail.code)
+                ) {
+                  batchRecordedAdaptiveTimeout = true;
                   this.recordBatchTimeoutShrink(
                     "duplicate_detection",
                     slice.length,
                     configuredDupBatchSize,
+                    cfg,
                     splitNow.getTime(),
                   );
                 }
@@ -3526,6 +3738,7 @@ export class AiFillerService {
           this.recordCleanBatchSuccess(
             "duplicate_detection",
             configuredDupBatchSize,
+            cfg,
             currentNow().getTime(),
           );
         }

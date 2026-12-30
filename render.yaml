@@ -132,11 +132,15 @@ services:
       - key: AI_FILLER_MARKET_CONTENT_ENABLED
         value: "true"
       - key: AI_FILLER_BACKFILL_BATCH_SIZE
-        value: "6"
+        value: "10"
       - key: AI_FILLER_DEEP_ANALYSIS_BATCH_SIZE
-        value: "6"
+        value: "10"
       - key: AI_FILLER_DUPLICATE_GROUP_BATCH_SIZE
+        value: "12"
+      - key: AI_FILLER_ADAPTIVE_HEALTHY_FLOOR
         value: "8"
+      - key: AI_FILLER_ADAPTIVE_DEGRADED_FLOOR
+        value: "4"
       - key: AI_FILLER_MARKET_SEGMENTS_PER_CYCLE
         value: "2"
       - key: AI_FILLER_BATCH_CHAR_BUDGET

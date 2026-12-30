@@ -48,10 +48,12 @@ export async function sendRecommendationTelemetryEvents(
     return clean;
   });
 
+  const baseUrl = apiBaseUrl.replace(/\/+$/, "");
   for (let i = 0; i < sanitized.length; i += TELEMETRY_BATCH_LIMIT) {
     const chunk = sanitized.slice(i, i + TELEMETRY_BATCH_LIMIT);
-    await fetcher(`${apiBaseUrl}/collaboration/telemetry/events`, {
+    await fetcher(`${baseUrl}/collaboration/telemetry/events`, {
       method: "POST",
+      credentials: "same-origin",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ accountId, events: chunk }),
       keepalive: true,

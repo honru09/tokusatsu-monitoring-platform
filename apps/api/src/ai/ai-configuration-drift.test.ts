@@ -108,9 +108,11 @@ describe("AI configuration drift", () => {
     expect(envExample.get("AI_UNCERTAIN_SETTLE_AFTER_MS")).toBe("600000");
     expect(envExample.get("AI_UNCERTAIN_TIMEOUT_SETTLE_RATIO")).toBe("0.35");
     expect(envExample.get("AI_FILLER_ENABLED")).toBe("true");
-    expect(envExample.get("AI_FILLER_BACKFILL_BATCH_SIZE")).toBe("6");
-    expect(envExample.get("AI_FILLER_DEEP_ANALYSIS_BATCH_SIZE")).toBe("6");
-    expect(envExample.get("AI_FILLER_DUPLICATE_GROUP_BATCH_SIZE")).toBe("8");
+    expect(envExample.get("AI_FILLER_BACKFILL_BATCH_SIZE")).toBe("10");
+    expect(envExample.get("AI_FILLER_DEEP_ANALYSIS_BATCH_SIZE")).toBe("10");
+    expect(envExample.get("AI_FILLER_DUPLICATE_GROUP_BATCH_SIZE")).toBe("12");
+    expect(envExample.get("AI_FILLER_ADAPTIVE_HEALTHY_FLOOR")).toBe("8");
+    expect(envExample.get("AI_FILLER_ADAPTIVE_DEGRADED_FLOOR")).toBe("4");
     expect(envExample.get("AI_FILLER_MARKET_SEGMENTS_PER_CYCLE")).toBe("2");
     expect(envExample.get("AI_FILLER_BATCH_CHAR_BUDGET")).toBe("120000");
     expect(envExample.get("AI_FILLER_MAX_BATCHES_PER_CYCLE")).toBe("4");
@@ -141,6 +143,11 @@ describe("AI configuration drift", () => {
     expect(compose).toContain("AI_FILLER_INTERVAL_MS: ${AI_FILLER_INTERVAL_MS:-6000}");
     expect(compose).toContain("AI_FILLER_MAX_BATCHES_PER_CYCLE: ${AI_FILLER_MAX_BATCHES_PER_CYCLE:-4}");
     expect(compose).toContain("AI_FILLER_BATCH_CONCURRENCY: ${AI_FILLER_BATCH_CONCURRENCY:-2}");
+    expect(compose).toContain("AI_FILLER_BACKFILL_BATCH_SIZE: ${AI_FILLER_BACKFILL_BATCH_SIZE:-10}");
+    expect(compose).toContain("AI_FILLER_DEEP_ANALYSIS_BATCH_SIZE: ${AI_FILLER_DEEP_ANALYSIS_BATCH_SIZE:-10}");
+    expect(compose).toContain("AI_FILLER_DUPLICATE_GROUP_BATCH_SIZE: ${AI_FILLER_DUPLICATE_GROUP_BATCH_SIZE:-12}");
+    expect(compose).toContain("AI_FILLER_ADAPTIVE_HEALTHY_FLOOR: ${AI_FILLER_ADAPTIVE_HEALTHY_FLOOR:-8}");
+    expect(compose).toContain("AI_FILLER_ADAPTIVE_DEGRADED_FLOOR: ${AI_FILLER_ADAPTIVE_DEGRADED_FLOOR:-4}");
     expect(compose).toContain("AI_BACKGROUND_MODEL_TIMEOUT_MS: ${AI_BACKGROUND_MODEL_TIMEOUT_MS:-120000}");
     expect(compose).toContain("AI_BACKGROUND_MODEL_TIMEOUT_CEILING_MS: ${AI_BACKGROUND_MODEL_TIMEOUT_CEILING_MS:-180000}");
     expect(compose).toContain("AI_FILLER_RPM: ${AI_FILLER_RPM:-9}");
