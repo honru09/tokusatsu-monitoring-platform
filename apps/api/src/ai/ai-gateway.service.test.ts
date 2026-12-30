@@ -1860,6 +1860,76 @@ describe("AI task timeout budgets", () => {
     };
     expect(body.code).toBe("AI_GATEWAY_DEADLINE_EXCEEDED");
     expect(body.attempts?.[0]?.message).toContain("[QUEUE_WAIT_DEADLINE]");
-    expect(gateway.deadlineBudgetSnapshot(Date.now()).queueDeadlineTimeouts15m).toBe(1);
+    const snap = gateway.deadlineBudgetSnapshot(Date.now());
+    expect(snap.queueDeadlineTimeouts15m).toBe(1);
+    expect(snap.byKind.backfill).toMatchObject({
+      samples15m: 1,
+      queueDeadlineTimeouts15m: 1,
+      executionDeadlineTimeouts15m: 0,
+    });
+    expect(snap.byKind.deep_analysis.samples15m).toBe(0);
+  });
+
+  it("R14: tracks per-kind queueWait stats in deadlineBudgetSnapshot().byKind across backfill, deep_analysis, and duplicate_detection", async () => {
+    vi.useFakeTimers();
+    const startMs = Date.UTC(2026, 11, 31, 5, 0, 0);
+    vi.setSystemTime(startMs);
+    configure(megaseekCase, "free");
+    process.env.AI_DEADLINE_BUDGET_SPLIT_ENABLED = "true";
+    process.env.AI_GATEWAY_QUEUE_BUDGET_MS = "90000";
+
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      text: async () =>
+        JSON.stringify({
+          model: MEGASEEK_MODEL,
+          choices: [{ message: { content: '{"ok":true}' } }],
+          usage: { prompt_tokens: 1_000, completion_tokens: 500, total_tokens: 1_500 },
+        }),
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    const { gateway } = service();
+
+    // 1. backfill (classification) waits 12s in cooldown then succeeds
+    await gateway.globalAdmission.setCooldown(startMs + 12_000);
+    const p1 = gateway.executeJson({
+      ...request("r14-bykind-bf"),
+      task: "classification",
+      priority: "background",
+    });
+    await vi.advanceTimersByTimeAsync(12_500);
+    await p1;
+
+    // 2. deep_analysis (bulk_filter) succeeds with 0ms queue wait
+    await gateway.executeJson({
+      ...request("r14-bykind-deep"),
+      task: "bulk_filter",
+      priority: "background",
+    });
+
+    // 3. duplicate_detection (cross_validation) succeeds with 0ms queue wait
+    await gateway.executeJson({
+      ...request("r14-bykind-dup"),
+      task: "cross_validation",
+      priority: "background",
+    });
+
+    const snap = gateway.deadlineBudgetSnapshot(Date.now());
+    expect(snap.samples15m).toBe(3);
+    expect(snap.byKind.backfill.samples15m).toBe(1);
+    expect(snap.byKind.backfill.avgQueueWaitMs).toBeGreaterThanOrEqual(12_000);
+    expect(snap.byKind.backfill.p95QueueWaitMs).toBeGreaterThanOrEqual(12_000);
+    expect(snap.byKind.deep_analysis).toMatchObject({
+      samples15m: 1,
+      queueDeadlineTimeouts15m: 0,
+      avgQueueWaitMs: 0,
+    });
+    expect(snap.byKind.duplicate_detection).toMatchObject({
+      samples15m: 1,
+      queueDeadlineTimeouts15m: 0,
+      avgQueueWaitMs: 0,
+    });
   });
 });

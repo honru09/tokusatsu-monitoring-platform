@@ -125,7 +125,8 @@ describe("AI configuration drift", () => {
     expect(envExample.get("AI_FILLER_CONCURRENCY")).toBe("3");
     expect(envExample.get("AI_FILLER_PREFETCH_ENABLED")).toBe("true");
     expect(envExample.get("AI_FILLER_PREFETCH_TTL_MS")).toBe("180000");
-    expect(envExample.get("AI_FILLER_PREFETCH_QUEUE_DEPTH")).toBe("2");
+    expect(envExample.get("AI_FILLER_PREFETCH_QUEUE_DEPTH")).toBe("3");
+    expect(envExample.get("AI_FILLER_PREFETCH_ADVANCE_ENABLED")).toBe("true");
     expect(envExample.get("AI_FILLER_PIPELINE_MULTI_KIND")).toBe("true");
     expect(envExample.get("AI_FILLER_SIZE_BUCKETING_ENABLED")).toBe("true");
     expect(envExample.get("AI_FILLER_OUTPUT_BUDGET_SIZING_ENABLED")).toBe("true");
@@ -153,6 +154,12 @@ describe("AI configuration drift", () => {
     expect(envExample.get("AI_FILLER_LONG_TAIL_GOVERNOR_ENABLED")).toBe("true");
     expect(envExample.get("AI_FILLER_LONG_TAIL_PRE_SPLIT_TARGET_MS")).toBe("95000");
     expect(envExample.get("AI_FILLER_LONG_TAIL_SLOW_THRESHOLD_MS")).toBe("110000");
+    expect(envExample.get("AI_FILLER_BACKFILL_TAIL_GOVERNOR_ENABLED")).toBe("true");
+    expect(envExample.get("AI_FILLER_BACKFILL_PRE_SPLIT_TARGET_MS")).toBe("72000");
+    expect(envExample.get("AI_FILLER_BACKFILL_PREDICTED_OUTPUT_TOKEN_TARGET")).toBe("6200");
+    expect(envExample.get("AI_FILLER_DISPATCH_GATE_ENABLED")).toBe("true");
+    expect(envExample.get("AI_FILLER_DISPATCH_QUEUE_BUFFER")).toBe("1");
+    expect(envExample.get("AI_FILLER_DISPATCH_MAX_EST_QUEUE_WAIT_MS")).toBe("60000");
     expect(envExample.get("AI_DEADLINE_BUDGET_SPLIT_ENABLED")).toBe("true");
     expect(envExample.get("AI_GATEWAY_QUEUE_BUDGET_MS")).toBe("90000");
     expect(envExample.get("AI_GATEWAY_REALTIME_QUEUE_BUDGET_MS")).toBe("15000");
@@ -203,7 +210,8 @@ describe("AI configuration drift", () => {
     expect(compose).toContain("AI_FILLER_RPM: ${AI_FILLER_RPM:-9}");
     expect(compose).toContain("AI_FILLER_PREFETCH_ENABLED: ${AI_FILLER_PREFETCH_ENABLED:-true}");
     expect(compose).toContain("AI_FILLER_PREFETCH_TTL_MS: ${AI_FILLER_PREFETCH_TTL_MS:-180000}");
-    expect(compose).toContain("AI_FILLER_PREFETCH_QUEUE_DEPTH: ${AI_FILLER_PREFETCH_QUEUE_DEPTH:-2}");
+    expect(compose).toContain("AI_FILLER_PREFETCH_QUEUE_DEPTH: ${AI_FILLER_PREFETCH_QUEUE_DEPTH:-3}");
+    expect(compose).toContain("AI_FILLER_PREFETCH_ADVANCE_ENABLED: ${AI_FILLER_PREFETCH_ADVANCE_ENABLED:-true}");
     expect(compose).toContain("AI_FILLER_PIPELINE_MULTI_KIND: ${AI_FILLER_PIPELINE_MULTI_KIND:-true}");
     expect(compose).toContain("AI_FILLER_SIZE_BUCKETING_ENABLED: ${AI_FILLER_SIZE_BUCKETING_ENABLED:-true}");
     expect(compose).toContain("AI_FILLER_OUTPUT_BUDGET_SIZING_ENABLED: ${AI_FILLER_OUTPUT_BUDGET_SIZING_ENABLED:-true}");
@@ -231,6 +239,12 @@ describe("AI configuration drift", () => {
     expect(compose).toContain("AI_FILLER_LONG_TAIL_GOVERNOR_ENABLED: ${AI_FILLER_LONG_TAIL_GOVERNOR_ENABLED:-true}");
     expect(compose).toContain("AI_FILLER_LONG_TAIL_PRE_SPLIT_TARGET_MS: ${AI_FILLER_LONG_TAIL_PRE_SPLIT_TARGET_MS:-95000}");
     expect(compose).toContain("AI_FILLER_LONG_TAIL_SLOW_THRESHOLD_MS: ${AI_FILLER_LONG_TAIL_SLOW_THRESHOLD_MS:-110000}");
+    expect(compose).toContain("AI_FILLER_BACKFILL_TAIL_GOVERNOR_ENABLED: ${AI_FILLER_BACKFILL_TAIL_GOVERNOR_ENABLED:-true}");
+    expect(compose).toContain("AI_FILLER_BACKFILL_PRE_SPLIT_TARGET_MS: ${AI_FILLER_BACKFILL_PRE_SPLIT_TARGET_MS:-72000}");
+    expect(compose).toContain("AI_FILLER_BACKFILL_PREDICTED_OUTPUT_TOKEN_TARGET: ${AI_FILLER_BACKFILL_PREDICTED_OUTPUT_TOKEN_TARGET:-6200}");
+    expect(compose).toContain("AI_FILLER_DISPATCH_GATE_ENABLED: ${AI_FILLER_DISPATCH_GATE_ENABLED:-true}");
+    expect(compose).toContain("AI_FILLER_DISPATCH_QUEUE_BUFFER: ${AI_FILLER_DISPATCH_QUEUE_BUFFER:-1}");
+    expect(compose).toContain("AI_FILLER_DISPATCH_MAX_EST_QUEUE_WAIT_MS: ${AI_FILLER_DISPATCH_MAX_EST_QUEUE_WAIT_MS:-60000}");
     expect(compose).toContain("AI_DEADLINE_BUDGET_SPLIT_ENABLED: ${AI_DEADLINE_BUDGET_SPLIT_ENABLED:-true}");
     expect(compose).toContain("AI_GATEWAY_QUEUE_BUDGET_MS: ${AI_GATEWAY_QUEUE_BUDGET_MS:-90000}");
     expect(compose).toContain("AI_GATEWAY_REALTIME_QUEUE_BUDGET_MS: ${AI_GATEWAY_REALTIME_QUEUE_BUDGET_MS:-15000}");

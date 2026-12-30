@@ -69,6 +69,28 @@ export type IdleSlotBorrowBlockedReason =
   | "recent_realtime_activity"
   | "startup_idle_warmup";
 
+export type ZeroIdleReasonKey =
+  | "startup_warmup"
+  | "cooldown_429"
+  | "quota_stopped"
+  | "rpm_or_pacing_wait"
+  | "prefetch_miss_or_db_fetch"
+  | "persist_or_dispatch_gap"
+  | "no_pending_work"
+  | "worker_poll_or_unscheduled";
+
+export type AdmissionIdleHintKind =
+  | "prefetch_miss_or_db_fetch"
+  | "persist_handoff"
+  | "no_pending_work"
+  | "dispatch_gate_deferred";
+
+export type ZeroIdleReasonBreakdown = {
+  totalIdleIntervals: number;
+  totalIdleSeconds: number;
+  byReason: Record<ZeroIdleReasonKey, { count: number; seconds: number }>;
+};
+
 export type SlotUtilizationSnapshot = {
   windowSeconds: number;
   effectiveWindowSeconds: number;
@@ -84,6 +106,7 @@ export type SlotUtilizationSnapshot = {
   fullSaturationSeconds: number;
   zeroActiveIdleSeconds: number;
   zeroActiveIdleRatio: number;
+  zeroIdleReasons: ZeroIdleReasonBreakdown;
   activeCount: number;
   activeBackgroundCount: number;
   activeRealtimeCount: number;
@@ -94,6 +117,17 @@ export type SlotUtilizationSnapshot = {
 
 const SLOT_UTILIZATION_WINDOW_MS = 15 * 60_000;
 const MAX_COMPLETED_LEASE_SPANS = 5_000;
+const MAX_IDLE_HINT_RECORDS = 2_000;
+const ZERO_IDLE_REASON_KEYS: readonly ZeroIdleReasonKey[] = [
+  "startup_warmup",
+  "cooldown_429",
+  "quota_stopped",
+  "rpm_or_pacing_wait",
+  "prefetch_miss_or_db_fetch",
+  "persist_or_dispatch_gap",
+  "no_pending_work",
+  "worker_poll_or_unscheduled",
+];
 
 export type AdmissionRedisClient = {
   eval(
@@ -437,6 +471,16 @@ export class GlobalAiAdmissionController {
     endedAtMs: number;
   }> = [];
 
+  // R14 zero-idle attribution telemetry (mutually exclusive reason breakdown)
+  private firstLeaseAcquiredAtMs = 0;
+  private readonly cooldownSpans: Array<{ startedAtMs: number; endedAtMs: number }> = [];
+  private readonly rpmDeniedTimestamps: number[] = [];
+  private readonly idleHints: Array<{
+    kind: AdmissionIdleHintKind;
+    startedAtMs: number;
+    endedAtMs: number;
+  }> = [];
+
   // Local fallback state (used ONLY when Redis is not configured and not required)
   private localGeneration = 0;
   private localCooldownUntilMs = 0;
@@ -698,12 +742,34 @@ export class GlobalAiAdmissionController {
     return this.activeRealtimeLeases.size;
   }
 
+  /**
+   * R14: Records an external lifecycle span (prefetch miss / DB fetch, DB persist
+   * handoff, no pending work, or dispatch gate deferral) so zero-active idle
+   * intervals in slotUtilization15m can be attributed to real root causes.
+   */
+  recordIdleHint(
+    kind: AdmissionIdleHintKind,
+    startedAtMs: number,
+    endedAtMs: number,
+  ): void {
+    if (!Number.isFinite(startedAtMs) || !Number.isFinite(endedAtMs)) return;
+    const start = Math.floor(startedAtMs);
+    const end = Math.max(start + 1, Math.floor(endedAtMs));
+    this.idleHints.push({ kind, startedAtMs: start, endedAtMs: end });
+    if (this.idleHints.length > MAX_IDLE_HINT_RECORDS) {
+      this.idleHints.splice(0, this.idleHints.length - MAX_IDLE_HINT_RECORDS);
+    }
+  }
+
   private recordTrackedLeaseAcquire(
     leaseId: string,
     priority: AdmissionPriority,
     nowMs: number,
     leaseMs: number,
   ): void {
+    if (this.firstLeaseAcquiredAtMs === 0 || nowMs < this.firstLeaseAcquiredAtMs) {
+      this.firstLeaseAcquiredAtMs = nowMs;
+    }
     this.trackedDispatches.push({ at: nowMs, priority, leaseId });
     this.trackedActiveLeases.set(leaseId, {
       priority,
@@ -771,6 +837,24 @@ export class GlobalAiAdmissionController {
         this.completedLeaseSpans.length - MAX_COMPLETED_LEASE_SPANS,
       );
     }
+    while (
+      this.cooldownSpans.length > 0 &&
+      this.cooldownSpans[0]!.endedAtMs <= spanCutoff
+    ) {
+      this.cooldownSpans.shift();
+    }
+    while (
+      this.rpmDeniedTimestamps.length > 0 &&
+      this.rpmDeniedTimestamps[0]! <= spanCutoff
+    ) {
+      this.rpmDeniedTimestamps.shift();
+    }
+    while (
+      this.idleHints.length > 0 &&
+      this.idleHints[0]!.endedAtMs <= spanCutoff
+    ) {
+      this.idleHints.shift();
+    }
   }
 
   /**
@@ -829,23 +913,138 @@ export class GlobalAiAdmissionController {
       addSpan(entry.priority, entry.acquiredAtMs, nowMs, false);
     }
 
-    // Sweep-line to measure exact wall-clock seconds with >=1 active lease and
-    // >=effectiveBgConcurrency active leases (full saturation).
+    // Sweep-line to measure exact wall-clock seconds with >=1 active lease,
+    // >=effectiveBgConcurrency active leases (full saturation), and exact
+    // zero-active idle intervals with root-cause attribution (R14).
     allEvents.sort((a, b) => (a.at !== b.at ? a.at - b.at : a.delta - b.delta));
     let activeBusyMs = 0;
     let fullSaturationMs = 0;
     let curConc = 0;
     let prevAt = windowStart;
     const saturationTarget = Math.max(1, limits.effectiveBgConcurrency);
+    const idleIntervals: Array<{ start: number; end: number }> = [];
     for (const ev of allEvents) {
       if (ev.at > prevAt) {
         const dt = ev.at - prevAt;
         if (curConc >= 1) activeBusyMs += dt;
+        else idleIntervals.push({ start: prevAt, end: ev.at });
         if (curConc >= saturationTarget) fullSaturationMs += dt;
       }
       curConc += ev.delta;
       prevAt = ev.at;
     }
+    if (nowMs > prevAt) {
+      const dt = nowMs - prevAt;
+      if (curConc >= 1) activeBusyMs += dt;
+      else idleIntervals.push({ start: prevAt, end: nowMs });
+      if (curConc >= saturationTarget) fullSaturationMs += dt;
+    }
+
+    const byReasonMs = {} as Record<
+      ZeroIdleReasonKey,
+      { count: number; ms: number }
+    >;
+    for (const key of ZERO_IDLE_REASON_KEYS) {
+      byReasonMs[key] = { count: 0, ms: 0 };
+    }
+    const overlapsSpan = (
+      spans: ReadonlyArray<{ startedAtMs: number; endedAtMs: number }>,
+      start: number,
+      end: number,
+      slackMs = 0,
+    ) =>
+      spans.some(
+        (s) => s.endedAtMs + slackMs >= start && s.startedAtMs - slackMs <= end,
+      );
+    const classifyZeroIdleInterval = (
+      start: number,
+      end: number,
+    ): ZeroIdleReasonKey => {
+      const dur = end - start;
+      // 1. Cold boot before any lease has ever been acquired since process start
+      if (
+        start <= this.createdAtMs + 500 &&
+        (this.firstLeaseAcquiredAtMs === 0 || end <= this.firstLeaseAcquiredAtMs)
+      ) {
+        return "startup_warmup";
+      }
+      // 2. Explicit 429 / account cooldown overlap
+      if (overlapsSpan(this.cooldownSpans, start, end, 250)) {
+        return "cooldown_429";
+      }
+      // 3. Quota 95% hard stop
+      if (quotaState === "stopped") {
+        return "quota_stopped";
+      }
+      // 4. Rolling RPM or probe spacing denial during this idle gap
+      if (
+        this.rpmDeniedTimestamps.some(
+          (ts) => ts >= start - 250 && ts <= end + 250,
+        )
+      ) {
+        return "rpm_or_pacing_wait";
+      }
+      // 5. Cold DB candidate scan / prefetch miss recorded during this idle gap
+      if (
+        this.idleHints.some(
+          (h) =>
+            h.kind === "prefetch_miss_or_db_fetch" &&
+            h.endedAtMs + 500 >= start &&
+            h.startedAtMs - 500 <= end,
+        )
+      ) {
+        return "prefetch_miss_or_db_fetch";
+      }
+      // 6. Explicit no_pending_work signal
+      if (
+        this.idleHints.some(
+          (h) =>
+            h.kind === "no_pending_work" &&
+            h.endedAtMs + 1_000 >= start &&
+            h.startedAtMs - 1_000 <= end,
+        )
+      ) {
+        return "no_pending_work";
+      }
+      // 7. DB persist handoff or short (<5s) inter-batch dispatch handoff gap
+      if (
+        dur <= 5_000 ||
+        this.idleHints.some(
+          (h) =>
+            h.kind === "persist_handoff" &&
+            h.endedAtMs + 500 >= start &&
+            h.startedAtMs - 500 <= end,
+        )
+      ) {
+        return "persist_or_dispatch_gap";
+      }
+      return "worker_poll_or_unscheduled";
+    };
+
+    let attributedIdleMs = 0;
+    for (const interval of idleIntervals) {
+      const dur = Math.max(0, interval.end - interval.start);
+      if (dur <= 0) continue;
+      const reason = classifyZeroIdleInterval(interval.start, interval.end);
+      byReasonMs[reason].count += 1;
+      byReasonMs[reason].ms += dur;
+      attributedIdleMs += dur;
+    }
+    const zeroIdleByReason = {} as Record<
+      ZeroIdleReasonKey,
+      { count: number; seconds: number }
+    >;
+    for (const key of ZERO_IDLE_REASON_KEYS) {
+      zeroIdleByReason[key] = {
+        count: byReasonMs[key].count,
+        seconds: Number((byReasonMs[key].ms / 1_000).toFixed(2)),
+      };
+    }
+    const zeroIdleReasons: ZeroIdleReasonBreakdown = {
+      totalIdleIntervals: idleIntervals.length,
+      totalIdleSeconds: Number((attributedIdleMs / 1_000).toFixed(2)),
+      byReason: zeroIdleByReason,
+    };
 
     const inFlightSlotSeconds = inFlightSlotMs / 1_000;
     const bgInFlightSlotSeconds = bgInFlightSlotMs / 1_000;
@@ -889,6 +1088,7 @@ export class GlobalAiAdmissionController {
       zeroActiveIdleRatio: Number(
         (zeroActiveIdleMs / effectiveWindowMs).toFixed(4),
       ),
+      zeroIdleReasons,
       activeCount,
       activeBackgroundCount,
       activeRealtimeCount: this.activeRealtimeCount(nowMs),
@@ -1070,6 +1270,12 @@ export class GlobalAiAdmissionController {
   async setCooldown(cooldownUntilMs: number): Promise<void> {
     const nowMs = this.now();
     this.localCooldownUntilMs = Math.max(this.localCooldownUntilMs, cooldownUntilMs);
+    if (cooldownUntilMs > nowMs) {
+      this.cooldownSpans.push({ startedAtMs: nowMs, endedAtMs: cooldownUntilMs });
+      if (this.cooldownSpans.length > MAX_IDLE_HINT_RECORDS) {
+        this.cooldownSpans.splice(0, this.cooldownSpans.length - MAX_IDLE_HINT_RECORDS);
+      }
+    }
     if (!this.redis) return;
     const ttlMs = Math.max(1, cooldownUntilMs - nowMs);
     try {
@@ -1344,12 +1550,21 @@ export class GlobalAiAdmissionController {
         const granted = Number(raw[0]) === 1;
         const serverNowMs = Number(raw[3] ?? callNowMs);
         if (!granted) {
+          const reason = String(raw[1]) as Exclude<
+            Extract<AdmissionAttemptResult, { granted: false }>["reason"],
+            "redis_unavailable"
+          >;
+          if (
+            reason === "rpm_hard_cap" ||
+            reason === "rpm_total_cap" ||
+            reason === "rpm_background_cap" ||
+            reason === "pacing_spacing"
+          ) {
+            this.rpmDeniedTimestamps.push(callNowMs);
+          }
           return {
             granted: false,
-            reason: String(raw[1]) as Exclude<
-              Extract<AdmissionAttemptResult, { granted: false }>["reason"],
-              "redis_unavailable"
-            >,
+            reason,
             waitMs: Math.max(1, Number(raw[2] ?? 250)),
             serverNowMs,
           };
@@ -1493,6 +1708,7 @@ export class GlobalAiAdmissionController {
     }
 
     if (this.localDispatches.length >= limits.hardRpmLimit) {
+      this.rpmDeniedTimestamps.push(nowMs);
       const oldest = this.localDispatches[0]!;
       return {
         granted: false,
@@ -1502,6 +1718,7 @@ export class GlobalAiAdmissionController {
       };
     }
     if (priority !== "realtime" && this.localDispatches.length >= limits.totalRpmLimit) {
+      this.rpmDeniedTimestamps.push(nowMs);
       const oldest = this.localDispatches[0]!;
       return {
         granted: false,
@@ -1513,6 +1730,7 @@ export class GlobalAiAdmissionController {
     if (priority === "background") {
       const bgDispatches = this.localDispatches.filter((d) => d.priority === "background");
       if (bgDispatches.length >= limits.backgroundRpmLimit) {
+        this.rpmDeniedTimestamps.push(nowMs);
         const oldestBg = bgDispatches[0]!;
         return {
           granted: false,
@@ -1532,6 +1750,7 @@ export class GlobalAiAdmissionController {
       this.localLastDispatchMs > 0 &&
       nowMs - this.localLastDispatchMs < effectiveMinSpacingMs
     ) {
+      this.rpmDeniedTimestamps.push(nowMs);
       return {
         granted: false,
         reason: "pacing_spacing",
@@ -1608,6 +1827,7 @@ export class GlobalAiAdmissionController {
       lastRealtimeAtMs: this.lastRealtimeAtMs > 0 ? this.lastRealtimeAtMs : null,
       lastRateLimitAtMs: this.lastRateLimitAtMs > 0 ? this.lastRateLimitAtMs : null,
       cooldownActive: this.localCooldownUntilMs > nowMs,
+      cooldownRemainingMs: Math.max(0, this.localCooldownUntilMs - nowMs),
       cleanSuccessStreak: this.cleanSuccessStreak,
       post429CleanSuccessStreak: this.post429CleanSuccessStreak,
       limits,
