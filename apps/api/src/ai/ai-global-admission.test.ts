@@ -715,4 +715,204 @@ describe("K05 Global Concurrency, Rolling-Window Pacing & Redis Fail-Closed", ()
       borrowBlockedReason: null,
     });
   });
+
+  it("R13: stepped 429 recovery probes effBg 2->3 after 2m short cooldown + 3 clean successes under conservative RPM/spacing guardrails, exits early at 6 clean successes, escalates on repeat probe 429, and rolls back to 15m lock", async () => {
+    let nowMs = Date.UTC(2026, 11, 31, 1, 0, 0);
+    const redis = new MockAdmissionRedis(nowMs);
+    const controller = new GlobalAiAdmissionController({
+      redis,
+      redisRequired: true,
+      hardRpmLimit: 10,
+      totalRpmLimit: 9,
+      backgroundRpmLimit: 8,
+      maxConcurrency: 3,
+      backgroundMaxConcurrency: 2,
+      idleSlotBorrowEnabled: true,
+      idleSlotBorrowIdleMs: 60_000,
+      idleSlotBorrow429CooldownMs: 15 * 60_000,
+      stepped429RecoveryEnabled: true,
+      idleSlotBorrow429ShortCooldownMs: 120_000,
+      idleSlotBorrow429ProbeCleanStreak: 3,
+      idleSlotBorrow429FullCleanStreak: 6,
+      idleSlotBorrow429ProbeBgRpm: 7,
+      idleSlotBorrow429ProbeMinSpacingMs: 7_500,
+      cleanWindowMs: 30_000,
+      cleanSuccessesPerStep: 2,
+      leaseMs: 30_000,
+      now: () => nowMs,
+    });
+
+    // Warm up 60s -> normal effBg=3, bgRpm=8
+    nowMs += 60_000;
+    redis.serverNowMs = nowMs;
+    expect(controller.effectiveLimits("normal", nowMs)).toMatchObject({
+      effectiveBgConcurrency: 3,
+      backgroundRpmLimit: 8,
+      borrowedSlot: true,
+      rateLimitRecovery: { stage: "normal", probeActive: false },
+    });
+
+    // Trigger 2 consecutive 429s -> rateMultiplier=0.64, bgSlotPenalty=1, effBg=1, stage="cooldown"
+    await controller.recordRateLimitBackoff({
+      cooldownUntilMs: nowMs + 60_000,
+      throttleMultiplier: 0.8,
+      dropBackgroundSlot: true,
+    });
+    await controller.recordRateLimitBackoff({
+      cooldownUntilMs: nowMs + 60_000,
+      throttleMultiplier: 0.8,
+      dropBackgroundSlot: true,
+    });
+    expect(controller.effectiveLimits("normal", nowMs)).toMatchObject({
+      rateMultiplier: 0.64,
+      backgroundSlotPenalty: 1,
+      effectiveBgConcurrency: 1,
+      borrowedSlot: false,
+      rateLimitRecovery: { stage: "cooldown", escalationLevel: 1 },
+    });
+
+    // Step 1 (cooldown 60s + 30s cleanWindow = 90s): 2 clean successes -> rateMultiplier 0.64->0.8 AND bgSlotPenalty 1->0 (effBg 1->2!)
+    nowMs += 90_000;
+    redis.serverNowMs = nowMs;
+    controller.recordSuccess(nowMs);
+    const step1 = controller.recordSuccess(nowMs);
+    expect(step1).toEqual({ steppedUp: true, rateMultiplier: 0.8, backgroundSlotPenalty: 0 });
+    expect(controller.effectiveLimits("normal", nowMs)).toMatchObject({
+      rateMultiplier: 0.8,
+      backgroundSlotPenalty: 0,
+      effectiveBgConcurrency: 2,
+      rateLimitRecovery: { stage: "rate_rebound", post429CleanSuccessStreak: 2 },
+    });
+
+    // Step 2 (+30s = 120s): 2 more clean successes -> rateMultiplier 0.8->1.0!
+    // Because escalationLevel=1 (2 recent 429s), activeShortCooldownMs = 120s * 2.5 = 300s (5m)
+    nowMs += 30_000;
+    redis.serverNowMs = nowMs;
+    controller.recordSuccess(nowMs);
+    controller.recordSuccess(nowMs);
+    expect(controller.effectiveLimits("normal", nowMs)).toMatchObject({
+      rateMultiplier: 1,
+      effectiveBgConcurrency: 2,
+      borrowedSlot: false,
+      borrowBlockedReason: "recent_rate_limit_429",
+      rateLimitRecovery: {
+        stage: "borrow_short_cooldown",
+        activeShortCooldownMs: 300_000,
+        post429CleanSuccessStreak: 4,
+      },
+    });
+
+    // Advance past 300s short cooldown (+180s = 300s since 429, streak=4 >= probeTarget=3, < fullTarget=6):
+    // Enters borrow_probe: effBg 2->3 with conservative bgRpm=7 and 7500ms min spacing (never > hardRpm 10 / bgRpm 8)!
+    nowMs += 180_000;
+    redis.serverNowMs = nowMs;
+    expect(controller.effectiveLimits("normal", nowMs)).toMatchObject({
+      hardRpmLimit: 10,
+      totalRpmLimit: 9,
+      backgroundRpmLimit: 7,
+      effectiveBgConcurrency: 3,
+      borrowedSlot: true,
+      borrowBlockedReason: null,
+      probeMinSpacingMs: 7_500,
+      rateLimitRecovery: {
+        stage: "borrow_probe",
+        probeActive: true,
+        probeBgRpmCap: 7,
+        probeMinSpacingMs: 7_500,
+      },
+    });
+
+    // During borrow_probe, tryAcquire enforces 7500ms spacing so slot 3 cannot burst!
+    const p1 = await controller.tryAcquire({ priority: "background" });
+    expect(p1.granted).toBe(true);
+    const p2TooFast = await controller.tryAcquire({ priority: "background" });
+    expect(p2TooFast.granted).toBe(false);
+    if (!p2TooFast.granted) {
+      expect(p2TooFast.reason).toBe("pacing_spacing");
+    }
+    nowMs += 7_500;
+    redis.serverNowMs = nowMs;
+    const p2Ok = await controller.tryAcquire({ priority: "background" });
+    expect(p2Ok.granted).toBe(true);
+    if (p1.granted) await p1.lease.release();
+    if (p2Ok.granted) await p2Ok.lease.release();
+
+    // 2 more clean successes (total 6 >= fullCleanStreakTarget=6): exits recovery early -> full bgRpm=8, effBg=3, 0 spacing!
+    controller.recordSuccess(nowMs);
+    controller.recordSuccess(nowMs);
+    expect(controller.effectiveLimits("normal", nowMs)).toMatchObject({
+      backgroundRpmLimit: 8,
+      effectiveBgConcurrency: 3,
+      borrowedSlot: true,
+      probeMinSpacingMs: 0,
+      rateLimitRecovery: {
+        stage: "normal",
+        probeActive: false,
+        post429CleanSuccessStreak: 6,
+      },
+    });
+
+    // K19 rollback: disabling stepped recovery restores legacy 15m full lock
+    controller.setStepped429RecoveryPolicy({ enabled: false });
+    expect(controller.effectiveLimits("normal", nowMs)).toMatchObject({
+      effectiveBgConcurrency: 2,
+      borrowedSlot: false,
+      borrowBlockedReason: "recent_rate_limit_429",
+    });
+  });
+
+  it("R13: single 429 probes slot 3 after 2m short cooldown + 3 clean successes, and escalates cooldown immediately if a 429 hits during borrow_probe", async () => {
+    let nowMs = Date.UTC(2026, 11, 31, 2, 0, 0);
+    const controller = new GlobalAiAdmissionController({
+      backgroundRpmLimit: 8,
+      backgroundMaxConcurrency: 2,
+      idleSlotBorrowEnabled: true,
+      idleSlotBorrowIdleMs: 60_000,
+      idleSlotBorrow429CooldownMs: 15 * 60_000,
+      stepped429RecoveryEnabled: true,
+      idleSlotBorrow429ShortCooldownMs: 120_000,
+      idleSlotBorrow429ProbeCleanStreak: 3,
+      idleSlotBorrow429FullCleanStreak: 6,
+      cleanWindowMs: 30_000,
+      cleanSuccessesPerStep: 2,
+      now: () => nowMs,
+    });
+
+    nowMs += 60_000;
+    await controller.recordRateLimitBackoff({
+      cooldownUntilMs: nowMs + 60_000,
+      throttleMultiplier: 0.8,
+      dropBackgroundSlot: true,
+    });
+
+    // After 120s short cooldown + 3 clean successes -> immediately probes slot 3 (effBg=3)
+    nowMs += 120_000;
+    controller.recordSuccess(nowMs);
+    controller.recordSuccess(nowMs); // restores 0.8->1.0 & bgSlotPenalty=0
+    controller.recordSuccess(nowMs); // streak=3 -> enters borrow_probe!
+    expect(controller.effectiveLimits("normal", nowMs)).toMatchObject({
+      effectiveBgConcurrency: 3,
+      borrowedSlot: true,
+      backgroundRpmLimit: 7,
+      rateLimitRecovery: {
+        stage: "borrow_probe",
+        escalationLevel: 0,
+        activeShortCooldownMs: 120_000,
+        probeActive: true,
+      },
+    });
+
+    // A new 429 hits DURING borrow_probe -> escalates to level 2 (full 15m lock) to protect 429 baseline!
+    await controller.recordRateLimitBackoff({
+      cooldownUntilMs: nowMs + 60_000,
+      throttleMultiplier: 0.8,
+      dropBackgroundSlot: true,
+    });
+    expect(controller.effectiveLimits("normal", nowMs).rateLimitRecovery).toMatchObject({
+      stage: "cooldown",
+      escalationLevel: 2,
+      activeShortCooldownMs: 15 * 60_000,
+      probeActive: false,
+    });
+  });
 });

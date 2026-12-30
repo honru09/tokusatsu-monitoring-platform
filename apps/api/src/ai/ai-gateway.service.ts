@@ -49,6 +49,14 @@ import {
   zhipuResourcePolicy,
 } from "./zhipu.policy.js";
 import {
+  MEGASEEK_ADMISSION_CLEAN_SUCCESSES_PER_STEP,
+  MEGASEEK_ADMISSION_CLEAN_WINDOW_MS,
+  MEGASEEK_GATEWAY_EXECUTION_HEADROOM_MS,
+  MEGASEEK_GATEWAY_QUEUE_BUDGET_MS,
+  MEGASEEK_GATEWAY_REALTIME_QUEUE_BUDGET_MS,
+  MEGASEEK_GATEWAY_TOTAL_DEADLINE_CEILING_MS,
+} from "./ai-config.js";
+import {
   AI_ROUTE_REVISION,
   MEGASEEK_BACKGROUND_MAX_CONCURRENCY,
   MEGASEEK_BACKGROUND_RPM_LIMIT,
@@ -119,6 +127,12 @@ export type AiGatewayRequest<
   bypassCache?: boolean;
   /** Optional per-request model timeout override (clamped to task/background ceiling). */
   timeoutMs?: number;
+  /** R13: Optional queue/admission wait budget override (kept separate from execution budget). */
+  queueBudgetMs?: number;
+  /** R13: Optional execution phase budget override (refreshed on upstream dispatch). */
+  executionBudgetMs?: number;
+  /** R13: Optional pre-dispatch estimated upstream execution duration for long-tail budget sizing. */
+  estimatedExecutionMs?: number;
 };
 
 export function resolveRequestPriority(
@@ -157,8 +171,190 @@ export type AiGatewayResult<T> = {
   timing?: {
     admissionWaitMs: number;
     upstreamMs: number;
+    queueWaitBudgetMs?: number;
+    executionBudgetMs?: number;
+    executionDeadlineRefreshed?: boolean;
   };
 };
+
+export type GatewayDeadlineBudget = {
+  splitEnabled: boolean;
+  queueWaitBudgetMs: number;
+  executionBudgetMs: number;
+  executionHeadroomMs: number;
+  totalBudgetMs: number;
+};
+
+export type GatewayDeadlineBudgetStats15m = {
+  windowSeconds: number;
+  splitEnabled: boolean;
+  defaultQueueWaitBudgetMs: number;
+  realtimeQueueWaitBudgetMs: number;
+  executionHeadroomMs: number;
+  totalDeadlineCeilingMs: number;
+  samples15m: number;
+  refreshedExecutionDeadlines15m: number;
+  queueDeadlineTimeouts15m: number;
+  executionDeadlineTimeouts15m: number;
+  avgQueueWaitMs: number | null;
+  p95QueueWaitMs: number | null;
+  maxQueueWaitMs: number | null;
+  avgExecutionBudgetMs: number | null;
+  avgExecutionUsedMs: number | null;
+  avgExecutionBudgetUtilization: number | null;
+};
+
+const DEADLINE_BUDGET_WINDOW_MS = 15 * 60_000;
+const MAX_DEADLINE_BUDGET_EVENTS = 1_000;
+
+function parseBoundedMs(
+  value: string | undefined,
+  fallback: number,
+  min: number,
+  max: number,
+) {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.max(min, Math.min(max, Math.floor(parsed)));
+}
+
+/**
+ * R13: Splits the gateway deadline into separate queue/admission wait budget and
+ * execution budget so queueing/cooldown wait does not starve execution time.
+ * Roll back via AI_DEADLINE_BUDGET_SPLIT_ENABLED=false to restore legacy combined
+ * deadline behavior.
+ */
+export function resolveGatewayDeadlineBudget(params: {
+  task: AiTask;
+  priority: AiRequestPriority;
+  gatewayDeadlineMs: number;
+  timeoutMs?: number;
+  queueBudgetMs?: number;
+  executionBudgetMs?: number;
+  estimatedExecutionMs?: number;
+  env?: Record<string, string | undefined>;
+}): GatewayDeadlineBudget {
+  const env = params.env ?? process.env;
+  const switches = readAiOpsSwitches(env);
+  const splitEnabled = switches.deadlineBudgetSplitEnabled;
+  const baseExecutionMs = resolveModelTimeoutMs(
+    params.task,
+    params.executionBudgetMs ?? params.timeoutMs,
+    env,
+  );
+  const isBackgroundTask =
+    params.task === "translation" ||
+    params.task === "classification" ||
+    params.task === "bulk_filter" ||
+    params.task === "cross_validation" ||
+    params.task === "market_analysis";
+  const executionCeilingMs = isBackgroundTask
+    ? backgroundModelTimeoutCeilingMs(env)
+    : 30_000;
+
+  let executionBudgetMs = baseExecutionMs;
+  if (
+    splitEnabled &&
+    params.priority === "background" &&
+    typeof params.estimatedExecutionMs === "number" &&
+    Number.isFinite(params.estimatedExecutionMs) &&
+    params.estimatedExecutionMs > 0
+  ) {
+    // Give long-tail batches sufficient execution budget (1.35x estimate, clamped
+    // to background ceiling) so slow valid generations are not cut off mid-flight.
+    const estimatedNeed = Math.ceil(params.estimatedExecutionMs * 1.35);
+    executionBudgetMs = Math.max(
+      baseExecutionMs,
+      Math.min(executionCeilingMs, estimatedNeed),
+    );
+  }
+
+  if (!splitEnabled) {
+    return {
+      splitEnabled: false,
+      queueWaitBudgetMs: params.gatewayDeadlineMs,
+      executionBudgetMs,
+      executionHeadroomMs: 0,
+      totalBudgetMs: params.gatewayDeadlineMs,
+    };
+  }
+
+  const defaultQueueBudgetMs =
+    params.priority === "background"
+      ? parseBoundedMs(
+          env.AI_GATEWAY_QUEUE_BUDGET_MS,
+          MEGASEEK_GATEWAY_QUEUE_BUDGET_MS,
+          5_000,
+          180_000,
+        )
+      : parseBoundedMs(
+          env.AI_GATEWAY_REALTIME_QUEUE_BUDGET_MS,
+          MEGASEEK_GATEWAY_REALTIME_QUEUE_BUDGET_MS,
+          2_000,
+          60_000,
+        );
+  const requestedQueueMs =
+    typeof params.queueBudgetMs === "number" &&
+    Number.isFinite(params.queueBudgetMs)
+      ? Math.max(2_000, Math.min(180_000, Math.floor(params.queueBudgetMs)))
+      : defaultQueueBudgetMs;
+  const executionHeadroomMs = parseBoundedMs(
+    env.AI_GATEWAY_EXECUTION_HEADROOM_MS,
+    MEGASEEK_GATEWAY_EXECUTION_HEADROOM_MS,
+    0,
+    30_000,
+  );
+  const totalDeadlineCeilingMs = parseBoundedMs(
+    env.AI_GATEWAY_TOTAL_DEADLINE_CEILING_MS,
+    MEGASEEK_GATEWAY_TOTAL_DEADLINE_CEILING_MS,
+    60_000,
+    345_000,
+  );
+
+  // Respect explicitly tightened AI_GATEWAY_DEADLINE_MS (<120s) for tests or strict SLAs.
+  const explicitlyTightened =
+    env.AI_GATEWAY_DEADLINE_MS !== undefined &&
+    params.gatewayDeadlineMs < 120_000;
+
+  if (params.priority === "background" && !explicitlyTightened) {
+    const combined =
+      requestedQueueMs + executionBudgetMs + executionHeadroomMs;
+    const totalBudgetMs = Math.min(
+      totalDeadlineCeilingMs,
+      Math.max(params.gatewayDeadlineMs, combined),
+    );
+    const queueWaitBudgetMs = Math.min(
+      requestedQueueMs,
+      Math.max(5_000, totalBudgetMs - executionBudgetMs),
+    );
+    return {
+      splitEnabled: true,
+      queueWaitBudgetMs,
+      executionBudgetMs,
+      executionHeadroomMs,
+      totalBudgetMs,
+    };
+  }
+
+  const totalBudgetMs = params.gatewayDeadlineMs;
+  const queueWaitBudgetMs = Math.min(
+    requestedQueueMs,
+    Math.max(1_000, Math.floor(totalBudgetMs * 0.4)),
+  );
+  return {
+    splitEnabled: true,
+    queueWaitBudgetMs,
+    executionBudgetMs: Math.min(
+      executionBudgetMs,
+      Math.max(5_000, totalBudgetMs),
+    ),
+    executionHeadroomMs: Math.min(
+      executionHeadroomMs,
+      Math.max(0, totalBudgetMs - queueWaitBudgetMs),
+    ),
+    totalBudgetMs,
+  };
+}
 
 export function backgroundModelTimeoutCeilingMs(
   env: Record<string, string | undefined> = process.env,
@@ -326,6 +522,9 @@ type ChatPayload = {
   __timing?: {
     admissionWaitMs: number;
     upstreamMs: number;
+    queueWaitBudgetMs?: number;
+    executionBudgetMs?: number;
+    executionDeadlineRefreshed?: boolean;
   };
 };
 
@@ -966,16 +1165,35 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
     idleSlotBorrowEnabled: readAiOpsSwitches().idleSlotBorrowEnabled,
     idleSlotBorrowIdleMs: readAiOpsSwitches().idleSlotBorrowIdleMs,
     idleSlotBorrow429CooldownMs: readAiOpsSwitches().idleSlotBorrow429CooldownMs,
+    stepped429RecoveryEnabled: readAiOpsSwitches().stepped429RecoveryEnabled,
+    idleSlotBorrow429ShortCooldownMs:
+      readAiOpsSwitches().idleSlotBorrow429ShortCooldownMs,
+    idleSlotBorrow429ProbeCleanStreak:
+      readAiOpsSwitches().idleSlotBorrow429ProbeCleanStreak,
+    idleSlotBorrow429FullCleanStreak:
+      readAiOpsSwitches().idleSlotBorrow429FullCleanStreak,
+    idleSlotBorrow429ProbeBgRpm:
+      readAiOpsSwitches().idleSlotBorrow429ProbeBgRpm,
+    idleSlotBorrow429ProbeMinSpacingMs:
+      readAiOpsSwitches().idleSlotBorrow429ProbeMinSpacingMs,
     cleanWindowMs: Number.isFinite(Number(process.env.AI_ADMISSION_CLEAN_WINDOW_MS))
       ? Number(process.env.AI_ADMISSION_CLEAN_WINDOW_MS)
-      : 60_000,
+      : MEGASEEK_ADMISSION_CLEAN_WINDOW_MS,
     cleanSuccessesPerStep: Number.isFinite(
       Number(process.env.AI_ADMISSION_CLEAN_SUCCESSES_PER_STEP),
     )
       ? Number(process.env.AI_ADMISSION_CLEAN_SUCCESSES_PER_STEP)
-      : 3,
+      : MEGASEEK_ADMISSION_CLEAN_SUCCESSES_PER_STEP,
     redisRequired: readAiOpsSwitches().globalAdmissionRedisRequired,
   });
+  private readonly deadlineBudgetEvents: Array<{
+    atMs: number;
+    queueWaitMs: number;
+    executionBudgetMs: number;
+    executionUsedMs: number;
+    refreshed: boolean;
+    timeoutPhase?: "queue_wait" | "execution";
+  }> = [];
   private admissionRedis?: Redis;
   private cleanWindowRecoveryTimer?: ReturnType<typeof setInterval>;
   private lastKnownQuotaState: GatewayQuotaState = "normal";
@@ -1650,13 +1868,7 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
         : 0;
     const tokenBucket = this.tokenBucket.snapshot(now.getTime(), quotaState);
     const switches = readAiOpsSwitches();
-    this.globalAdmission.setBackgroundMaxConcurrency(
-      switches.backgroundMaxConcurrency,
-    );
-    this.globalAdmission.setBackgroundRpmLimit(switches.backgroundRpmLimit);
-    this.globalAdmission.setIdleSlotBorrowEnabled(
-      switches.idleSlotBorrowEnabled,
-    );
+    this.syncGlobalAdmissionSwitches(switches);
     const fifteenMinAgo = new Date(
       now.getTime() - switches.idleSlotBorrow429CooldownMs,
     );
@@ -1762,6 +1974,8 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
       effectiveBgConcurrency: admission.limits.effectiveBgConcurrency,
       borrowedSlot: admission.limits.borrowedSlot,
       borrowBlockedReason: admission.limits.borrowBlockedReason,
+      rateLimitRecovery: admission.rateLimitRecovery,
+      deadlineBudget: this.deadlineBudgetSnapshot(now.getTime()),
       slotUtilization15m: admission.slotUtilization15m,
       remainingLocalBudget: remainingDailyBudget,
       remainingDailyBudget,
@@ -2120,8 +2334,18 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
         message: "图片地址必须是无凭据的公网 HTTPS URL",
         retryable: false,
       });
+    const priority = resolveRequestPriority(request);
     const gatewayDeadlineMs = this.gatewayDeadlineMs();
-    const deadlineAt = Date.now() + gatewayDeadlineMs;
+    const deadlineBudget = resolveGatewayDeadlineBudget({
+      task: request.task,
+      priority,
+      gatewayDeadlineMs,
+      timeoutMs: request.timeoutMs,
+      queueBudgetMs: request.queueBudgetMs,
+      executionBudgetMs: request.executionBudgetMs,
+      estimatedExecutionMs: request.estimatedExecutionMs,
+    });
+    const deadlineAt = Date.now() + deadlineBudget.totalBudgetMs;
     const dataClass = request.dataClass ?? "user_private";
     const costPolicy = this.costPolicy(request.costPolicy);
     const responseSchema = request.responseSchema;
@@ -2132,7 +2356,6 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
         message: "AI 服务尚未配置，请添加至少一个模型服务凭证",
       });
 
-    const priority = resolveRequestPriority(request);
     const switches = readAiOpsSwitches();
     if (priority === "background" && switches.backgroundDisabled) {
       throw new ServiceUnavailableException({
@@ -2555,6 +2778,7 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
           quotaState,
           candidateDeadlineAt,
           deadlineAt,
+          deadlineBudget,
           () => {
             requestDispatchedToUpstream = true;
           },
@@ -2863,7 +3087,8 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
         ? { deferred: true, quotaResetAt: nextUtcDay().toISOString() }
         : {}),
       retryable: true,
-      deadlineMs: gatewayDeadlineMs,
+      deadlineMs: deadlineBudget.totalBudgetMs,
+      deadlineBudget,
       dataClass,
       costPolicy,
       attempts: errors,
@@ -3192,6 +3417,154 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
     return DEFAULT_RATE_LIMIT_RETRY_DELAY_MS;
   }
 
+  private syncGlobalAdmissionSwitches(
+    switches: ReturnType<typeof readAiOpsSwitches>,
+  ) {
+    this.globalAdmission.setBackgroundMaxConcurrency(
+      switches.backgroundMaxConcurrency,
+    );
+    this.globalAdmission.setBackgroundRpmLimit(switches.backgroundRpmLimit);
+    this.globalAdmission.setIdleSlotBorrowEnabled(
+      switches.idleSlotBorrowEnabled,
+    );
+    this.globalAdmission.setStepped429RecoveryPolicy({
+      enabled: switches.stepped429RecoveryEnabled,
+      shortCooldownMs: switches.idleSlotBorrow429ShortCooldownMs,
+      probeCleanStreak: switches.idleSlotBorrow429ProbeCleanStreak,
+      fullCleanStreak: switches.idleSlotBorrow429FullCleanStreak,
+      probeBgRpm: switches.idleSlotBorrow429ProbeBgRpm,
+      probeMinSpacingMs: switches.idleSlotBorrow429ProbeMinSpacingMs,
+    });
+  }
+
+  private recordDeadlineBudgetEvent(event: {
+    atMs: number;
+    queueWaitMs: number;
+    executionBudgetMs: number;
+    executionUsedMs: number;
+    refreshed: boolean;
+    timeoutPhase?: "queue_wait" | "execution";
+  }) {
+    this.deadlineBudgetEvents.push({
+      atMs: event.atMs,
+      queueWaitMs: Math.max(0, Math.round(event.queueWaitMs)),
+      executionBudgetMs: Math.max(0, Math.round(event.executionBudgetMs)),
+      executionUsedMs: Math.max(0, Math.round(event.executionUsedMs)),
+      refreshed: event.refreshed,
+      ...(event.timeoutPhase ? { timeoutPhase: event.timeoutPhase } : {}),
+    });
+    const cutoff = event.atMs - DEADLINE_BUDGET_WINDOW_MS;
+    while (
+      this.deadlineBudgetEvents.length > 0 &&
+      this.deadlineBudgetEvents[0]!.atMs < cutoff
+    ) {
+      this.deadlineBudgetEvents.shift();
+    }
+    if (this.deadlineBudgetEvents.length > MAX_DEADLINE_BUDGET_EVENTS) {
+      this.deadlineBudgetEvents.splice(
+        0,
+        this.deadlineBudgetEvents.length - MAX_DEADLINE_BUDGET_EVENTS,
+      );
+    }
+  }
+
+  deadlineBudgetSnapshot(
+    nowMs = Date.now(),
+    env: Record<string, string | undefined> = process.env,
+  ): GatewayDeadlineBudgetStats15m {
+    const cutoff = nowMs - DEADLINE_BUDGET_WINDOW_MS;
+    while (
+      this.deadlineBudgetEvents.length > 0 &&
+      this.deadlineBudgetEvents[0]!.atMs < cutoff
+    ) {
+      this.deadlineBudgetEvents.shift();
+    }
+    const switches = readAiOpsSwitches(env);
+    const defaultQueueWaitBudgetMs = parseBoundedMs(
+      env.AI_GATEWAY_QUEUE_BUDGET_MS,
+      MEGASEEK_GATEWAY_QUEUE_BUDGET_MS,
+      5_000,
+      180_000,
+    );
+    const realtimeQueueWaitBudgetMs = parseBoundedMs(
+      env.AI_GATEWAY_REALTIME_QUEUE_BUDGET_MS,
+      MEGASEEK_GATEWAY_REALTIME_QUEUE_BUDGET_MS,
+      2_000,
+      60_000,
+    );
+    const executionHeadroomMs = parseBoundedMs(
+      env.AI_GATEWAY_EXECUTION_HEADROOM_MS,
+      MEGASEEK_GATEWAY_EXECUTION_HEADROOM_MS,
+      0,
+      30_000,
+    );
+    const totalDeadlineCeilingMs = parseBoundedMs(
+      env.AI_GATEWAY_TOTAL_DEADLINE_CEILING_MS,
+      MEGASEEK_GATEWAY_TOTAL_DEADLINE_CEILING_MS,
+      60_000,
+      345_000,
+    );
+
+    const samples = this.deadlineBudgetEvents;
+    let refreshedExecutionDeadlines15m = 0;
+    let queueDeadlineTimeouts15m = 0;
+    let executionDeadlineTimeouts15m = 0;
+    let queueSum = 0;
+    let maxQueue = 0;
+    let execBudgetSum = 0;
+    let execUsedSum = 0;
+    let execUsedCount = 0;
+    let utilSum = 0;
+    let utilCount = 0;
+    const queueWaits: number[] = [];
+
+    for (const ev of samples) {
+      if (ev.refreshed) refreshedExecutionDeadlines15m += 1;
+      if (ev.timeoutPhase === "queue_wait") queueDeadlineTimeouts15m += 1;
+      if (ev.timeoutPhase === "execution") executionDeadlineTimeouts15m += 1;
+      queueSum += ev.queueWaitMs;
+      if (ev.queueWaitMs > maxQueue) maxQueue = ev.queueWaitMs;
+      queueWaits.push(ev.queueWaitMs);
+      execBudgetSum += ev.executionBudgetMs;
+      if (ev.executionUsedMs > 0) {
+        execUsedSum += ev.executionUsedMs;
+        execUsedCount += 1;
+        if (ev.executionBudgetMs > 0) {
+          utilSum += Math.min(1.5, ev.executionUsedMs / ev.executionBudgetMs);
+          utilCount += 1;
+        }
+      }
+    }
+    queueWaits.sort((a, b) => a - b);
+    const p95QueueWaitMs =
+      queueWaits.length > 0
+        ? queueWaits[Math.min(queueWaits.length - 1, Math.ceil(queueWaits.length * 0.95) - 1)]!
+        : null;
+
+    return {
+      windowSeconds: Math.round(DEADLINE_BUDGET_WINDOW_MS / 1_000),
+      splitEnabled: switches.deadlineBudgetSplitEnabled,
+      defaultQueueWaitBudgetMs,
+      realtimeQueueWaitBudgetMs,
+      executionHeadroomMs,
+      totalDeadlineCeilingMs,
+      samples15m: samples.length,
+      refreshedExecutionDeadlines15m,
+      queueDeadlineTimeouts15m,
+      executionDeadlineTimeouts15m,
+      avgQueueWaitMs:
+        samples.length > 0 ? Math.round(queueSum / samples.length) : null,
+      p95QueueWaitMs,
+      maxQueueWaitMs: samples.length > 0 ? maxQueue : null,
+      avgExecutionBudgetMs:
+        samples.length > 0 ? Math.round(execBudgetSum / samples.length) : null,
+      avgExecutionUsedMs:
+        execUsedCount > 0 ? Math.round(execUsedSum / execUsedCount) : null,
+      avgExecutionBudgetUtilization:
+        utilCount > 0 ? Number((utilSum / utilCount).toFixed(4)) : null,
+    };
+  }
+
   private async acquireGlobalAdmissionLease(
     provider: AiProvider,
     priority: AiRequestPriority,
@@ -3201,13 +3574,7 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
   ): Promise<GlobalAdmissionLease | undefined> {
     if (provider !== "megaseek") return undefined;
     const switches = readAiOpsSwitches();
-    this.globalAdmission.setBackgroundMaxConcurrency(
-      switches.backgroundMaxConcurrency,
-    );
-    this.globalAdmission.setBackgroundRpmLimit(switches.backgroundRpmLimit);
-    this.globalAdmission.setIdleSlotBorrowEnabled(
-      switches.idleSlotBorrowEnabled,
-    );
+    this.syncGlobalAdmissionSwitches(switches);
     for (;;) {
       const now = Date.now();
       if (now >= deadlineAt) throw this.deadlineError();
@@ -3251,6 +3618,7 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
     quotaState: GatewayQuotaState,
     candidateDeadlineAt: number,
     gatewayDeadlineAt: number,
+    deadlineBudget: GatewayDeadlineBudget,
     onDispatched?: () => void,
   ) {
     // K02 unbypassable egress check right before shaping/dispatching to upstream
@@ -3314,59 +3682,105 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
         let admissionWaitMs = 0;
         let upstreamMs = 0;
         try {
-          const perAttemptTimeoutMs = resolveModelTimeoutMs(
-            request.task,
-            request.timeoutMs,
-          );
+          const perAttemptTimeoutMs = deadlineBudget.splitEnabled
+            ? deadlineBudget.executionBudgetMs
+            : resolveModelTimeoutMs(request.task, request.timeoutMs);
           const admissionLeaseMs = Math.max(
             65_000,
             Math.min(240_000, perAttemptTimeoutMs + 15_000),
           );
           const admissionStartMs = Date.now();
-          globalLease = await this.acquireGlobalAdmissionLease(
-            provider.id,
-            priority,
-            quotaState,
-            deadlineAt,
-            admissionLeaseMs,
-          );
-          if (globalLease) {
-            const renewEveryMs = Math.max(
-              15_000,
-              Math.floor(admissionLeaseMs / 2),
+          // R13 Phase 1 (Queue/Admission Wait): bounded by its own queueWaitBudgetMs
+          // so queueing never steals milliseconds from upstream execution.
+          const queueDeadlineAt = deadlineBudget.splitEnabled
+            ? Math.min(deadlineAt, admissionStartMs + deadlineBudget.queueWaitBudgetMs)
+            : deadlineAt;
+          try {
+            globalLease = await this.acquireGlobalAdmissionLease(
+              provider.id,
+              priority,
+              quotaState,
+              queueDeadlineAt,
+              admissionLeaseMs,
             );
-            leaseRenewTimer = setInterval(() => {
-              void globalLease?.renew(admissionLeaseMs).catch(() => undefined);
-            }, renewEveryMs);
-            leaseRenewTimer.unref?.();
+            if (globalLease) {
+              const renewEveryMs = Math.max(
+                15_000,
+                Math.floor(admissionLeaseMs / 2),
+              );
+              leaseRenewTimer = setInterval(() => {
+                void globalLease?.renew(admissionLeaseMs).catch(() => undefined);
+              }, renewEveryMs);
+              leaseRenewTimer.unref?.();
+            }
+            releaseLocalSlot = await this.acquireProviderSlot(
+              provider.id,
+              priority,
+              quotaState,
+              queueDeadlineAt,
+            );
+            await this.waitForProviderRateSlot(
+              provider.id,
+              priority,
+              quotaState,
+              queueDeadlineAt,
+            );
+          } catch (queueError) {
+            const normalizedQueueErr = this.normalizeError(queueError);
+            if (normalizedQueueErr.code === "GATEWAY_DEADLINE") {
+              const waitedMs = Math.max(0, Date.now() - admissionStartMs);
+              this.recordDeadlineBudgetEvent({
+                atMs: Date.now(),
+                queueWaitMs: waitedMs,
+                executionBudgetMs: perAttemptTimeoutMs,
+                executionUsedMs: 0,
+                refreshed: false,
+                timeoutPhase: "queue_wait",
+              });
+              throw this.deadlineError("queue_wait");
+            }
+            throw queueError;
           }
-          releaseLocalSlot = await this.acquireProviderSlot(
-            provider.id,
-            priority,
-            quotaState,
-            deadlineAt,
-          );
-          await this.waitForProviderRateSlot(
-            provider.id,
-            priority,
-            quotaState,
-            deadlineAt,
-          );
-          admissionWaitMs = Math.max(0, Date.now() - admissionStartMs);
-          const remainingMs = deadlineAt - Date.now();
-          if (remainingMs <= 0)
-            throw gatewayDeadlineAt <= Date.now()
-              ? this.deadlineError()
+          // R13 Phase 2 (Execution): refresh execution deadline at dispatch time
+          // so upstream receives its full executionBudgetMs independent of queue wait.
+          const dispatchStartMs = Date.now();
+          admissionWaitMs = Math.max(0, dispatchStartMs - admissionStartMs);
+          const remainingOverallMs = deadlineAt - dispatchStartMs;
+          if (remainingOverallMs <= 0) {
+            this.recordDeadlineBudgetEvent({
+              atMs: dispatchStartMs,
+              queueWaitMs: admissionWaitMs,
+              executionBudgetMs: perAttemptTimeoutMs,
+              executionUsedMs: 0,
+              refreshed: false,
+              timeoutPhase: "execution",
+            });
+            throw gatewayDeadlineAt <= dispatchStartMs
+              ? this.deadlineError("execution")
               : new ModelCallError("模型请求超时", "TIMEOUT", true);
+          }
+          const executionDeadlineRefreshed = deadlineBudget.splitEnabled;
+          const executionDeadlineAt = deadlineBudget.splitEnabled
+            ? Math.min(
+                deadlineAt,
+                dispatchStartMs +
+                  perAttemptTimeoutMs +
+                  deadlineBudget.executionHeadroomMs,
+              )
+            : deadlineAt;
+          const remainingForAttemptMs = executionDeadlineAt - dispatchStartMs;
           const timeoutMs = Math.max(
             1,
-            Math.min(perAttemptTimeoutMs, remainingMs),
+            Math.min(perAttemptTimeoutMs, remainingForAttemptMs),
           );
-          const limitedByGatewayDeadline =
-            candidateDeadlineAt >= gatewayDeadlineAt &&
-            remainingMs <= perAttemptTimeoutMs;
+          const limitedByGatewayDeadline = deadlineBudget.splitEnabled
+            ? candidateDeadlineAt >= gatewayDeadlineAt &&
+              remainingOverallMs < perAttemptTimeoutMs
+            : candidateDeadlineAt >= gatewayDeadlineAt &&
+              remainingOverallMs <= perAttemptTimeoutMs;
           const controller = new AbortController();
           timeout = setTimeout(() => controller.abort(), timeoutMs);
+          const upstreamStartMs = Date.now();
           try {
             const body = provider.normalizeRequestBody({
               model,
@@ -3375,7 +3789,6 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
               temperature: request.temperature ?? 0.1,
             });
             onDispatched?.();
-            const upstreamStartMs = Date.now();
             const response = await fetch(`${provider.apiUrl}/chat/completions`, {
               method: "POST",
               headers: provider.headers(true, request.task, credentialId),
@@ -3385,6 +3798,13 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
             });
             const responseText = await response.text().catch(() => "");
             upstreamMs = Math.max(0, Date.now() - upstreamStartMs);
+            this.recordDeadlineBudgetEvent({
+              atMs: Date.now(),
+              queueWaitMs: admissionWaitMs,
+              executionBudgetMs: perAttemptTimeoutMs,
+              executionUsedMs: upstreamMs,
+              refreshed: executionDeadlineRefreshed,
+            });
             const upstreamHeaders = parseUpstreamQuotaHeaders(response.headers);
             if (!response.ok) {
               const normalized = this.responseError(
@@ -3474,7 +3894,13 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
               try {
                 const payload = JSON.parse(responseText) as ChatPayload;
                 payload.__upstreamHeaders = upstreamHeaders;
-                payload.__timing = { admissionWaitMs, upstreamMs };
+                payload.__timing = {
+                  admissionWaitMs,
+                  upstreamMs,
+                  queueWaitBudgetMs: deadlineBudget.queueWaitBudgetMs,
+                  executionBudgetMs: perAttemptTimeoutMs,
+                  executionDeadlineRefreshed,
+                };
                 this.clearCredentialCooldown(provider.id, credentialId);
                 if (provider.id === "megaseek") {
                   const recovery = this.globalAdmission.recordSuccess();
@@ -3498,10 +3924,22 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
               error instanceof Error &&
               (error.name === "AbortError" || error.name === "TimeoutError") &&
               limitedByGatewayDeadline;
-            const normalized =
-              Date.now() >= gatewayDeadlineAt || abortedAtGatewayBoundary
-                ? this.deadlineError()
-                : this.normalizeError(error);
+            const hitExecutionDeadline =
+              Date.now() >= gatewayDeadlineAt || abortedAtGatewayBoundary;
+            if (upstreamMs === 0) {
+              upstreamMs = Math.max(0, Date.now() - upstreamStartMs);
+              this.recordDeadlineBudgetEvent({
+                atMs: Date.now(),
+                queueWaitMs: admissionWaitMs,
+                executionBudgetMs: perAttemptTimeoutMs,
+                executionUsedMs: upstreamMs,
+                refreshed: executionDeadlineRefreshed,
+                ...(hitExecutionDeadline ? { timeoutPhase: "execution" } : {}),
+              });
+            }
+            const normalized = hitExecutionDeadline
+              ? this.deadlineError("execution")
+              : this.normalizeError(error);
             if (
               this.shouldFailoverCredential(
                 provider,
@@ -3908,12 +4346,7 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
     if (gate.active >= limit) return false;
     if (provider === "megaseek" && priority === "background") {
       const switches = readAiOpsSwitches();
-      this.globalAdmission.setBackgroundMaxConcurrency(
-        switches.backgroundMaxConcurrency,
-      );
-      this.globalAdmission.setIdleSlotBorrowEnabled(
-        switches.idleSlotBorrowEnabled,
-      );
+      this.syncGlobalAdmissionSwitches(switches);
       const limits = this.globalAdmission.effectiveLimits(quotaState);
       const hasNonBgActive = gate.active > gate.activeBackground;
       const baseBgCap =
@@ -4199,12 +4632,14 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
     return { reservation: 0, quotaState: "normal" };
   }
 
-  private deadlineError() {
-    return new ModelCallError(
-      "AI Gateway execution deadline exceeded",
-      "GATEWAY_DEADLINE",
-      false,
-    );
+  private deadlineError(phase?: "queue_wait" | "execution") {
+    const message =
+      phase === "queue_wait"
+        ? "[QUEUE_WAIT_DEADLINE] AI Gateway queue wait deadline exceeded before dispatch"
+        : phase === "execution"
+          ? "[EXECUTION_DEADLINE] AI Gateway execution deadline exceeded"
+          : "AI Gateway execution deadline exceeded";
+    return new ModelCallError(message, "GATEWAY_DEADLINE", false);
   }
 
   private async providerState(

@@ -10,6 +10,11 @@
 import {
   MEGASEEK_BACKGROUND_MAX_CONCURRENCY,
   MEGASEEK_IDLE_SLOT_BORROW_429_COOLDOWN_MS,
+  MEGASEEK_IDLE_SLOT_BORROW_429_FULL_CLEAN_STREAK,
+  MEGASEEK_IDLE_SLOT_BORROW_429_PROBE_BG_RPM,
+  MEGASEEK_IDLE_SLOT_BORROW_429_PROBE_CLEAN_STREAK,
+  MEGASEEK_IDLE_SLOT_BORROW_429_PROBE_MIN_SPACING_MS,
+  MEGASEEK_IDLE_SLOT_BORROW_429_SHORT_COOLDOWN_MS,
   MEGASEEK_IDLE_SLOT_BORROW_IDLE_MS,
   MEGASEEK_MAX_CONCURRENCY,
   megaseekBackgroundRpmLimit,
@@ -44,6 +49,13 @@ export type AiOpsSwitches = {
   idleSlotBorrowEnabled: boolean;
   idleSlotBorrowIdleMs: number;
   idleSlotBorrow429CooldownMs: number;
+  stepped429RecoveryEnabled: boolean;
+  idleSlotBorrow429ShortCooldownMs: number;
+  idleSlotBorrow429ProbeCleanStreak: number;
+  idleSlotBorrow429FullCleanStreak: number;
+  idleSlotBorrow429ProbeBgRpm: number;
+  idleSlotBorrow429ProbeMinSpacingMs: number;
+  deadlineBudgetSplitEnabled: boolean;
   globalAdmissionRedisRequired: boolean;
   fieldAdoption: AiFieldAdoptionMap;
 };
@@ -163,6 +175,60 @@ export function readAiOpsSwitches(
     60_000,
     3_600_000,
   );
+  // R13 stepped 429 borrow recovery: short cooldown + clean-streak probe 2->3
+  // under conservative RPM/spacing guardrails instead of a full 15m lock.
+  // Roll back via AI_429_STEPPED_RECOVERY_ENABLED=false.
+  const stepped429RecoveryEnabled = parseBoolEnv(
+    env,
+    "AI_429_STEPPED_RECOVERY_ENABLED",
+    true,
+  );
+  const idleSlotBorrow429ShortCooldownMs = parseBoundedInt(
+    env,
+    "AI_IDLE_SLOT_BORROW_429_SHORT_COOLDOWN_MS",
+    MEGASEEK_IDLE_SLOT_BORROW_429_SHORT_COOLDOWN_MS,
+    15_000,
+    idleSlotBorrow429CooldownMs,
+  );
+  const idleSlotBorrow429ProbeCleanStreak = parseBoundedInt(
+    env,
+    "AI_IDLE_SLOT_BORROW_429_PROBE_CLEAN_STREAK",
+    MEGASEEK_IDLE_SLOT_BORROW_429_PROBE_CLEAN_STREAK,
+    1,
+    20,
+  );
+  const idleSlotBorrow429FullCleanStreak = Math.max(
+    idleSlotBorrow429ProbeCleanStreak + 1,
+    parseBoundedInt(
+      env,
+      "AI_IDLE_SLOT_BORROW_429_FULL_CLEAN_STREAK",
+      MEGASEEK_IDLE_SLOT_BORROW_429_FULL_CLEAN_STREAK,
+      2,
+      40,
+    ),
+  );
+  const idleSlotBorrow429ProbeBgRpm = parseBoundedInt(
+    env,
+    "AI_IDLE_SLOT_BORROW_429_PROBE_BG_RPM",
+    MEGASEEK_IDLE_SLOT_BORROW_429_PROBE_BG_RPM,
+    1,
+    backgroundRpmLimit,
+  );
+  const idleSlotBorrow429ProbeMinSpacingMs = parseBoundedInt(
+    env,
+    "AI_IDLE_SLOT_BORROW_429_PROBE_MIN_SPACING_MS",
+    MEGASEEK_IDLE_SLOT_BORROW_429_PROBE_MIN_SPACING_MS,
+    0,
+    30_000,
+  );
+  // R13 deadline budget split: separates queue wait budget from execution budget
+  // and refreshes execution deadline on upstream dispatch. Roll back via
+  // AI_DEADLINE_BUDGET_SPLIT_ENABLED=false.
+  const deadlineBudgetSplitEnabled = parseBoolEnv(
+    env,
+    "AI_DEADLINE_BUDGET_SPLIT_ENABLED",
+    true,
+  );
   const globalAdmissionRedisRequired = parseBoolEnv(
     env,
     "AI_GLOBAL_ADMISSION_REDIS_REQUIRED",
@@ -179,6 +245,13 @@ export function readAiOpsSwitches(
     idleSlotBorrowEnabled,
     idleSlotBorrowIdleMs,
     idleSlotBorrow429CooldownMs,
+    stepped429RecoveryEnabled,
+    idleSlotBorrow429ShortCooldownMs,
+    idleSlotBorrow429ProbeCleanStreak,
+    idleSlotBorrow429FullCleanStreak,
+    idleSlotBorrow429ProbeBgRpm,
+    idleSlotBorrow429ProbeMinSpacingMs,
+    deadlineBudgetSplitEnabled,
     globalAdmissionRedisRequired,
     fieldAdoption: resolveFieldAdoptionSwitches(env),
   };

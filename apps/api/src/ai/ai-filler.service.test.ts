@@ -22,12 +22,15 @@ import {
   buildWeightedRotationRing,
   classifyEnrichmentSizeBucket,
   classifySplitCause,
+  computeLatencyPercentiles,
   deriveEnrichmentBucketCapFromOutputBudget,
+  estimateBatchLlmDurationMs,
   estimateEnrichmentOutputWeight,
   fillerConfigFromEnv,
   marketBriefDbPeriodStart,
   mergeDeepAnalysisDetailsZh,
   packEntriesByDualBudget,
+  planProactiveLongTailChunks,
   redactPublicListingText,
   sanitizeJsonValueForPrisma,
   sanitizeMarketBriefModel,
@@ -823,7 +826,7 @@ describe("AiFillerService", () => {
       enabled: true,
       backfillBatchSize: 14,
       deepAnalysisBatchSize: 12,
-      duplicateGroupBatchSize: 16,
+      duplicateGroupBatchSize: 12,
       adaptiveHealthyFloor: 10,
       adaptiveDegradedFloor: 4,
       marketSegmentsPerCycle: 2,
@@ -2478,7 +2481,7 @@ describe("AiFillerService", () => {
     const defaults = fillerConfigFromEnv({});
     expect(defaults.backfillBatchSize).toBe(14);
     expect(defaults.deepAnalysisBatchSize).toBe(12);
-    expect(defaults.duplicateGroupBatchSize).toBe(16);
+    expect(defaults.duplicateGroupBatchSize).toBe(12);
     expect(defaults.adaptiveHealthyFloor).toBe(10);
     expect(defaults.maxBatchesPerCycle).toBe(6);
     expect(defaults.batchConcurrency).toBe(3);
@@ -2584,7 +2587,7 @@ describe("AiFillerService", () => {
     expect(st0.borrowedSlot).toBe(true);
     expect(st0.borrowBlockedReason).toBeNull();
     expect(st0.adaptiveBatchSizes.backfill).toBe(14);
-    expect(st0.adaptiveBatchSizes.duplicate_detection).toBe(16);
+    expect(st0.adaptiveBatchSizes.duplicate_detection).toBe(12);
 
     // Step 2: Output truncation (TRUNCATED_JSON) immediately steps down 14 -> 12
     scenario = "truncate_once";
@@ -2640,8 +2643,8 @@ describe("AiFillerService", () => {
       highRiskBatchMax: 10,
       deepHighRiskBatchMax: 8,
       batchOutputWeightBudget: 12_800,
-      descMaxChars: 600,
-      dupMaxItemsPerBatch: 64,
+      descMaxChars: 900,
+      dupMaxItemsPerBatch: 48,
       timeoutShortMs: 120_000,
       timeoutMediumMs: 150_000,
       timeoutHeavyMs: 180_000,
@@ -3173,6 +3176,9 @@ describe("AiFillerService", () => {
     vi.stubEnv("AI_FILLER_SHORT_BATCH_MAX", "20");
     vi.stubEnv("AI_FILLER_MEDIUM_BATCH_MAX", "14");
     vi.stubEnv("AI_FILLER_TRUNCATION_HALF_BATCH_DIRECT", "false");
+    vi.stubEnv("AI_FILLER_LONG_TAIL_GOVERNOR_ENABLED", "false");
+    vi.stubEnv("AI_FILLER_DUPLICATE_GROUP_BATCH_SIZE", "16");
+    vi.stubEnv("AI_FILLER_DUP_MAX_ITEMS_PER_BATCH", "64");
     prisma.item.findMany
       .mockResolvedValueOnce(
         Array.from({ length: 20 }, (_, i) =>
@@ -3739,5 +3745,245 @@ describe("AiFillerService", () => {
       shortBatchMax: 20,
       deepShortBatchMax: 14,
     });
+  });
+
+  it("R13: governs 120s long-tail batches via proactive pre-split & slow-batch trim, retries queue_wait deadline once without splitting, enriches public duplicate/enrichment input, and exposes deadlineBudget/rateLimitRecovery/longTailLatency15m in fillerStatus()", async () => {
+    // 1. Percentile helper & deterministic duration estimator sanity
+    const quantiles = computeLatencyPercentiles([
+      35_000, 48_000, 62_000, 75_000, 88_000, 96_000, 112_000, 126_000, 134_000, 142_000,
+    ]);
+    expect(quantiles).toMatchObject({
+      count: 10,
+      p50: 88_000,
+      p90: 134_000,
+      p95: 142_000,
+      max: 142_000,
+      over90sCount: 5,
+      over120sCount: 3,
+    });
+
+    // Healthy 14-item short backfill stays under 95s target (no needless pre-split),
+    // while observed slow latency (>95s) triggers proactive pre-split.
+    const healthyShortEst = estimateBatchLlmDurationMs({
+      kind: "backfill",
+      sizeBucket: "short",
+      riskTier: "normal",
+      itemCount: 14,
+      totalInputChars: 12_000,
+      estimatedOutputTokens: 16_384,
+    });
+    expect(healthyShortEst).toBeLessThan(95_000);
+
+    const observedSlowEst = estimateBatchLlmDurationMs({
+      kind: "deep_analysis",
+      sizeBucket: "medium",
+      riskTier: "normal",
+      itemCount: 10,
+      totalInputChars: 14_000,
+      estimatedOutputTokens: 16_384,
+      observedUpstreamMsPerItem: 13_000,
+    });
+    expect(observedSlowEst).toBeGreaterThan(110_000);
+    const plannedChunks = planProactiveLongTailChunks(
+      Array.from({ length: 10 }, (_, i) => i),
+      {
+        enabled: true,
+        estimatedDurationMs: observedSlowEst,
+        targetMs: 95_000,
+        minChunkSize: 4,
+      },
+    );
+    expect(plannedChunks.preSplit).toBe(true);
+    expect(plannedChunks.chunks.map((c) => c.length)).toEqual([5, 5]);
+
+    // K19 rollback disables proactive pre-split
+    const rollbackChunks = planProactiveLongTailChunks(
+      Array.from({ length: 10 }, (_, i) => i),
+      {
+        enabled: false,
+        estimatedDurationMs: observedSlowEst,
+        targetMs: 95_000,
+        minChunkSize: 4,
+      },
+    );
+    expect(rollbackChunks.preSplit).toBe(false);
+    expect(rollbackChunks.chunks).toHaveLength(1);
+
+    // 2. Live filler cycle: queue_wait deadline retries same slice once (0 splits!),
+    //    consecutive >=110s slow completions proactively trim bucket cap, and
+    //    fillerStatus() exposes deadlineBudget + rateLimitRecovery + longTailLatency15m.
+    vi.stubEnv("AI_FILLER_PREFETCH_ENABLED", "false");
+    vi.stubEnv("AI_FILLER_LONG_TAIL_GOVERNOR_ENABLED", "true");
+    vi.stubEnv("AI_FILLER_LONG_TAIL_PRE_SPLIT_TARGET_MS", "95000");
+    vi.stubEnv("AI_FILLER_LONG_TAIL_SLOW_THRESHOLD_MS", "110000");
+    const prisma = createPrismaMock();
+    const makeBatchItems = (prefix: string, count: number, descLen = 260) =>
+      Array.from({ length: count }, (_, i) =>
+        makePublicItem({
+          id: `${prefix}-${i + 1}`,
+          descriptionRaw: `美品 ${"あ".repeat(descLen)}`,
+        }),
+      );
+
+    prisma.item.findMany
+      .mockResolvedValueOnce(makeBatchItems("slow1", 10))
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce(makeBatchItems("slow2", 10))
+      .mockResolvedValueOnce([])
+      .mockResolvedValue([]);
+
+    let queueDeadlineOnce = true;
+    const seenExecReqs: Array<{
+      itemCount: number;
+      estimatedExecutionMs?: number;
+      executionBudgetMs?: number;
+    }> = [];
+    const productAi = {
+      execute: vi.fn(
+        async (
+          _op: string,
+          req: {
+            estimatedExecutionMs?: number;
+            executionBudgetMs?: number;
+            messages: Array<{ content: string }>;
+          },
+        ) => {
+          const parsed = JSON.parse(req.messages[1]!.content) as {
+            items: Array<{ itemId: string }>;
+          };
+          seenExecReqs.push({
+            itemCount: parsed.items.length,
+            estimatedExecutionMs: req.estimatedExecutionMs,
+            executionBudgetMs: req.executionBudgetMs,
+          });
+          if (queueDeadlineOnce) {
+            queueDeadlineOnce = false;
+            throw new ServiceUnavailableException({
+              code: "AI_GATEWAY_DEADLINE_EXCEEDED",
+              attempts: [
+                {
+                  provider: "megaseek",
+                  model: "deepseek-v4.1-flash",
+                  attempt: 1,
+                  code: "GATEWAY_DEADLINE",
+                  message:
+                    "[QUEUE_WAIT_DEADLINE] AI Gateway queue wait deadline exceeded before dispatch",
+                },
+              ],
+            });
+          }
+          return {
+            model: "deepseek-v4.1-flash",
+            usage: { inputTokens: 4_800, outputTokens: 6_000, totalTokens: 10_800 },
+            timing: { admissionWaitMs: 8_000, upstreamMs: 122_000 },
+            data: { items: parsed.items.map((entry) => makeEnrichment(entry.itemId)) },
+          };
+        },
+      ),
+    };
+
+    const gatewayStub = {
+      resourceStatus: vi.fn().mockResolvedValue({
+        configured: true,
+        available: true,
+        quotaState: "normal",
+      }),
+      deadlineBudgetSnapshot: vi.fn().mockReturnValue({
+        windowSeconds: 900,
+        splitEnabled: true,
+        defaultQueueWaitBudgetMs: 90_000,
+        realtimeQueueWaitBudgetMs: 15_000,
+        executionHeadroomMs: 15_000,
+        totalDeadlineCeilingMs: 330_000,
+        samples15m: 2,
+        refreshedExecutionDeadlines15m: 2,
+        queueDeadlineTimeouts15m: 1,
+        executionDeadlineTimeouts15m: 0,
+        avgQueueWaitMs: 8_000,
+        p95QueueWaitMs: 8_000,
+        maxQueueWaitMs: 8_000,
+        avgExecutionBudgetMs: 150_000,
+        avgExecutionUsedMs: 122_000,
+        avgExecutionBudgetUtilization: 0.8133,
+      }),
+      globalAdmission: {
+        setBackgroundMaxConcurrency: vi.fn(),
+        setBackgroundRpmLimit: vi.fn(),
+        setIdleSlotBorrowEnabled: vi.fn(),
+        setStepped429RecoveryPolicy: vi.fn(),
+        effectiveLimits: vi.fn().mockReturnValue({
+          effectiveBgConcurrency: 3,
+          borrowedSlot: true,
+          borrowBlockedReason: null,
+          rateLimitRecovery: {
+            enabled: true,
+            stage: "borrow_probe",
+            rateMultiplier: 1,
+            backgroundSlotPenalty: 0,
+            post429CleanSuccessStreak: 4,
+            probeCleanStreakTarget: 3,
+            fullCleanStreakTarget: 6,
+            recent429CountInFullWindow: 1,
+            escalationLevel: 0,
+            activeShortCooldownMs: 120_000,
+            fullCooldownMs: 900_000,
+            shortCooldownRemainingMs: 0,
+            fullCooldownRemainingMs: 700_000,
+            probeBgRpmCap: 7,
+            probeMinSpacingMs: 7_500,
+            probeActive: true,
+          },
+        }),
+      },
+      executeJson: vi.fn(),
+    };
+
+    const service = new AiFillerService(
+      prisma as never,
+      gatewayStub as never,
+      productAi as never,
+    );
+
+    const t0 = new Date("2026-12-31T01:10:00.000Z");
+    const r1 = await service.runFillerCycle({ kind: "deep_analysis", maxBatches: 1, now: t0 });
+    expect(r1).toMatchObject({ processed: 10, failed: 0, splits: 0, requests: 2 });
+    expect(seenExecReqs[0]?.estimatedExecutionMs).toBeGreaterThan(0);
+    expect(seenExecReqs[0]?.executionBudgetMs).toBeGreaterThanOrEqual(150_000);
+
+    // Second consecutive 122s slow batch triggers slow-batch trim on deep_analysis:medium (10 -> 8)
+    const t1 = new Date("2026-12-31T01:12:00.000Z");
+    await service.runFillerCycle({ kind: "deep_analysis", maxBatches: 1, now: t1 });
+    const status = await service.fillerStatus(t1);
+    expect(status.cycleTiming15m.adaptiveBucketCaps.deep_analysis.medium).toBe(8);
+    expect(status.deadlineBudget).toMatchObject({
+      splitEnabled: true,
+      defaultQueueWaitBudgetMs: 90_000,
+      refreshedExecutionDeadlines15m: 2,
+      executionDeadlineTimeouts15m: 0,
+      tierExecutionBudgetsMs: {
+        short: 120_000,
+        medium: 150_000,
+        heavy: 180_000,
+        duplicate: 150_000,
+      },
+    });
+    expect(status.rateLimitRecovery).toMatchObject({
+      enabled: true,
+      stage: "borrow_probe",
+      probeActive: true,
+      probeBgRpmCap: 7,
+      probeMinSpacingMs: 7_500,
+    });
+    expect(status.longTailLatency15m).toMatchObject({
+      governorEnabled: true,
+      preSplitTargetMs: 95_000,
+      slowThresholdMs: 110_000,
+      slowBatchTrimCount15m: 1,
+      worstKind: "deep_analysis",
+      worstBucket: "medium",
+    });
+    expect(status.longTailLatency15m.upstreamLlmMs.p95).toBe(122_000);
+    expect(status.longTailLatency15m.upstreamLlmMs.over120sCount).toBe(2);
+    expect(status.cycleTiming15m.avgTokensPerRequest15m).toBe(10_800);
   });
 });

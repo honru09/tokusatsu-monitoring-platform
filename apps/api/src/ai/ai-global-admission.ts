@@ -12,10 +12,17 @@
 
 import { randomUUID } from "node:crypto";
 import {
+  MEGASEEK_ADMISSION_CLEAN_SUCCESSES_PER_STEP,
+  MEGASEEK_ADMISSION_CLEAN_WINDOW_MS,
   MEGASEEK_BACKGROUND_MAX_CONCURRENCY,
   MEGASEEK_BACKGROUND_RPM_LIMIT,
   MEGASEEK_HARD_RPM_LIMIT,
   MEGASEEK_IDLE_SLOT_BORROW_429_COOLDOWN_MS,
+  MEGASEEK_IDLE_SLOT_BORROW_429_FULL_CLEAN_STREAK,
+  MEGASEEK_IDLE_SLOT_BORROW_429_PROBE_BG_RPM,
+  MEGASEEK_IDLE_SLOT_BORROW_429_PROBE_CLEAN_STREAK,
+  MEGASEEK_IDLE_SLOT_BORROW_429_PROBE_MIN_SPACING_MS,
+  MEGASEEK_IDLE_SLOT_BORROW_429_SHORT_COOLDOWN_MS,
   MEGASEEK_IDLE_SLOT_BORROW_IDLE_MS,
   MEGASEEK_MAX_CONCURRENCY,
   MEGASEEK_RPM_LIMIT,
@@ -23,6 +30,32 @@ import {
 
 export type AdmissionPriority = "realtime" | "high" | "background";
 export type AdmissionQuotaState = "normal" | "degraded" | "stopped";
+export type RateLimitRecoveryStage =
+  | "normal"
+  | "cooldown"
+  | "rate_rebound"
+  | "borrow_short_cooldown"
+  | "borrow_streak_wait"
+  | "borrow_probe";
+
+export type RateLimitRecoverySnapshot = {
+  enabled: boolean;
+  stage: RateLimitRecoveryStage;
+  rateMultiplier: number;
+  backgroundSlotPenalty: number;
+  post429CleanSuccessStreak: number;
+  probeCleanStreakTarget: number;
+  fullCleanStreakTarget: number;
+  recent429CountInFullWindow: number;
+  escalationLevel: number;
+  activeShortCooldownMs: number;
+  fullCooldownMs: number;
+  shortCooldownRemainingMs: number;
+  fullCooldownRemainingMs: number;
+  probeBgRpmCap: number;
+  probeMinSpacingMs: number;
+  probeActive: boolean;
+};
 export type IdleSlotBorrowBlockedReason =
   | "disabled"
   | "quota_not_normal"
@@ -114,6 +147,12 @@ export type GlobalAdmissionConfig = {
   idleSlotBorrowEnabled?: boolean;
   idleSlotBorrowIdleMs?: number;
   idleSlotBorrow429CooldownMs?: number;
+  stepped429RecoveryEnabled?: boolean;
+  idleSlotBorrow429ShortCooldownMs?: number;
+  idleSlotBorrow429ProbeCleanStreak?: number;
+  idleSlotBorrow429FullCleanStreak?: number;
+  idleSlotBorrow429ProbeBgRpm?: number;
+  idleSlotBorrow429ProbeMinSpacingMs?: number;
   windowMs?: number;
   leaseMs?: number;
   cleanWindowMs?: number;
@@ -351,6 +390,12 @@ export class GlobalAiAdmissionController {
   private idleSlotBorrowEnabled: boolean;
   private readonly idleSlotBorrowIdleMs: number;
   private readonly idleSlotBorrow429CooldownMs: number;
+  private stepped429RecoveryEnabled: boolean;
+  private idleSlotBorrow429ShortCooldownMs: number;
+  private idleSlotBorrow429ProbeCleanStreak: number;
+  private idleSlotBorrow429FullCleanStreak: number;
+  private idleSlotBorrow429ProbeBgRpm: number;
+  private idleSlotBorrow429ProbeMinSpacingMs: number;
   private readonly windowMs: number;
   private readonly leaseMs: number;
   private readonly cleanWindowMs: number;
@@ -362,10 +407,12 @@ export class GlobalAiAdmissionController {
   private redis?: AdmissionRedisClient;
   private redisRequired: boolean;
 
-  // Dynamic backoff state after rate_limit_error (K04/K05)
+  // Dynamic backoff state after rate_limit_error (K04/K05/R13)
   private rateMultiplier = 1;
   private backgroundSlotPenalty = 0;
   private cleanSuccessStreak = 0;
+  private post429CleanSuccessStreak = 0;
+  private probeFailureEscalations = 0;
   private lastRateLimitAtMs = 0;
   private lastRecoveryStepAtMs = 0;
   private readonly recentRateLimit429Timestamps: number[] = [];
@@ -440,15 +487,75 @@ export class GlobalAiAdmissionController {
         Math.floor(config.idleSlotBorrow429CooldownMs ?? MEGASEEK_IDLE_SLOT_BORROW_429_COOLDOWN_MS),
       ),
     );
+    this.stepped429RecoveryEnabled = config.stepped429RecoveryEnabled ?? true;
+    this.idleSlotBorrow429ShortCooldownMs = Math.max(
+      15_000,
+      Math.min(
+        this.idleSlotBorrow429CooldownMs,
+        Math.floor(
+          config.idleSlotBorrow429ShortCooldownMs ??
+            MEGASEEK_IDLE_SLOT_BORROW_429_SHORT_COOLDOWN_MS,
+        ),
+      ),
+    );
+    this.idleSlotBorrow429ProbeCleanStreak = Math.max(
+      1,
+      Math.min(
+        20,
+        Math.floor(
+          config.idleSlotBorrow429ProbeCleanStreak ??
+            MEGASEEK_IDLE_SLOT_BORROW_429_PROBE_CLEAN_STREAK,
+        ),
+      ),
+    );
+    this.idleSlotBorrow429FullCleanStreak = Math.max(
+      this.idleSlotBorrow429ProbeCleanStreak + 1,
+      Math.min(
+        40,
+        Math.floor(
+          config.idleSlotBorrow429FullCleanStreak ??
+            MEGASEEK_IDLE_SLOT_BORROW_429_FULL_CLEAN_STREAK,
+        ),
+      ),
+    );
+    this.idleSlotBorrow429ProbeBgRpm = Math.max(
+      1,
+      Math.min(
+        this.baseBackgroundRpmLimit,
+        Math.floor(
+          config.idleSlotBorrow429ProbeBgRpm ??
+            MEGASEEK_IDLE_SLOT_BORROW_429_PROBE_BG_RPM,
+        ),
+      ),
+    );
+    this.idleSlotBorrow429ProbeMinSpacingMs = Math.max(
+      0,
+      Math.min(
+        30_000,
+        Math.floor(
+          config.idleSlotBorrow429ProbeMinSpacingMs ??
+            MEGASEEK_IDLE_SLOT_BORROW_429_PROBE_MIN_SPACING_MS,
+        ),
+      ),
+    );
     this.windowMs = Math.max(1_000, Math.floor(config.windowMs ?? 60_000));
     this.leaseMs = Math.max(5_000, Math.floor(config.leaseMs ?? 65_000));
     this.cleanWindowMs = Math.max(
       10_000,
-      Math.min(600_000, Math.floor(config.cleanWindowMs ?? 60_000)),
+      Math.min(
+        600_000,
+        Math.floor(config.cleanWindowMs ?? MEGASEEK_ADMISSION_CLEAN_WINDOW_MS),
+      ),
     );
     this.cleanSuccessesPerStep = Math.max(
       1,
-      Math.min(20, Math.floor(config.cleanSuccessesPerStep ?? 3)),
+      Math.min(
+        20,
+        Math.floor(
+          config.cleanSuccessesPerStep ??
+            MEGASEEK_ADMISSION_CLEAN_SUCCESSES_PER_STEP,
+        ),
+      ),
     );
     this.idleCleanWindowMs = Math.max(
       this.cleanWindowMs,
@@ -485,6 +592,67 @@ export class GlobalAiAdmissionController {
     this.idleSlotBorrowEnabled = enabled;
   }
 
+  setStepped429RecoveryPolicy(policy: {
+    enabled?: boolean;
+    shortCooldownMs?: number;
+    probeCleanStreak?: number;
+    fullCleanStreak?: number;
+    probeBgRpm?: number;
+    probeMinSpacingMs?: number;
+  }): void {
+    if (typeof policy.enabled === "boolean") {
+      this.stepped429RecoveryEnabled = policy.enabled;
+    }
+    if (
+      typeof policy.shortCooldownMs === "number" &&
+      Number.isFinite(policy.shortCooldownMs)
+    ) {
+      this.idleSlotBorrow429ShortCooldownMs = Math.max(
+        15_000,
+        Math.min(
+          this.idleSlotBorrow429CooldownMs,
+          Math.floor(policy.shortCooldownMs),
+        ),
+      );
+    }
+    if (
+      typeof policy.probeCleanStreak === "number" &&
+      Number.isFinite(policy.probeCleanStreak)
+    ) {
+      this.idleSlotBorrow429ProbeCleanStreak = Math.max(
+        1,
+        Math.min(20, Math.floor(policy.probeCleanStreak)),
+      );
+    }
+    if (
+      typeof policy.fullCleanStreak === "number" &&
+      Number.isFinite(policy.fullCleanStreak)
+    ) {
+      this.idleSlotBorrow429FullCleanStreak = Math.max(
+        this.idleSlotBorrow429ProbeCleanStreak + 1,
+        Math.min(40, Math.floor(policy.fullCleanStreak)),
+      );
+    }
+    if (
+      typeof policy.probeBgRpm === "number" &&
+      Number.isFinite(policy.probeBgRpm)
+    ) {
+      this.idleSlotBorrow429ProbeBgRpm = Math.max(
+        1,
+        Math.min(this.baseBackgroundRpmLimit, Math.floor(policy.probeBgRpm)),
+      );
+    }
+    if (
+      typeof policy.probeMinSpacingMs === "number" &&
+      Number.isFinite(policy.probeMinSpacingMs)
+    ) {
+      this.idleSlotBorrow429ProbeMinSpacingMs = Math.max(
+        0,
+        Math.min(30_000, Math.floor(policy.probeMinSpacingMs)),
+      );
+    }
+  }
+
   /**
    * Immediately records realtime traffic arrival/completion so idle slot
    * borrowing drops effectiveBgConcurrency back to 2 without killing in-flight
@@ -505,6 +673,7 @@ export class GlobalAiAdmissionController {
     if (nowMs - atMs >= this.idleSlotBorrow429CooldownMs) return;
     if (atMs > this.lastRateLimitAtMs) {
       this.lastRateLimitAtMs = atMs;
+      this.post429CleanSuccessStreak = 0;
     }
   }
 
@@ -746,6 +915,12 @@ export class GlobalAiAdmissionController {
     dropBackgroundSlot?: boolean;
   }): Promise<void> {
     const nowMs = this.now();
+    // If a new 429 occurs while actively probing slot 3, escalate the stepped
+    // recovery cooldown so repeat 429s never oscillate.
+    const priorLimits = this.effectiveLimits("normal", nowMs);
+    if (priorLimits.rateLimitRecovery.stage === "borrow_probe") {
+      this.probeFailureEscalations = Math.min(2, this.probeFailureEscalations + 1);
+    }
     const mult = params.throttleMultiplier ?? 0.8;
     if (mult > 0 && mult < 1) {
       this.rateMultiplier = Math.max(0.25, Number((this.rateMultiplier * mult).toFixed(3)));
@@ -757,6 +932,7 @@ export class GlobalAiAdmissionController {
       );
     }
     this.cleanSuccessStreak = 0;
+    this.post429CleanSuccessStreak = 0;
     this.lastRateLimitAtMs = nowMs;
     this.recentRateLimit429Timestamps.push(nowMs);
     this.recentRateLimitCount(nowMs);
@@ -766,13 +942,21 @@ export class GlobalAiAdmissionController {
 
   /**
    * Gently step rate back up after clean observation windows and restore
-   * penalized background concurrency slots once rateMultiplier reaches 1.0.
+   * penalized background concurrency slots quickly once rateMultiplier rebounds.
    */
   recordCleanWindow(nowMs = this.now()): void {
     if (this.rateMultiplier < 1) {
       this.rateMultiplier = Math.min(1, Number((this.rateMultiplier / 0.8).toFixed(3)));
       if (this.rateMultiplier >= 0.99) {
         this.rateMultiplier = 1;
+        this.backgroundSlotPenalty = Math.max(0, this.backgroundSlotPenalty - 1);
+      } else if (
+        this.stepped429RecoveryEnabled &&
+        this.rateMultiplier >= 0.8 &&
+        this.backgroundSlotPenalty > 0
+      ) {
+        // R13: Restore effBg 1->2 as soon as rateMultiplier rebounds to >=0.8
+        // instead of holding single-slot starvation across multiple windows.
         this.backgroundSlotPenalty = Math.max(0, this.backgroundSlotPenalty - 1);
       }
     } else if (this.backgroundSlotPenalty > 0) {
@@ -784,24 +968,32 @@ export class GlobalAiAdmissionController {
 
   /**
    * Called by AiGatewayService after every successful upstream MegaSeek call.
-   * Once at least `cleanSuccessesPerStep` consecutive successes complete and
-   * a full `cleanWindowMs` has elapsed without 429 after cooldown, steps
-   * `rateMultiplier` (and eventually `backgroundSlotPenalty`) back toward 1.0.
+   * Tracks both rateMultiplier rebound (`cleanSuccessStreak`) and post-429
+   * stepped borrow recovery (`post429CleanSuccessStreak`).
    */
   recordSuccess(nowMs = this.now()): {
     steppedUp: boolean;
     rateMultiplier: number;
     backgroundSlotPenalty: number;
   } {
-    if (this.rateMultiplier >= 1 && this.backgroundSlotPenalty <= 0) {
-      this.cleanSuccessStreak = 0;
+    if (this.localCooldownUntilMs > nowMs) {
       return {
         steppedUp: false,
         rateMultiplier: this.rateMultiplier,
         backgroundSlotPenalty: this.backgroundSlotPenalty,
       };
     }
-    if (this.localCooldownUntilMs > nowMs) {
+    const withinFull429Window =
+      this.lastRateLimitAtMs > 0 &&
+      nowMs - this.lastRateLimitAtMs < this.idleSlotBorrow429CooldownMs;
+    if (withinFull429Window) {
+      this.post429CleanSuccessStreak += 1;
+    } else if (this.probeFailureEscalations > 0) {
+      this.probeFailureEscalations = 0;
+    }
+
+    if (this.rateMultiplier >= 1 && this.backgroundSlotPenalty <= 0) {
+      this.cleanSuccessStreak = 0;
       return {
         steppedUp: false,
         rateMultiplier: this.rateMultiplier,
@@ -910,7 +1102,7 @@ export class GlobalAiAdmissionController {
         : quotaState === "degraded"
           ? this.degradedBackgroundRpmLimit
           : this.baseBackgroundRpmLimit;
-    const backgroundRpm =
+    let backgroundRpm =
       rawBgRpm === 0
         ? 0
         : Math.max(1, Math.min(totalRpm, Math.floor(rawBgRpm * scale)));
@@ -926,9 +1118,81 @@ export class GlobalAiAdmissionController {
     const activeRealtime = this.activeRealtimeCount(nowMs);
     const realtimeAnchorMs = Math.max(this.createdAtMs, this.lastRealtimeAtMs);
     const msSinceRealtimeOrStart = Math.max(0, nowMs - realtimeAnchorMs);
-    const hasRecentRateLimit429 =
+    const elapsedSince429Ms =
+      this.lastRateLimitAtMs > 0
+        ? Math.max(0, nowMs - this.lastRateLimitAtMs)
+        : Number.POSITIVE_INFINITY;
+    const withinFull429Window =
       this.lastRateLimitAtMs > 0 &&
-      nowMs - this.lastRateLimitAtMs < this.idleSlotBorrow429CooldownMs;
+      elapsedSince429Ms < this.idleSlotBorrow429CooldownMs;
+    const recent429CountInFullWindow = withinFull429Window
+      ? Math.max(
+          1,
+          this.recentRateLimitCount(nowMs, this.idleSlotBorrow429CooldownMs),
+        )
+      : 0;
+    const escalationLevel = withinFull429Window
+      ? Math.min(
+          2,
+          Math.max(0, recent429CountInFullWindow - 1) +
+            this.probeFailureEscalations,
+        )
+      : 0;
+    const activeShortCooldownMs = !withinFull429Window
+      ? this.idleSlotBorrow429ShortCooldownMs
+      : escalationLevel >= 2
+        ? this.idleSlotBorrow429CooldownMs
+        : escalationLevel === 1
+          ? Math.min(
+              this.idleSlotBorrow429CooldownMs,
+              Math.round(this.idleSlotBorrow429ShortCooldownMs * 2.5),
+            )
+          : this.idleSlotBorrow429ShortCooldownMs;
+    const shortCooldownRemainingMs = withinFull429Window
+      ? Math.max(0, activeShortCooldownMs - elapsedSince429Ms)
+      : 0;
+    const fullCooldownRemainingMs = withinFull429Window
+      ? Math.max(0, this.idleSlotBorrow429CooldownMs - elapsedSince429Ms)
+      : 0;
+
+    // R13 stepped 429 recovery stage evaluation:
+    // cooldown -> rate_rebound -> borrow_short_cooldown / borrow_streak_wait -> borrow_probe -> normal.
+    let recoveryStage: RateLimitRecoveryStage = "normal";
+    let borrowBlockedBy429 = false;
+    let probeActive = false;
+    if (this.localCooldownUntilMs > nowMs) {
+      recoveryStage = "cooldown";
+      borrowBlockedBy429 = true;
+    } else if (this.rateMultiplier < 1 || this.backgroundSlotPenalty > 0) {
+      recoveryStage = "rate_rebound";
+      borrowBlockedBy429 = true;
+    } else if (withinFull429Window) {
+      if (!this.stepped429RecoveryEnabled) {
+        recoveryStage = "borrow_short_cooldown";
+        borrowBlockedBy429 = true;
+      } else if (
+        shortCooldownRemainingMs === 0 &&
+        this.post429CleanSuccessStreak >= this.idleSlotBorrow429FullCleanStreak
+      ) {
+        // Early full recovery after clean probe streak with zero 429s!
+        recoveryStage = "normal";
+        borrowBlockedBy429 = false;
+      } else if (
+        shortCooldownRemainingMs === 0 &&
+        this.post429CleanSuccessStreak >= this.idleSlotBorrow429ProbeCleanStreak
+      ) {
+        // Safe stepped probe: allow effBg 2->3 under conservative RPM & spacing guardrails.
+        recoveryStage = "borrow_probe";
+        borrowBlockedBy429 = false;
+        probeActive = true;
+      } else {
+        recoveryStage =
+          shortCooldownRemainingMs > 0
+            ? "borrow_short_cooldown"
+            : "borrow_streak_wait";
+        borrowBlockedBy429 = true;
+      }
+    }
 
     let borrowBlockedReason: IdleSlotBorrowBlockedReason | null = null;
     if (!this.idleSlotBorrowEnabled) {
@@ -941,7 +1205,7 @@ export class GlobalAiAdmissionController {
       borrowBlockedReason = "cooldown_active";
     } else if (this.rateMultiplier < 1 || this.backgroundSlotPenalty > 0) {
       borrowBlockedReason = "rate_backoff_active";
-    } else if (hasRecentRateLimit429) {
+    } else if (borrowBlockedBy429) {
       borrowBlockedReason = "recent_rate_limit_429";
     } else if (backgroundMaxConcurrency < 2) {
       borrowBlockedReason = "base_concurrency_below_2";
@@ -961,6 +1225,37 @@ export class GlobalAiAdmissionController {
       ? Math.min(this.maxConcurrency, backgroundMaxConcurrency + 1)
       : backgroundMaxConcurrency;
 
+    // During stepped borrow_probe, cap background RPM & enforce pacing spacing
+    // so probing slot 3 never bursts past hardRpm10 / bgRpm8 and avoids new 429s.
+    const probeBgRpmCap = Math.min(
+      this.baseBackgroundRpmLimit,
+      this.idleSlotBorrow429ProbeBgRpm,
+    );
+    if (probeActive && borrowedSlot && backgroundRpm > 0) {
+      backgroundRpm = Math.max(1, Math.min(backgroundRpm, probeBgRpmCap));
+    }
+    const effectiveProbeMinSpacingMs =
+      probeActive && borrowedSlot ? this.idleSlotBorrow429ProbeMinSpacingMs : 0;
+
+    const rateLimitRecovery: RateLimitRecoverySnapshot = {
+      enabled: this.stepped429RecoveryEnabled,
+      stage: recoveryStage,
+      rateMultiplier: this.rateMultiplier,
+      backgroundSlotPenalty: this.backgroundSlotPenalty,
+      post429CleanSuccessStreak: this.post429CleanSuccessStreak,
+      probeCleanStreakTarget: this.idleSlotBorrow429ProbeCleanStreak,
+      fullCleanStreakTarget: this.idleSlotBorrow429FullCleanStreak,
+      recent429CountInFullWindow,
+      escalationLevel,
+      activeShortCooldownMs,
+      fullCooldownMs: this.idleSlotBorrow429CooldownMs,
+      shortCooldownRemainingMs,
+      fullCooldownRemainingMs,
+      probeBgRpmCap,
+      probeMinSpacingMs: effectiveProbeMinSpacingMs,
+      probeActive: probeActive && borrowedSlot,
+    };
+
     return {
       hardRpmLimit: this.hardRpmLimit,
       totalRpmLimit: totalRpm,
@@ -974,6 +1269,8 @@ export class GlobalAiAdmissionController {
       backgroundSlotPenalty: this.backgroundSlotPenalty,
       rateMultiplier: this.rateMultiplier,
       recoveryRampRatio: ramp,
+      probeMinSpacingMs: effectiveProbeMinSpacingMs,
+      rateLimitRecovery,
     };
   }
 
@@ -1015,6 +1312,10 @@ export class GlobalAiAdmissionController {
 
     if (this.redis) {
       const limits = this.effectiveLimits(quotaState, callNowMs);
+      const effectiveMinSpacingMs =
+        params.priority === "background"
+          ? Math.max(minSpacingMs, limits.probeMinSpacingMs)
+          : minSpacingMs;
       try {
         const raw = (await this.redis.eval(
           REDIS_ADMIT_LUA,
@@ -1035,7 +1336,7 @@ export class GlobalAiAdmissionController {
           limits.maxConcurrency,
           limits.effectiveBgConcurrency,
           leaseMs,
-          minSpacingMs,
+          effectiveMinSpacingMs,
           quotaState,
           limits.backgroundMaxConcurrency,
         )) as [number, string | number, number, number];
@@ -1221,16 +1522,20 @@ export class GlobalAiAdmissionController {
         };
       }
     }
+    const effectiveMinSpacingMs =
+      priority === "background"
+        ? Math.max(minSpacingMs, limits.probeMinSpacingMs)
+        : minSpacingMs;
     if (
-      minSpacingMs > 0 &&
+      effectiveMinSpacingMs > 0 &&
       priority !== "realtime" &&
       this.localLastDispatchMs > 0 &&
-      nowMs - this.localLastDispatchMs < minSpacingMs
+      nowMs - this.localLastDispatchMs < effectiveMinSpacingMs
     ) {
       return {
         granted: false,
         reason: "pacing_spacing",
-        waitMs: minSpacingMs - (nowMs - this.localLastDispatchMs),
+        waitMs: effectiveMinSpacingMs - (nowMs - this.localLastDispatchMs),
         serverNowMs: nowMs,
       };
     }
@@ -1292,6 +1597,7 @@ export class GlobalAiAdmissionController {
       (e) => e.expiresAtMs > nowMs,
     );
     const slotUtilization15m = this.slotUtilizationSnapshot(nowMs, quotaState);
+    const limits = this.effectiveLimits(quotaState, nowMs);
     return {
       mode: this.redis ? "redis" : this.redisRequired ? "redis_required_missing" : "local",
       recentWindowCount: recent.length,
@@ -1303,7 +1609,9 @@ export class GlobalAiAdmissionController {
       lastRateLimitAtMs: this.lastRateLimitAtMs > 0 ? this.lastRateLimitAtMs : null,
       cooldownActive: this.localCooldownUntilMs > nowMs,
       cleanSuccessStreak: this.cleanSuccessStreak,
-      limits: this.effectiveLimits(quotaState, nowMs),
+      post429CleanSuccessStreak: this.post429CleanSuccessStreak,
+      limits,
+      rateLimitRecovery: limits.rateLimitRecovery,
       slotUtilization15m,
     };
   }

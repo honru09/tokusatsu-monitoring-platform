@@ -158,6 +158,7 @@ export const DEFAULT_FILLER_PREFETCH_QUEUE_DEPTH = 2;
 export const DEFAULT_FILLER_PEER_STATS_CACHE_TTL_MS = 120_000;
 export const DEFAULT_FILLER_BACKFILL_BATCH_SIZE = 14;
 export const DEFAULT_FILLER_DEEP_ANALYSIS_BATCH_SIZE = 12;
+export const DEFAULT_FILLER_DUPLICATE_GROUP_BATCH_SIZE = 12;
 export const DEFAULT_FILLER_SHORT_BATCH_MAX = 14;
 export const DEFAULT_FILLER_MEDIUM_BATCH_MAX = 12;
 export const DEFAULT_FILLER_LONG_BATCH_MAX = 8;
@@ -168,12 +169,14 @@ export const DEFAULT_FILLER_HIGH_RISK_BATCH_MAX = 10;
 export const DEFAULT_FILLER_DEEP_HIGH_RISK_BATCH_MAX = 8;
 export const DEFAULT_FILLER_OUTPUT_TOKEN_BUDGET = MEGASEEK_MAX_OUTPUT_TOKENS;
 export const DEFAULT_FILLER_BATCH_OUTPUT_WEIGHT_BUDGET = 12_800;
-export const DEFAULT_FILLER_DESC_MAX_CHARS = 600;
-export const DEFAULT_FILLER_DUP_MAX_ITEMS_PER_BATCH = 64;
+export const DEFAULT_FILLER_DESC_MAX_CHARS = 900;
+export const DEFAULT_FILLER_DUP_MAX_ITEMS_PER_BATCH = 48;
 export const DEFAULT_FILLER_TIMEOUT_SHORT_MS = 120_000;
 export const DEFAULT_FILLER_TIMEOUT_MEDIUM_MS = 150_000;
 export const DEFAULT_FILLER_TIMEOUT_HEAVY_MS = 180_000;
 export const DEFAULT_FILLER_TIMEOUT_DUP_MS = 150_000;
+export const DEFAULT_FILLER_LONG_TAIL_PRE_SPLIT_TARGET_MS = 95_000;
+export const DEFAULT_FILLER_LONG_TAIL_SLOW_THRESHOLD_MS = 110_000;
 export const DEFAULT_FILLER_EMPTY_RETRY_DELAY_MS = 300;
 export type FillerOutputRichness = "balanced" | "compact";
 export const DEFAULT_FILLER_OUTPUT_RICHNESS: FillerOutputRichness = "balanced";
@@ -440,7 +443,200 @@ export type FillerConfig = {
   emptyRetryDelayMs: number;
   truncationHalfBatchDirect: boolean;
   richInputContextEnabled: boolean;
+  // R13 long-tail batch governor (proactive pre-dispatch split & slow-batch trim)
+  longTailGovernorEnabled: boolean;
+  longTailPreSplitTargetMs: number;
+  longTailSlowThresholdMs: number;
 };
+
+export type LatencyPercentileStats = {
+  count: number;
+  avg: number | null;
+  p50: number | null;
+  p90: number | null;
+  p95: number | null;
+  max: number | null;
+  over90sCount: number;
+  over120sCount: number;
+  over90sRatio: number | null;
+  over120sRatio: number | null;
+};
+
+/**
+ * R13: Computes exact latency quantiles (p50/p90/p95/max) and >90s/>120s
+ * long-tail counts for 15-minute observability.
+ */
+export function computeLatencyPercentiles(
+  rawSamples: readonly number[],
+): LatencyPercentileStats {
+  const samples = rawSamples
+    .filter((v) => typeof v === "number" && Number.isFinite(v) && v > 0)
+    .sort((a, b) => a - b);
+  const count = samples.length;
+  if (count === 0) {
+    return {
+      count: 0,
+      avg: null,
+      p50: null,
+      p90: null,
+      p95: null,
+      max: null,
+      over90sCount: 0,
+      over120sCount: 0,
+      over90sRatio: null,
+      over120sRatio: null,
+    };
+  }
+  const sum = samples.reduce((acc, v) => acc + v, 0);
+  const quantile = (q: number) =>
+    Math.round(
+      samples[Math.min(count - 1, Math.max(0, Math.ceil(count * q) - 1))]!,
+    );
+  let over90sCount = 0;
+  let over120sCount = 0;
+  for (const v of samples) {
+    if (v >= 90_000) over90sCount += 1;
+    if (v >= 120_000) over120sCount += 1;
+  }
+  return {
+    count,
+    avg: Math.round(sum / count),
+    p50: quantile(0.5),
+    p90: quantile(0.9),
+    p95: quantile(0.95),
+    max: Math.round(samples[count - 1]!),
+    over90sCount,
+    over120sCount,
+    over90sRatio: Number((over90sCount / count).toFixed(4)),
+    over120sRatio: Number((over120sCount / count).toFixed(4)),
+  };
+}
+
+/**
+ * R13: Estimates upstream LLM execution duration for a batch prior to dispatch
+ * using deterministic prefill + decode timing blended with live 15-minute
+ * observed upstream ms/item for that kind/bucket when available.
+ */
+export function estimateBatchLlmDurationMs(params: {
+  kind: "backfill" | "deep_analysis" | "duplicate_detection";
+  sizeBucket?: EnrichmentSizeBucket;
+  riskTier?: "high" | "normal";
+  itemCount: number;
+  memberCount?: number;
+  totalInputChars: number;
+  estimatedOutputTokens: number;
+  observedUpstreamMsPerItem?: number | null;
+}): number {
+  const items = Math.max(1, Math.floor(params.itemCount));
+  const members =
+    typeof params.memberCount === "number" && Number.isFinite(params.memberCount)
+      ? Math.max(items, Math.floor(params.memberCount))
+      : items;
+  const chars = Math.max(1, Math.floor(params.totalInputChars));
+  const outputCap = Math.max(512, Math.floor(params.estimatedOutputTokens));
+  const prefillMs = 4_000 + Math.ceil(chars * 0.4);
+  const effectiveTokPerSec =
+    params.kind === "deep_analysis"
+      ? 54
+      : params.kind === "duplicate_detection"
+        ? 58
+        : 60;
+  const riskFactor = params.riskTier === "high" ? 1.18 : 1;
+
+  // Estimate realistic actual generated tokens (reasoning + compact JSON) rather
+  // than the conservative 16,384 max_tokens ceiling so healthy short/medium
+  // batches stay full-sized for high tok/req while true long-tail batches split.
+  let expectedGeneratedTokens: number;
+  if (params.kind === "duplicate_detection") {
+    expectedGeneratedTokens = Math.min(
+      outputCap,
+      900 + items * 160 + members * 60,
+    );
+  } else {
+    const isDeep = params.kind === "deep_analysis";
+    const perItemActual =
+      params.sizeBucket === "ultra_long"
+        ? isDeep
+          ? 950
+          : 850
+        : params.sizeBucket === "long"
+          ? isDeep
+            ? 480
+            : 430
+          : params.sizeBucket === "medium"
+            ? isDeep
+              ? 340
+              : 300
+            : isDeep
+              ? 290
+              : 250;
+    expectedGeneratedTokens = Math.min(
+      outputCap,
+      900 + items * perItemActual,
+    );
+  }
+  const decodeMs = Math.ceil(
+    (expectedGeneratedTokens / effectiveTokPerSec) * 1_000 * riskFactor,
+  );
+  const deterministicMs = prefillMs + decodeMs;
+
+  if (
+    typeof params.observedUpstreamMsPerItem === "number" &&
+    Number.isFinite(params.observedUpstreamMsPerItem) &&
+    params.observedUpstreamMsPerItem > 0
+  ) {
+    const observedMs = Math.ceil(params.observedUpstreamMsPerItem * items);
+    return Math.round(observedMs * 0.75 + deterministicMs * 0.25);
+  }
+  return deterministicMs;
+}
+
+/**
+ * R13: Proactively splits a batch predicted to become a >95s long-tail request
+ * into balanced sub-chunks BEFORE dispatch (preventing 120s+ stalls & timeouts).
+ */
+export function planProactiveLongTailChunks<T>(
+  entries: readonly T[],
+  params: {
+    enabled: boolean;
+    estimatedDurationMs: number;
+    targetMs: number;
+    minChunkSize?: number;
+    maxChunks?: number;
+  },
+): { chunks: T[][]; preSplit: boolean } {
+  const minChunkSize = Math.max(2, Math.floor(params.minChunkSize ?? 4));
+  const maxChunks = Math.max(2, Math.min(4, Math.floor(params.maxChunks ?? 3)));
+  if (
+    !params.enabled ||
+    entries.length <= minChunkSize ||
+    params.estimatedDurationMs <= params.targetMs
+  ) {
+    return { chunks: [[...entries]], preSplit: false };
+  }
+  const idealTarget = Math.max(30_000, Math.floor(params.targetMs * 0.85));
+  const desiredChunks = Math.min(
+    maxChunks,
+    Math.max(2, Math.ceil(params.estimatedDurationMs / idealTarget)),
+  );
+  const feasibleChunks = Math.min(
+    desiredChunks,
+    Math.floor(entries.length / minChunkSize),
+  );
+  if (feasibleChunks < 2) {
+    return { chunks: [[...entries]], preSplit: false };
+  }
+  const chunks: T[][] = [];
+  const baseSize = Math.floor(entries.length / feasibleChunks);
+  const remainder = entries.length % feasibleChunks;
+  let offset = 0;
+  for (let i = 0; i < feasibleChunks; i += 1) {
+    const size = baseSize + (i < remainder ? 1 : 0);
+    chunks.push(entries.slice(offset, offset + size));
+    offset += size;
+  }
+  return { chunks, preSplit: true };
+}
 
 export type EnrichmentSizeBucket = "short" | "medium" | "long" | "ultra_long";
 
@@ -787,7 +983,7 @@ export function fillerConfigFromEnv(
     duplicateGroupBatchSize: envPositiveInt(
       env,
       "AI_FILLER_DUPLICATE_GROUP_BATCH_SIZE",
-      16,
+      DEFAULT_FILLER_DUPLICATE_GROUP_BATCH_SIZE,
       1,
       60,
     ),
@@ -1013,6 +1209,25 @@ export function fillerConfigFromEnv(
       env,
       "AI_FILLER_RICH_INPUT_CONTEXT_ENABLED",
       true,
+    ),
+    longTailGovernorEnabled: envFlag(
+      env,
+      "AI_FILLER_LONG_TAIL_GOVERNOR_ENABLED",
+      true,
+    ),
+    longTailPreSplitTargetMs: envPositiveInt(
+      env,
+      "AI_FILLER_LONG_TAIL_PRE_SPLIT_TARGET_MS",
+      DEFAULT_FILLER_LONG_TAIL_PRE_SPLIT_TARGET_MS,
+      45_000,
+      160_000,
+    ),
+    longTailSlowThresholdMs: envPositiveInt(
+      env,
+      "AI_FILLER_LONG_TAIL_SLOW_THRESHOLD_MS",
+      DEFAULT_FILLER_LONG_TAIL_SLOW_THRESHOLD_MS,
+      60_000,
+      180_000,
     ),
   };
 }
@@ -1789,11 +2004,11 @@ export function selectNarrowPeerMarketContext(
       return { peer, score: titleSim * 2 - priceDist * 0.4 };
     })
     .sort((a, b) => b.score - a.score)
-    .slice(0, 5)
+    .slice(0, 6)
     .map(({ peer }) => {
       const cleanTitle =
-        redactPublicListingText(peer.titleRaw)?.slice(0, 80) ??
-        String(peer.titleRaw ?? "").slice(0, 80);
+        redactPublicListingText(peer.titleRaw)?.slice(0, 100) ??
+        String(peer.titleRaw ?? "").slice(0, 100);
       return {
         titleRaw: cleanTitle,
         priceCurrentJpy: peer.priceCurrent,
@@ -1863,7 +2078,7 @@ export function summarizeItemPriceHistory(
     firstPriceJpy > 0
       ? Number(((priceChangeJpy / firstPriceJpy) * 100).toFixed(1))
       : null;
-  const recentPoints = valid.slice(-4).map((row) => ({
+  const recentPoints = valid.slice(-6).map((row) => ({
     priceJpy: row.priceCurrent,
     observedDate: new Date(row.observedMs).toISOString().slice(0, 10),
   }));
@@ -2275,8 +2490,8 @@ export class AiFillerService {
   // R10: Market content all-done short-circuit for current UTC day+week (0ms when 16/16 done)
   private marketAllDoneKey: string | null = null;
 
-  // R11/R12: Per-bucket adaptive batch cap so heavy/long/high-risk or truncated buckets
-  // step down and recover independently without poisoning healthy sibling buckets.
+  // R11/R12/R13: Per-bucket adaptive batch cap so heavy/long/high-risk, truncated,
+  // or persistently slow (>110s) buckets step down and recover independently.
   private readonly adaptiveBucketState = new Map<
     string,
     {
@@ -2285,10 +2500,12 @@ export class AiFillerService {
       shrunkAtMs: number;
       recentTimeoutCount: number;
       lastTimeoutAtMs: number;
+      slowStreak?: number;
     }
   >();
+  private duplicateSlowStreak = 0;
 
-  // R10/R11/R12: Rolling 15-minute cycle & batch phase timing + split-source + tok/req observability
+  // R10/R11/R12/R13: Rolling 15-minute cycle & batch phase timing + split-source + long-tail quantiles
   private readonly timingEvents: Array<{
     atMs: number;
     kind: FillerWorkloadKind;
@@ -2301,6 +2518,8 @@ export class AiFillerService {
     batchGapMs: number | null;
     batchInterCompletionMs: number | null;
     splits: number;
+    preSplits: number;
+    slowBatchTrims: number;
     requests: number;
     sameSliceRetries: number;
     truncationRegroups: number;
@@ -2519,9 +2738,106 @@ export class AiFillerService {
           shrunkAtMs: nowMs,
           recentTimeoutCount: 0,
           lastTimeoutAtMs: 0,
+          slowStreak: 0,
         });
       }
     }
+  }
+
+  /**
+   * R13: Records a completed slow long-tail batch (e.g. >=110s upstream) for an
+   * enrichment bucket. After 2 consecutive slow batches (or a single severe
+   * >=135s batch), gently trims the bucket cap before it hits TIMEOUT.
+   */
+  private recordSlowBucketBatch(
+    mode: "backfill" | "deep_analysis",
+    sizeBucket: EnrichmentSizeBucket,
+    riskTier: "high" | "normal",
+    batchItemCount: number,
+    baseCap: number,
+    upstreamMs: number,
+    cfg: Pick<
+      FillerConfig,
+      "longTailGovernorEnabled" | "longTailSlowThresholdMs" | "adaptiveHealthyFloor"
+    >,
+    nowMs: number,
+  ): boolean {
+    if (!cfg.longTailGovernorEnabled || upstreamMs < cfg.longTailSlowThresholdMs) {
+      const key = this.adaptiveBucketKey(mode, sizeBucket, riskTier);
+      const existing = this.adaptiveBucketState.get(key);
+      if (existing && existing.slowStreak) {
+        existing.slowStreak = 0;
+      }
+      return false;
+    }
+    const key = this.adaptiveBucketKey(mode, sizeBucket, riskTier);
+    const existing = this.adaptiveBucketState.get(key);
+    const currentLimit = existing?.limit ?? baseCap;
+    const nextSlowStreak = (existing?.slowStreak ?? 0) + 1;
+    const severeSlow = upstreamMs >= Math.max(135_000, cfg.longTailSlowThresholdMs + 25_000);
+    if (!severeSlow && nextSlowStreak < 2) {
+      this.adaptiveBucketState.set(key, {
+        limit: currentLimit,
+        cleanStreak: existing?.cleanStreak ?? 0,
+        shrunkAtMs: existing?.shrunkAtMs ?? nowMs,
+        recentTimeoutCount: existing?.recentTimeoutCount ?? 0,
+        lastTimeoutAtMs: existing?.lastTimeoutAtMs ?? 0,
+        slowStreak: nextSlowStreak,
+      });
+      return false;
+    }
+    const floor =
+      sizeBucket === "ultra_long"
+        ? 2
+        : riskTier === "high"
+          ? Math.min(baseCap, sizeBucket === "long" ? 3 : 4)
+          : sizeBucket === "long"
+            ? Math.min(baseCap, 4)
+            : Math.min(
+                baseCap,
+                Math.min(cfg.adaptiveHealthyFloor, mode === "deep_analysis" ? 6 : 8),
+              );
+    const reference = Math.min(currentLimit, Math.max(1, batchItemCount));
+    const nextLimit = Math.max(floor, reference - (reference <= 6 ? 1 : 2));
+    if (nextLimit >= currentLimit) {
+      return false;
+    }
+    this.adaptiveBucketState.set(key, {
+      limit: nextLimit,
+      cleanStreak: 0,
+      shrunkAtMs: nowMs,
+      recentTimeoutCount: 0,
+      lastTimeoutAtMs: 0,
+      slowStreak: 0,
+    });
+    return true;
+  }
+
+  /**
+   * R13: Estimates live upstream ms per item from recent 15-minute clean
+   * completions for the given workload kind (and optional enrichment bucket).
+   */
+  private observedUpstreamMsPerItemFor(
+    kind: "backfill" | "deep_analysis" | "duplicate_detection",
+    nowMs: number,
+    sizeBucket?: EnrichmentSizeBucket,
+  ): number | null {
+    const cutoff = nowMs - FILLER_TIMING_WINDOW_MS;
+    let sampleCount = 0;
+    let upstreamSum = 0;
+    let itemsSum = 0;
+    for (const ev of this.timingEvents) {
+      if (ev.atMs < cutoff || !ev.isBatchCompletion || ev.kind !== kind) continue;
+      if (sizeBucket && ev.sizeBucket !== sizeBucket) continue;
+      if (ev.splits > 0) continue;
+      const dur = ev.upstreamLlmMs > 0 ? ev.upstreamLlmMs : ev.llmBatchMs;
+      if (dur <= 0 || !ev.batchItems || ev.batchItems <= 0) continue;
+      sampleCount += 1;
+      upstreamSum += dur;
+      itemsSum += ev.batchItems;
+    }
+    if (sampleCount < 3 || itemsSum <= 0) return null;
+    return upstreamSum / itemsSum;
   }
 
   private adaptiveBucketCapsSnapshot(cfg: FillerConfig, nowMs: number) {
@@ -2607,6 +2923,8 @@ export class AiFillerService {
     persistMs?: number;
     batchGapMs?: number | null;
     splits?: number;
+    preSplits?: number;
+    slowBatchTrims?: number;
     requests?: number;
     sameSliceRetries?: number;
     truncationRegroups?: number;
@@ -2653,6 +2971,8 @@ export class AiFillerService {
       batchGapMs: normalizedGap,
       batchInterCompletionMs,
       splits: Math.max(0, event.splits ?? 0),
+      preSplits: Math.max(0, event.preSplits ?? 0),
+      slowBatchTrims: Math.max(0, event.slowBatchTrims ?? 0),
       requests: Math.max(0, event.requests ?? 0),
       sameSliceRetries: Math.max(0, event.sameSliceRetries ?? 0),
       truncationRegroups: Math.max(0, event.truncationRegroups ?? 0),
@@ -2717,6 +3037,8 @@ export class AiFillerService {
     let interCompletionSum = 0;
     let maxInterCompletion = 0;
     let splits15m = 0;
+    let preSplits15m = 0;
+    let slowBatchTrims15m = 0;
     let requests15m = 0;
     let sameSliceRetries15m = 0;
     let truncationRegroups15m = 0;
@@ -2726,13 +3048,18 @@ export class AiFillerService {
     let inputTokens15m = 0;
     let outputTokens15m = 0;
     let tokenSampleRequests15m = 0;
+    const allLlmBatchSamples: number[] = [];
+    const allUpstreamSamples: number[] = [];
 
     type BucketAcc = {
       batches: number;
       requests: number;
       splits: number;
+      preSplits: number;
       llmMsSum: number;
       llmCount: number;
+      llmSamples: number[];
+      upstreamSamples: number[];
       itemsSum: number;
       itemsCount: number;
       highRiskBatches: number;
@@ -2743,8 +3070,11 @@ export class AiFillerService {
       batches: 0,
       requests: 0,
       splits: 0,
+      preSplits: 0,
       llmMsSum: 0,
       llmCount: 0,
+      llmSamples: [],
+      upstreamSamples: [],
       itemsSum: 0,
       itemsCount: 0,
       highRiskBatches: 0,
@@ -2762,10 +3092,13 @@ export class AiFillerService {
       batches: number;
       requests: number;
       splits: number;
+      preSplits: number;
       sameSliceRetries: number;
       truncationRegroups: number;
       llmMsSum: number;
       llmCount: number;
+      llmSamples: number[];
+      upstreamSamples: number[];
       itemsSum: number;
       itemsCount: number;
       membersSum: number;
@@ -2780,10 +3113,13 @@ export class AiFillerService {
       batches: 0,
       requests: 0,
       splits: 0,
+      preSplits: 0,
       sameSliceRetries: 0,
       truncationRegroups: 0,
       llmMsSum: 0,
       llmCount: 0,
+      llmSamples: [],
+      upstreamSamples: [],
       itemsSum: 0,
       itemsCount: 0,
       membersSum: 0,
@@ -2815,10 +3151,12 @@ export class AiFillerService {
       if (ev.llmBatchMs > 0) {
         llmCount += 1;
         llmSum += ev.llmBatchMs;
+        allLlmBatchSamples.push(ev.llmBatchMs);
       }
       if (ev.upstreamLlmMs > 0) {
         upstreamCount += 1;
         upstreamSum += ev.upstreamLlmMs;
+        allUpstreamSamples.push(ev.upstreamLlmMs);
       }
       if (ev.isBatchCompletion) {
         dispatchWaitCount += 1;
@@ -2847,6 +3185,8 @@ export class AiFillerService {
         }
       }
       splits15m += ev.splits;
+      preSplits15m += ev.preSplits;
+      slowBatchTrims15m += ev.slowBatchTrims;
       requests15m += ev.requests;
       sameSliceRetries15m += ev.sameSliceRetries;
       truncationRegroups15m += ev.truncationRegroups;
@@ -2866,6 +3206,7 @@ export class AiFillerService {
         if (ev.isBatchCompletion) ka.batches += 1;
         ka.requests += ev.requests;
         ka.splits += ev.splits;
+        ka.preSplits += ev.preSplits;
         ka.sameSliceRetries += ev.sameSliceRetries;
         ka.truncationRegroups += ev.truncationRegroups;
         ka.totalTokens += ev.totalTokens;
@@ -2875,6 +3216,10 @@ export class AiFillerService {
         if (ev.llmBatchMs > 0) {
           ka.llmMsSum += ev.llmBatchMs;
           ka.llmCount += 1;
+          ka.llmSamples.push(ev.llmBatchMs);
+        }
+        if (ev.upstreamLlmMs > 0) {
+          ka.upstreamSamples.push(ev.upstreamLlmMs);
         }
         if (typeof ev.batchItems === "number" && ev.batchItems > 0) {
           ka.itemsSum += ev.batchItems;
@@ -2896,9 +3241,14 @@ export class AiFillerService {
         ba.batches += 1;
         ba.requests += ev.requests;
         ba.splits += ev.splits;
+        ba.preSplits += ev.preSplits;
         if (ev.llmBatchMs > 0) {
           ba.llmMsSum += ev.llmBatchMs;
           ba.llmCount += 1;
+          ba.llmSamples.push(ev.llmBatchMs);
+        }
+        if (ev.upstreamLlmMs > 0) {
+          ba.upstreamSamples.push(ev.upstreamLlmMs);
         }
         if (typeof ev.batchItems === "number" && ev.batchItems > 0) {
           ba.itemsSum += ev.batchItems;
@@ -2916,24 +3266,37 @@ export class AiFillerService {
       }
     }
 
-    const formatBucket = (acc: BucketAcc) => ({
-      batches: acc.batches,
-      requests: acc.requests,
-      splits: acc.splits,
-      splitRate:
-        acc.requests > 0
-          ? Number((acc.splits / acc.requests).toFixed(4))
-          : null,
-      avgLlmBatchMs:
-        acc.llmCount > 0 ? Math.round(acc.llmMsSum / acc.llmCount) : null,
-      avgItemsPerBatch:
-        acc.itemsCount > 0
-          ? Number((acc.itemsSum / acc.itemsCount).toFixed(2))
-          : null,
-      highRiskBatches: acc.highRiskBatches,
-      highRiskSplits: acc.highRiskSplits,
-      causes: acc.causes,
-    });
+    const formatBucket = (acc: BucketAcc) => {
+      const llmQ = computeLatencyPercentiles(acc.llmSamples);
+      const upQ = computeLatencyPercentiles(acc.upstreamSamples);
+      return {
+        batches: acc.batches,
+        requests: acc.requests,
+        splits: acc.splits,
+        preSplits: acc.preSplits,
+        splitRate:
+          acc.requests > 0
+            ? Number((acc.splits / acc.requests).toFixed(4))
+            : null,
+        avgLlmBatchMs:
+          acc.llmCount > 0 ? Math.round(acc.llmMsSum / acc.llmCount) : null,
+        p50LlmBatchMs: llmQ.p50,
+        p90LlmBatchMs: llmQ.p90,
+        p95LlmBatchMs: llmQ.p95,
+        maxLlmBatchMs: llmQ.max,
+        p50UpstreamLlmMs: upQ.p50,
+        p95UpstreamLlmMs: upQ.p95,
+        longTailOver90sCount: llmQ.over90sCount,
+        longTailOver120sCount: llmQ.over120sCount,
+        avgItemsPerBatch:
+          acc.itemsCount > 0
+            ? Number((acc.itemsSum / acc.itemsCount).toFixed(2))
+            : null,
+        highRiskBatches: acc.highRiskBatches,
+        highRiskSplits: acc.highRiskSplits,
+        causes: acc.causes,
+      };
+    };
     const sizeBucketStats = {
       short: formatBucket(bucketAccs.short),
       medium: formatBucket(bucketAccs.medium),
@@ -2941,50 +3304,149 @@ export class AiFillerService {
       ultra_long: formatBucket(bucketAccs.ultra_long),
     };
 
-    const formatKind = (acc: KindAcc) => ({
-      batches: acc.batches,
-      requests: acc.requests,
-      splits: acc.splits,
-      splitRate:
-        acc.requests > 0
-          ? Number((acc.splits / acc.requests).toFixed(4))
-          : null,
-      sameSliceRetries: acc.sameSliceRetries,
-      truncationRegroups: acc.truncationRegroups,
-      avgLlmBatchMs:
-        acc.llmCount > 0 ? Math.round(acc.llmMsSum / acc.llmCount) : null,
-      avgItemsPerBatch:
-        acc.itemsCount > 0
-          ? Number((acc.itemsSum / acc.itemsCount).toFixed(2))
-          : null,
-      ...(acc.membersCount > 0
-        ? {
-            avgMembersPerBatch: Number(
-              (acc.membersSum / acc.membersCount).toFixed(2),
-            ),
-          }
-        : {}),
-      settledTokens: acc.totalTokens,
-      tokenSampleRequests: acc.tokenSampleRequests,
-      avgTokensPerRequest:
-        acc.tokenSampleRequests > 0
-          ? Math.round(acc.totalTokens / acc.tokenSampleRequests)
-          : null,
-      avgInputTokensPerRequest:
-        acc.tokenSampleRequests > 0
-          ? Math.round(acc.inputTokens / acc.tokenSampleRequests)
-          : null,
-      avgOutputTokensPerRequest:
-        acc.tokenSampleRequests > 0
-          ? Math.round(acc.outputTokens / acc.tokenSampleRequests)
-          : null,
-      causes: acc.causes,
-    });
+    const formatKind = (acc: KindAcc) => {
+      const llmQ = computeLatencyPercentiles(acc.llmSamples);
+      const upQ = computeLatencyPercentiles(acc.upstreamSamples);
+      return {
+        batches: acc.batches,
+        requests: acc.requests,
+        splits: acc.splits,
+        preSplits: acc.preSplits,
+        splitRate:
+          acc.requests > 0
+            ? Number((acc.splits / acc.requests).toFixed(4))
+            : null,
+        sameSliceRetries: acc.sameSliceRetries,
+        truncationRegroups: acc.truncationRegroups,
+        avgLlmBatchMs:
+          acc.llmCount > 0 ? Math.round(acc.llmMsSum / acc.llmCount) : null,
+        p50LlmBatchMs: llmQ.p50,
+        p90LlmBatchMs: llmQ.p90,
+        p95LlmBatchMs: llmQ.p95,
+        maxLlmBatchMs: llmQ.max,
+        p50UpstreamLlmMs: upQ.p50,
+        p95UpstreamLlmMs: upQ.p95,
+        longTailOver90sCount: llmQ.over90sCount,
+        longTailOver120sCount: llmQ.over120sCount,
+        avgItemsPerBatch:
+          acc.itemsCount > 0
+            ? Number((acc.itemsSum / acc.itemsCount).toFixed(2))
+            : null,
+        ...(acc.membersCount > 0
+          ? {
+              avgMembersPerBatch: Number(
+                (acc.membersSum / acc.membersCount).toFixed(2),
+              ),
+            }
+          : {}),
+        settledTokens: acc.totalTokens,
+        tokenSampleRequests: acc.tokenSampleRequests,
+        avgTokensPerRequest:
+          acc.tokenSampleRequests > 0
+            ? Math.round(acc.totalTokens / acc.tokenSampleRequests)
+            : null,
+        avgInputTokensPerRequest:
+          acc.tokenSampleRequests > 0
+            ? Math.round(acc.inputTokens / acc.tokenSampleRequests)
+            : null,
+        avgOutputTokensPerRequest:
+          acc.tokenSampleRequests > 0
+            ? Math.round(acc.outputTokens / acc.tokenSampleRequests)
+            : null,
+        causes: acc.causes,
+      };
+    };
     const byKind = {
       backfill: formatKind(kindAccs.backfill),
       deep_analysis: formatKind(kindAccs.deep_analysis),
       duplicate_detection: formatKind(kindAccs.duplicate_detection),
       market_content: formatKind(kindAccs.market_content),
+    };
+
+    const overallLlmQuantiles = computeLatencyPercentiles(allLlmBatchSamples);
+    const overallUpstreamQuantiles = computeLatencyPercentiles(allUpstreamSamples);
+    let worstKind: FillerWorkloadKind | null = null;
+    let worstKindP95 = -1;
+    for (const k of FILLER_WORKLOAD_ORDER) {
+      const score = byKind[k].p95LlmBatchMs ?? byKind[k].maxLlmBatchMs ?? -1;
+      if (score > worstKindP95) {
+        worstKindP95 = score;
+        worstKind = k;
+      }
+    }
+    let worstBucket: EnrichmentSizeBucket | null = null;
+    let worstBucketP95 = -1;
+    for (const b of ["short", "medium", "long", "ultra_long"] as const) {
+      const score =
+        sizeBucketStats[b].p95LlmBatchMs ?? sizeBucketStats[b].maxLlmBatchMs ?? -1;
+      if (score > worstBucketP95) {
+        worstBucketP95 = score;
+        worstBucket = b;
+      }
+    }
+    const longTailLatency15m = {
+      windowSeconds: Math.round(FILLER_TIMING_WINDOW_MS / 1_000),
+      governorEnabled: cfg.longTailGovernorEnabled,
+      preSplitTargetMs: cfg.longTailPreSplitTargetMs,
+      slowThresholdMs: cfg.longTailSlowThresholdMs,
+      preSplitCount15m: preSplits15m,
+      slowBatchTrimCount15m: slowBatchTrims15m,
+      worstKind,
+      worstBucket,
+      llmBatchMs: overallLlmQuantiles,
+      upstreamLlmMs: overallUpstreamQuantiles,
+      byKind: {
+        backfill: {
+          llmBatchMs: computeLatencyPercentiles(kindAccs.backfill.llmSamples),
+          upstreamLlmMs: computeLatencyPercentiles(kindAccs.backfill.upstreamSamples),
+          preSplits: kindAccs.backfill.preSplits,
+        },
+        deep_analysis: {
+          llmBatchMs: computeLatencyPercentiles(kindAccs.deep_analysis.llmSamples),
+          upstreamLlmMs: computeLatencyPercentiles(kindAccs.deep_analysis.upstreamSamples),
+          preSplits: kindAccs.deep_analysis.preSplits,
+        },
+        duplicate_detection: {
+          llmBatchMs: computeLatencyPercentiles(
+            kindAccs.duplicate_detection.llmSamples,
+          ),
+          upstreamLlmMs: computeLatencyPercentiles(
+            kindAccs.duplicate_detection.upstreamSamples,
+          ),
+          preSplits: kindAccs.duplicate_detection.preSplits,
+        },
+        market_content: {
+          llmBatchMs: computeLatencyPercentiles(kindAccs.market_content.llmSamples),
+          upstreamLlmMs: computeLatencyPercentiles(
+            kindAccs.market_content.upstreamSamples,
+          ),
+          preSplits: kindAccs.market_content.preSplits,
+        },
+      },
+      byBucket: {
+        short: {
+          llmBatchMs: computeLatencyPercentiles(bucketAccs.short.llmSamples),
+          upstreamLlmMs: computeLatencyPercentiles(bucketAccs.short.upstreamSamples),
+          preSplits: bucketAccs.short.preSplits,
+        },
+        medium: {
+          llmBatchMs: computeLatencyPercentiles(bucketAccs.medium.llmSamples),
+          upstreamLlmMs: computeLatencyPercentiles(bucketAccs.medium.upstreamSamples),
+          preSplits: bucketAccs.medium.preSplits,
+        },
+        long: {
+          llmBatchMs: computeLatencyPercentiles(bucketAccs.long.llmSamples),
+          upstreamLlmMs: computeLatencyPercentiles(bucketAccs.long.upstreamSamples),
+          preSplits: bucketAccs.long.preSplits,
+        },
+        ultra_long: {
+          llmBatchMs: computeLatencyPercentiles(bucketAccs.ultra_long.llmSamples),
+          upstreamLlmMs: computeLatencyPercentiles(
+            bucketAccs.ultra_long.upstreamSamples,
+          ),
+          preSplits: bucketAccs.ultra_long.preSplits,
+        },
+      },
     };
 
     const activeInFlightItems =
@@ -3032,6 +3494,8 @@ export class AiFillerService {
           : null,
       requests15m,
       splits15m,
+      preSplits15m,
+      slowBatchTrims15m,
       splitRate15m:
         requests15m > 0 ? Number((splits15m / requests15m).toFixed(4)) : null,
       sameSliceRetries15m,
@@ -3053,6 +3517,7 @@ export class AiFillerService {
       splitCauses15m,
       byKind,
       sizeBucketStats,
+      longTailLatency15m,
       adaptiveBucketCaps: this.adaptiveBucketCapsSnapshot(cfg, nowMs),
     };
   }
@@ -3603,6 +4068,11 @@ export class AiFillerService {
     let effectiveBgConcurrency = opsSwitches.backgroundMaxConcurrency;
     let borrowedSlot = false;
     let borrowBlockedReason: string | null = null;
+    let rateLimitRecovery:
+      | ReturnType<
+          NonNullable<AiGatewayService["globalAdmission"]>["effectiveLimits"]
+        >["rateLimitRecovery"]
+      | null = null;
     let slotUtilization15m: ReturnType<
       NonNullable<AiGatewayService["globalAdmission"]>["slotUtilizationSnapshot"]
     > | null = null;
@@ -3616,6 +4086,19 @@ export class AiFillerService {
       this.gateway.globalAdmission.setIdleSlotBorrowEnabled(
         opsSwitches.idleSlotBorrowEnabled,
       );
+      if (
+        typeof this.gateway.globalAdmission.setStepped429RecoveryPolicy ===
+        "function"
+      ) {
+        this.gateway.globalAdmission.setStepped429RecoveryPolicy({
+          enabled: opsSwitches.stepped429RecoveryEnabled,
+          shortCooldownMs: opsSwitches.idleSlotBorrow429ShortCooldownMs,
+          probeCleanStreak: opsSwitches.idleSlotBorrow429ProbeCleanStreak,
+          fullCleanStreak: opsSwitches.idleSlotBorrow429FullCleanStreak,
+          probeBgRpm: opsSwitches.idleSlotBorrow429ProbeBgRpm,
+          probeMinSpacingMs: opsSwitches.idleSlotBorrow429ProbeMinSpacingMs,
+        });
+      }
       const currentQuotaState =
         typeof this.gateway.tokenBucketSnapshot === "function"
           ? this.gateway.tokenBucketSnapshot(nowMs).quotaState
@@ -3627,6 +4110,7 @@ export class AiFillerService {
       effectiveBgConcurrency = admissionLimits.effectiveBgConcurrency;
       borrowedSlot = admissionLimits.borrowedSlot;
       borrowBlockedReason = admissionLimits.borrowBlockedReason;
+      rateLimitRecovery = admissionLimits.rateLimitRecovery ?? null;
       if (
         typeof this.gateway.globalAdmission.slotUtilizationSnapshot ===
         "function"
@@ -3637,6 +4121,37 @@ export class AiFillerService {
         );
       }
     }
+    const gatewayDeadlineBudget =
+      typeof this.gateway.deadlineBudgetSnapshot === "function"
+        ? this.gateway.deadlineBudgetSnapshot(nowMs)
+        : null;
+    const deadlineBudget = {
+      ...(gatewayDeadlineBudget ?? {
+        windowSeconds: 900,
+        splitEnabled: opsSwitches.deadlineBudgetSplitEnabled,
+        defaultQueueWaitBudgetMs: 90_000,
+        realtimeQueueWaitBudgetMs: 15_000,
+        executionHeadroomMs: 15_000,
+        totalDeadlineCeilingMs: 330_000,
+        samples15m: 0,
+        refreshedExecutionDeadlines15m: 0,
+        queueDeadlineTimeouts15m: 0,
+        executionDeadlineTimeouts15m: 0,
+        avgQueueWaitMs: null,
+        p95QueueWaitMs: null,
+        maxQueueWaitMs: null,
+        avgExecutionBudgetMs: null,
+        avgExecutionUsedMs: null,
+        avgExecutionBudgetUtilization: null,
+      }),
+      tierExecutionBudgetsMs: {
+        short: cfg.timeoutShortMs,
+        medium: cfg.timeoutMediumMs,
+        heavy: cfg.timeoutHeavyMs,
+        duplicate: cfg.timeoutDupMs,
+      },
+    };
+    const cycleTiming15m = this.buildCycleTiming15m(nowMs, cfg);
 
     return {
       enabled: cfg.enabled,
@@ -3647,8 +4162,11 @@ export class AiFillerService {
       effectiveBgConcurrency,
       borrowedSlot,
       borrowBlockedReason,
+      rateLimitRecovery,
+      deadlineBudget,
+      longTailLatency15m: cycleTiming15m.longTailLatency15m,
       slotUtilization15m,
-      cycleTiming15m: this.buildCycleTiming15m(nowMs, cfg),
+      cycleTiming15m,
       adaptiveBatchSizes: {
         backfill: this.effectiveBatchSizeFor("backfill", cfg.backfillBatchSize, nowMs),
         deep_analysis: this.effectiveBatchSizeFor(
@@ -4456,9 +4974,9 @@ export class AiFillerService {
               ...structured.functionality.evidence,
               ...structured.shipping.evidence,
             ]
-              .map((snippet) => redactPublicListingText(snippet)?.slice(0, 60))
+              .map((snippet) => redactPublicListingText(snippet)?.slice(0, 72))
               .filter((snippet): snippet is string => Boolean(snippet))
-              .slice(0, 4)
+              .slice(0, 6)
           : [];
 
       const compactFacts = structured
@@ -5580,7 +6098,7 @@ export class AiFillerService {
                 currentNow().getTime(),
               )
             : undefined;
-          const subBatches: EnrichmentPromptPayloadEntry[][] =
+          let subBatches: EnrichmentPromptPayloadEntry[][] =
             cfg.truncationHalfBatchDirect &&
             typeof liveBucketCap === "number" &&
             liveBucketCap > 0 &&
@@ -5600,11 +6118,63 @@ export class AiFillerService {
                 })()
               : [batch.entries];
 
+          // R13: Proactive pre-dispatch long-tail split — if a batch is predicted
+          // to exceed longTailPreSplitTargetMs (default 95s), split into balanced
+          // chunks BEFORE dispatch to eliminate 120s+ tail latency & timeouts.
+          let batchPreSplits = 0;
+          if (cfg.longTailGovernorEnabled) {
+            const observedMsPerItem = this.observedUpstreamMsPerItemFor(
+              mode,
+              currentNow().getTime(),
+              batch.lengthTier,
+            );
+            const governedSubBatches: EnrichmentPromptPayloadEntry[][] = [];
+            for (const candidateChunk of subBatches) {
+              const totalInputChars = candidateChunk.reduce(
+                (sum, entry) => sum + entry.serializedChars,
+                0,
+              );
+              const estOutputTokens = estimateBatchOutputBudget({
+                task: "enrichment",
+                mode,
+                itemCount: candidateChunk.length,
+                totalInputChars,
+                riskTier: batch.riskTier,
+                sizeBucket: batch.lengthTier,
+              });
+              const estDurationMs = estimateBatchLlmDurationMs({
+                kind: mode,
+                sizeBucket: batch.lengthTier,
+                riskTier: batch.riskTier,
+                itemCount: candidateChunk.length,
+                totalInputChars,
+                estimatedOutputTokens: estOutputTokens,
+                observedUpstreamMsPerItem: observedMsPerItem,
+              });
+              const plannedChunks = planProactiveLongTailChunks(candidateChunk, {
+                enabled: cfg.longTailGovernorEnabled,
+                estimatedDurationMs: estDurationMs,
+                targetMs: cfg.longTailPreSplitTargetMs,
+                minChunkSize: batch.lengthTier === "long" || batch.lengthTier === "ultra_long" ? 3 : 4,
+                maxChunks: 3,
+              });
+              if (plannedChunks.preSplit) {
+                batchPreSplits += 1;
+              }
+              governedSubBatches.push(...plannedChunks.chunks);
+            }
+            subBatches = governedSubBatches;
+          }
+
           let topLevelBatchClean = true;
           let topLevelBatchProcessed = 0;
           let topLevelBatchLastDoneMs = currentNow().getTime();
+          let subBatchIndex = 0;
 
           for (const subBatchEntries of subBatches) {
+            const recordPreSplitsForThisChunk =
+              subBatchIndex === 0 ? batchPreSplits : 0;
+            subBatchIndex += 1;
             if (!batchShouldContinue()) {
               interrupted = true;
               return;
@@ -5695,6 +6265,28 @@ export class AiFillerService {
                       riskTier: batch.riskTier,
                       sizeBucket: batch.lengthTier,
                     });
+                    const estimatedExecutionMs = estimateBatchLlmDurationMs({
+                      kind: mode,
+                      sizeBucket: batch.lengthTier,
+                      riskTier: batch.riskTier,
+                      itemCount: pendingSlice.length,
+                      totalInputChars: userContent.length,
+                      estimatedOutputTokens: outputBudget,
+                      observedUpstreamMsPerItem: this.observedUpstreamMsPerItemFor(
+                        mode,
+                        currentNow().getTime(),
+                        batch.lengthTier,
+                      ),
+                    });
+                    const executionBudgetMs = cfg.longTailGovernorEnabled
+                      ? Math.max(
+                          batchTimeoutMs,
+                          Math.min(
+                            cfg.timeoutHeavyMs,
+                            Math.ceil(estimatedExecutionMs * 1.35),
+                          ),
+                        )
+                      : batchTimeoutMs;
                     const llmStart = Date.now();
                     const execution = await this.productAi.execute<{
                       items?: unknown;
@@ -5704,7 +6296,9 @@ export class AiFillerService {
                       costPolicy: "free_only",
                       priority: "background",
                       maxTokens: outputBudget,
-                      timeoutMs: batchTimeoutMs,
+                      timeoutMs: executionBudgetMs,
+                      executionBudgetMs,
+                      estimatedExecutionMs,
                       messages: [
                         {
                           role: "system",
@@ -5788,10 +6382,15 @@ export class AiFillerService {
                     smallBatchFirst: true,
                     shouldContinue: batchShouldContinue,
                     shouldRetrySameSliceOnce: cfg.emptyRetryOnceEnabled
-                      ? (_slice, retryErr) =>
-                          classifySplitCause(
-                            extractGatewayErrorDetails(retryErr),
-                          ) === "empty"
+                      ? (_slice, retryErr) => {
+                          const detail = extractGatewayErrorDetails(retryErr);
+                          const cause = classifySplitCause(detail);
+                          return (
+                            cause === "empty" ||
+                            (cause === "gateway_deadline" &&
+                              /\[QUEUE_WAIT_DEADLINE\]/i.test(detail.reason))
+                          );
+                        }
                       : undefined,
                     sameSliceRetryDelayMs: cfg.emptyRetryDelayMs,
                     onSameSliceRetry: (slice, retryErr) => {
@@ -5937,6 +6536,27 @@ export class AiFillerService {
             if (batchSplits > 0 || batchFailedCount > 0 || batchHardInterrupted) {
               topLevelBatchClean = false;
             }
+            const effectiveUpstreamMs =
+              upstreamMsSum > 0 ? upstreamMsSum : llmMsSum || Date.now() - startedAt;
+            let slowBatchTrims = 0;
+            if (
+              cfg.sizeBucketingEnabled &&
+              batchSplits === 0 &&
+              batchFailedCount === 0 &&
+              batchProcessed > 0
+            ) {
+              const trimmed = this.recordSlowBucketBatch(
+                mode,
+                batch.lengthTier,
+                batch.riskTier,
+                subBatchEntries.length,
+                batch.baseCap,
+                effectiveUpstreamMs,
+                cfg,
+                doneNow.getTime(),
+              );
+              if (trimmed) slowBatchTrims = 1;
+            }
             this.recordTimingEvent({
               atMs: doneNow.getTime(),
               kind: mode,
@@ -5947,6 +6567,8 @@ export class AiFillerService {
               persistMs: persistMsSum,
               batchGapMs,
               splits: batchSplits,
+              preSplits: recordPreSplitsForThisChunk,
+              slowBatchTrims,
               requests: batchRequests,
               sameSliceRetries: outcome?.sameSliceRetries ?? 0,
               truncationRegroups: outcome?.truncationRegroups ?? 0,
@@ -6457,7 +7079,10 @@ export class AiFillerService {
         configuredDupBatchSize,
         now.getTime(),
       );
-      const dupSnippetCap = cfg.richInputContextEnabled ? 320 : 180;
+      const dupSnippetCap = cfg.richInputContextEnabled ? 480 : 180;
+      const extractionCfgForDup = cfg.richInputContextEnabled
+        ? productExtractionConfigFromEnv()
+        : null;
       // R10/R11/R12: Bound duplicate batches by BOTH group count AND total member items
       // (default 64 items/batch, rollbackable to 48) so 16 small groups or 8-10 large
       // clusters pack efficiently without exploding into 120-item mega-requests.
@@ -6580,40 +7205,91 @@ export class AiFillerService {
                 ? dispatchAcquiredAtMs - this.lastBatchSlotReleasedAtMs
                 : null;
           dispatchedTopLevelBatches += 1;
-          const startedAt = dispatchAcquiredAtMs;
-          let llmMsSum = 0;
-          let upstreamMsSum = 0;
-          let admissionWaitMsSum = 0;
-          let persistMsSum = 0;
-          let totalTokensSum = 0;
-          let inputTokensSum = 0;
-          let outputTokensSum = 0;
-          let tokenSampleReqs = 0;
-          let batchProcessedItems = 0;
-          let batchFailedGroups = 0;
-          let batchErrorRequests = 0;
-          let batchHardInterrupted = false;
           let batchRecordedAdaptiveTimeout = false;
-          const batchSplitCauses: FillerSplitCause[] = [];
           const batchTotalMembers = batch.reduce(
             (sum, g) => sum + g.items.length,
             0,
           );
-          let outcome:
-            | Awaited<
-                ReturnType<
-                  typeof executeSplittableBatch<
-                    DuplicateCandidateGroup,
-                    Record<string, unknown>
-                  >
-                >
-              >
-            | undefined;
+          const batchEstInputChars = batch.reduce(
+            (sum, g) =>
+              sum +
+              g.items.reduce(
+                (itemSum, item) =>
+                  itemSum +
+                  item.titleRaw.length +
+                  Math.min(dupSnippetCap, item.descriptionRaw?.length ?? 0),
+                220,
+              ),
+            0,
+          );
+          const batchEstOutputTokens = estimateBatchOutputBudget({
+            task: "duplicate",
+            itemCount: batch.length,
+            memberCount: batchTotalMembers,
+            totalInputChars: Math.max(1, batchEstInputChars),
+          });
+          const batchEstDurationMs = estimateBatchLlmDurationMs({
+            kind: "duplicate_detection",
+            itemCount: batch.length,
+            memberCount: batchTotalMembers,
+            totalInputChars: Math.max(1, batchEstInputChars),
+            estimatedOutputTokens: batchEstOutputTokens,
+            observedUpstreamMsPerItem: this.observedUpstreamMsPerItemFor(
+              "duplicate_detection",
+              currentNow().getTime(),
+            ),
+          });
+          const plannedDupChunks = planProactiveLongTailChunks(batch, {
+            enabled: cfg.longTailGovernorEnabled,
+            estimatedDurationMs: batchEstDurationMs,
+            targetMs: cfg.longTailPreSplitTargetMs,
+            minChunkSize: 4,
+            maxChunks: 3,
+          });
+          const dupSubBatches = plannedDupChunks.chunks;
+          const dupPreSplits = plannedDupChunks.preSplit ? 1 : 0;
+          let dupSubIdx = 0;
 
           try {
+            for (const subBatch of dupSubBatches) {
+            if (!dupShouldContinue()) {
+              interrupted = true;
+              break;
+            }
+            const recordDupPreSplits = dupSubIdx === 0 ? dupPreSplits : 0;
+            dupSubIdx += 1;
+            const subBatchMembers = subBatch.reduce(
+              (sum, g) => sum + g.items.length,
+              0,
+            );
+            const subStartedAt = Date.now();
+            let subLlmMsSum = 0;
+            let subUpstreamMsSum = 0;
+            let subAdmissionWaitMsSum = 0;
+            let subPersistMsSum = 0;
+            let subTotalTokensSum = 0;
+            let subInputTokensSum = 0;
+            let subOutputTokensSum = 0;
+            let subTokenSampleReqs = 0;
+            let subProcessedItems = 0;
+            let subFailedGroups = 0;
+            let subErrorRequests = 0;
+            let subHardInterrupted = false;
+            const subSplitCauses: FillerSplitCause[] = [];
+            let outcome:
+              | Awaited<
+                  ReturnType<
+                    typeof executeSplittableBatch<
+                      DuplicateCandidateGroup,
+                      Record<string, unknown>
+                    >
+                  >
+                >
+              | undefined;
+
             try {
               outcome = await executeSplittableBatch(
-                batch,
+                subBatch,
                 async (slice) => {
                   const pendingGroups = slice.filter(
                     (group) => !persistedGroupIds.has(group.groupId),
@@ -6641,8 +7317,46 @@ export class AiFillerService {
                         );
                         const condSnippet = cfg.richInputContextEnabled
                           ? redactPublicListingText(
-                              item.conditionRaw?.slice(0, 100),
+                              item.conditionRaw?.slice(0, 140),
                             )
+                          : null;
+                        const dupStructured =
+                          cfg.richInputContextEnabled &&
+                          extractionCfgForDup?.enabled
+                            ? extractStructuredProductFacts({
+                                id: item.id,
+                                titleRaw: item.titleRaw,
+                                descriptionRaw: item.descriptionRaw,
+                                conditionRaw: item.conditionRaw,
+                                shippingFee: item.shippingFee,
+                                imageCount: item.imageCount ?? undefined,
+                                sourceKey: item.source.key,
+                              })
+                            : null;
+                        const dupFacts = dupStructured
+                          ? {
+                              ...(dupStructured.version.productLine !== "unknown"
+                                ? { versionLine: dupStructured.version.productLine }
+                                : {}),
+                              ...(dupStructured.version.releaseEdition !== "unknown"
+                                ? {
+                                    releaseEdition:
+                                      dupStructured.version.releaseEdition,
+                                  }
+                                : {}),
+                              ...(dupStructured.lot.saleStructure !== "unknown"
+                                ? { saleStructure: dupStructured.lot.saleStructure }
+                                : {}),
+                              ...(dupStructured.lot.quantityExact != null
+                                ? { quantityExact: dupStructured.lot.quantityExact }
+                                : {}),
+                              ...(dupStructured.mainBody.status !== "unknown"
+                                ? { mainBodyStatus: dupStructured.mainBody.status }
+                                : {}),
+                              ...(dupStructured.riskFlags.length > 0
+                                ? { riskFlags: dupStructured.riskFlags }
+                                : {}),
+                            }
                           : null;
                         return {
                           id: item.id,
@@ -6681,6 +7395,9 @@ export class AiFillerService {
                           ...(condSnippet ? { conditionRaw: condSnippet } : {}),
                           platform: item.source.displayName,
                           ...(snippet ? { descriptionSnippet: snippet } : {}),
+                          ...(dupFacts && Object.keys(dupFacts).length > 0
+                            ? { deterministicFacts: dupFacts }
+                            : {}),
                         };
                       }),
                     })),
@@ -6695,6 +7412,26 @@ export class AiFillerService {
                     memberCount: pendingMemberCount,
                     totalInputChars: dupUserContent.length,
                   });
+                  const dupEstExecMs = estimateBatchLlmDurationMs({
+                    kind: "duplicate_detection",
+                    itemCount: pendingGroups.length,
+                    memberCount: pendingMemberCount,
+                    totalInputChars: dupUserContent.length,
+                    estimatedOutputTokens: dupOutputBudget,
+                    observedUpstreamMsPerItem: this.observedUpstreamMsPerItemFor(
+                      "duplicate_detection",
+                      currentNow().getTime(),
+                    ),
+                  });
+                  const dupExecutionBudgetMs = cfg.longTailGovernorEnabled
+                    ? Math.max(
+                        cfg.timeoutDupMs,
+                        Math.min(
+                          cfg.timeoutHeavyMs,
+                          Math.ceil(dupEstExecMs * 1.35),
+                        ),
+                      )
+                    : cfg.timeoutDupMs;
                   const llmStart = Date.now();
                   const execution = await this.gateway.executeJson<{
                     groups?: unknown;
@@ -6704,7 +7441,9 @@ export class AiFillerService {
                     costPolicy: "free_only",
                     priority: "background",
                     maxTokens: dupOutputBudget,
-                    timeoutMs: cfg.timeoutDupMs,
+                    timeoutMs: dupExecutionBudgetMs,
+                    executionBudgetMs: dupExecutionBudgetMs,
+                    estimatedExecutionMs: dupEstExecMs,
                     responseSchema:
                       batchDuplicateDetectionSchema(expectedGroupIds),
                     messages: [
@@ -6719,16 +7458,16 @@ export class AiFillerService {
                       },
                     ],
                   });
-                  llmMsSum += Date.now() - llmStart;
+                  subLlmMsSum += Date.now() - llmStart;
                   if (execution.timing) {
-                    admissionWaitMsSum += execution.timing.admissionWaitMs;
-                    upstreamMsSum += execution.timing.upstreamMs;
+                    subAdmissionWaitMsSum += execution.timing.admissionWaitMs;
+                    subUpstreamMsSum += execution.timing.upstreamMs;
                   }
                   if (execution.usage && execution.usage.totalTokens > 0) {
-                    totalTokensSum += execution.usage.totalTokens;
-                    inputTokensSum += execution.usage.inputTokens;
-                    outputTokensSum += execution.usage.outputTokens;
-                    tokenSampleReqs += 1;
+                    subTotalTokensSum += execution.usage.totalTokens;
+                    subInputTokensSum += execution.usage.inputTokens;
+                    subOutputTokensSum += execution.usage.outputTokens;
+                    subTokenSampleReqs += 1;
                   }
 
                   const parsedGroups = Array.isArray(execution.data.groups)
@@ -6743,7 +7482,7 @@ export class AiFillerService {
                     if (persistedGroupIds.has(group.groupId)) continue;
                     const verdict = byGroupId.get(group.groupId);
                     if (!verdict) {
-                      batchFailedGroups += 1;
+                      subFailedGroups += 1;
                       for (const member of group.items) {
                         await this.recordFailedAttemptMarker(
                           member.id,
@@ -6841,10 +7580,10 @@ export class AiFillerService {
                         duplicatesFlagged += dupIds.length;
                       }
                       persistedGroupIds.add(group.groupId);
-                      batchProcessedItems += group.items.length;
+                      subProcessedItems += group.items.length;
                       persisted.push(verdict);
                     } catch (persistError) {
-                      batchFailedGroups += 1;
+                      subFailedGroups += 1;
                       const detail = extractGatewayErrorDetails(persistError);
                       const persistCode = detail.code.startsWith("PERSIST_")
                         ? detail.code
@@ -6865,7 +7604,7 @@ export class AiFillerService {
                       }
                     }
                   }
-                  persistMsSum += Date.now() - persistStart;
+                  subPersistMsSum += Date.now() - persistStart;
                   return persisted;
                 },
                 {
@@ -6874,10 +7613,15 @@ export class AiFillerService {
                   smallBatchFirst: true,
                   shouldContinue: dupShouldContinue,
                   shouldRetrySameSliceOnce: cfg.emptyRetryOnceEnabled
-                    ? (_slice, retryErr) =>
-                        classifySplitCause(
-                          extractGatewayErrorDetails(retryErr),
-                        ) === "empty"
+                    ? (_slice, retryErr) => {
+                        const detail = extractGatewayErrorDetails(retryErr);
+                        const cause = classifySplitCause(detail);
+                        return (
+                          cause === "empty" ||
+                          (cause === "gateway_deadline" &&
+                            /\[QUEUE_WAIT_DEADLINE\]/i.test(detail.reason))
+                        );
+                      }
                     : undefined,
                   sameSliceRetryDelayMs: cfg.emptyRetryDelayMs,
                   truncationHalfBatchDirect: cfg.truncationHalfBatchDirect,
@@ -6887,7 +7631,7 @@ export class AiFillerService {
                   onSplit: (slice, splitError) => {
                     const detail = extractGatewayErrorDetails(splitError);
                     const splitNow = currentNow();
-                    batchSplitCauses.push(classifySplitCause(detail));
+                    subSplitCauses.push(classifySplitCause(detail));
                     const shrinkCause = classifyAdaptiveShrinkCause(detail);
                     if (!batchRecordedAdaptiveTimeout && shrinkCause) {
                       batchRecordedAdaptiveTimeout = true;
@@ -6925,103 +7669,139 @@ export class AiFillerService {
                 detail.reason,
                 currentNow(),
               );
-              batchHardInterrupted = true;
+              subHardInterrupted = true;
               interrupted = true;
-              batchErrorRequests = 1;
+              subErrorRequests = 1;
             }
-          } finally {
-            releaseDispatch();
-          }
 
-          if (outcome) {
-            for (const failedGroup of outcome.failedItems) {
-              const detail = extractGatewayErrorDetails(failedGroup.error);
-              for (const member of failedGroup.item.items) {
-                await this.recordFailedAttemptMarker(
-                  member.id,
-                  FILLER_FAILURE_CLASSIFIER_TYPES.duplicate_detection,
-                  `${detail.code}: ${detail.reason}`,
-                  now,
+            if (outcome) {
+              for (const failedGroup of outcome.failedItems) {
+                const detail = extractGatewayErrorDetails(failedGroup.error);
+                for (const member of failedGroup.item.items) {
+                  await this.recordFailedAttemptMarker(
+                    member.id,
+                    FILLER_FAILURE_CLASSIFIER_TYPES.duplicate_detection,
+                    `${detail.code}: ${detail.reason}`,
+                    now,
+                  );
+                }
+              }
+              if (outcome.failedItems.length > 0) {
+                const sampleErr = extractGatewayErrorDetails(
+                  outcome.failedItems[0]!.error,
+                );
+                this.recordCategoryError(
+                  "duplicate_detection",
+                  sampleErr.code,
+                  `leaf_failed(${outcome.failedItems.length}): ${sampleErr.reason}`,
+                  currentNow(),
                 );
               }
+              subFailedGroups += outcome.failedItems.length;
             }
-            if (outcome.failedItems.length > 0) {
-              const sampleErr = extractGatewayErrorDetails(
-                outcome.failedItems[0]!.error,
-              );
-              this.recordCategoryError(
+
+            const subSplits = outcome?.splits ?? 0;
+            const subRequests = (outcome?.requests ?? 0) + subErrorRequests;
+            processedItems += subProcessedItems;
+            failed += subFailedGroups;
+            splits += subSplits;
+            requests += subRequests;
+
+            const doneNow = currentNow();
+            const subEffectiveUpstreamMs =
+              subUpstreamMsSum > 0
+                ? subUpstreamMsSum
+                : subLlmMsSum || Date.now() - subStartedAt;
+            let dupSlowTrim = 0;
+            if (
+              cfg.longTailGovernorEnabled &&
+              subSplits === 0 &&
+              subFailedGroups === 0 &&
+              subProcessedItems > 0
+            ) {
+              if (subEffectiveUpstreamMs >= cfg.longTailSlowThresholdMs) {
+                this.duplicateSlowStreak += 1;
+                const severeSlow =
+                  subEffectiveUpstreamMs >=
+                  Math.max(135_000, cfg.longTailSlowThresholdMs + 25_000);
+                if (severeSlow || this.duplicateSlowStreak >= 2) {
+                  this.duplicateSlowStreak = 0;
+                  this.recordBatchTimeoutShrink(
+                    "duplicate_detection",
+                    subBatch.length,
+                    configuredDupBatchSize,
+                    cfg,
+                    doneNow.getTime(),
+                    "truncation",
+                  );
+                  dupSlowTrim = 1;
+                }
+              } else {
+                this.duplicateSlowStreak = 0;
+              }
+            }
+
+            this.recordTimingEvent({
+              atMs: doneNow.getTime(),
+              kind: "duplicate_detection",
+              llmBatchMs: subLlmMsSum || Date.now() - subStartedAt,
+              upstreamLlmMs: subUpstreamMsSum,
+              dispatchWaitMs: dupSubIdx === 1 ? dispatchWaitMs : 0,
+              admissionWaitMs: subAdmissionWaitMsSum,
+              persistMs: subPersistMsSum,
+              batchGapMs: dupSubIdx === 1 ? batchGapMs : 0,
+              splits: subSplits,
+              preSplits: recordDupPreSplits,
+              slowBatchTrims: dupSlowTrim,
+              requests: subRequests,
+              sameSliceRetries: outcome?.sameSliceRetries ?? 0,
+              truncationRegroups: outcome?.truncationRegroups ?? 0,
+              totalTokens: subTotalTokensSum,
+              inputTokens: subInputTokensSum,
+              outputTokens: subOutputTokensSum,
+              tokenSampleRequests: subTokenSampleReqs,
+              batchItems: subBatch.length,
+              batchMembers: subBatchMembers,
+              splitCauses: subSplitCauses,
+              isBatchCompletion: true,
+            });
+
+            if (
+              subSplits === 0 &&
+              subFailedGroups === 0 &&
+              subProcessedItems > 0
+            ) {
+              this.recordCleanBatchSuccess(
                 "duplicate_detection",
-                sampleErr.code,
-                `leaf_failed(${outcome.failedItems.length}): ${sampleErr.reason}`,
-                currentNow(),
+                configuredDupBatchSize,
+                cfg,
+                doneNow.getTime(),
               );
             }
-            batchFailedGroups += outcome.failedItems.length;
+
+            if (
+              subProcessedItems > 0 ||
+              subFailedGroups > 0 ||
+              subSplits > 0 ||
+              subRequests > 0
+            ) {
+              this.recordCategoryRunStats(
+                "duplicate_detection",
+                {
+                  processed: subProcessedItems,
+                  failed: subFailedGroups,
+                  splits: subSplits,
+                  requests: subRequests,
+                },
+                doneNow,
+              );
+            }
+            if (outcome?.interrupted || subHardInterrupted) {
+              interrupted = true;
+            }
           }
-
-          const batchSplits = outcome?.splits ?? 0;
-          const batchRequests = (outcome?.requests ?? 0) + batchErrorRequests;
-          processedItems += batchProcessedItems;
-          failed += batchFailedGroups;
-          splits += batchSplits;
-          requests += batchRequests;
-
-          const doneNow = currentNow();
-          this.recordTimingEvent({
-            atMs: doneNow.getTime(),
-            kind: "duplicate_detection",
-            llmBatchMs: llmMsSum || Date.now() - startedAt,
-            upstreamLlmMs: upstreamMsSum,
-            dispatchWaitMs,
-            admissionWaitMs: admissionWaitMsSum,
-            persistMs: persistMsSum,
-            batchGapMs,
-            splits: batchSplits,
-            requests: batchRequests,
-            sameSliceRetries: outcome?.sameSliceRetries ?? 0,
-            truncationRegroups: outcome?.truncationRegroups ?? 0,
-            totalTokens: totalTokensSum,
-            inputTokens: inputTokensSum,
-            outputTokens: outputTokensSum,
-            tokenSampleRequests: tokenSampleReqs,
-            batchItems: batch.length,
-            batchMembers: batchTotalMembers,
-            splitCauses: batchSplitCauses,
-            isBatchCompletion: true,
-          });
-
-          if (
-            batchSplits === 0 &&
-            batchFailedGroups === 0 &&
-            batchProcessedItems > 0
-          ) {
-            this.recordCleanBatchSuccess(
-              "duplicate_detection",
-              configuredDupBatchSize,
-              cfg,
-              doneNow.getTime(),
-            );
-          }
-
-          if (
-            batchProcessedItems > 0 ||
-            batchFailedGroups > 0 ||
-            batchSplits > 0 ||
-            batchRequests > 0
-          ) {
-            this.recordCategoryRunStats(
-              "duplicate_detection",
-              {
-                processed: batchProcessedItems,
-                failed: batchFailedGroups,
-                splits: batchSplits,
-                requests: batchRequests,
-              },
-              doneNow,
-            );
-          }
-          if (outcome?.interrupted || batchHardInterrupted) {
-            interrupted = true;
+          } finally {
+            releaseDispatch();
           }
         },
         dupShouldContinue,
