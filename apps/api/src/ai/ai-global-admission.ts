@@ -966,13 +966,15 @@ export class GlobalAiAdmissionController {
 
   async restoreLearnedCapOnce(): Promise<void> {
     if (!this.redis || this.capRestoreAttempted) return;
-    this.capRestoreAttempted = true;
     try {
       const raw = await this.redis.eval(
         "return redis.call('GET', KEYS[1])",
         1,
         `${this.prefix}:learned_cap`,
       );
+      // R20: only lock after a successful read; bootstrap-time connection
+      // failures (offline queue disabled) must retry on later calls.
+      this.capRestoreAttempted = true;
       if (typeof raw !== "string" || !raw) return;
       const parsed = JSON.parse(raw) as Record<string, unknown>;
       const untilMs = Number(parsed.untilMs);
@@ -1396,6 +1398,7 @@ export class GlobalAiAdmissionController {
   }
 
   tpmPacingSnapshot(nowMs = this.now()): TpmPacingSnapshot {
+    if (!this.capRestoreAttempted) void this.restoreLearnedCapOnce();
     this.pruneTrackedTelemetry(nowMs);
     const windowStart = Math.max(this.createdAtMs, nowMs - SLOT_UTILIZATION_WINDOW_MS);
     const rollingTpm60s = this.rollingTokensIn60s(nowMs);
