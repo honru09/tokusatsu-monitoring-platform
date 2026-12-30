@@ -213,6 +213,9 @@ export type SlotUtilizationSnapshot = {
   effectiveBgAvailableSlotSeconds: number;
   utilizationRatio: number;
   bgUtilizationRatio: number;
+  // R18 dual口径 aliases: vs effective bg slots / vs max concurrency slots
+  utilVsEffBg: number;
+  utilVsMaxConc: number;
   avgConcurrency: number;
   avgBgConcurrency: number;
   activeBusySeconds: number;
@@ -2086,6 +2089,15 @@ export class GlobalAiAdmissionController {
           1,
           bgInFlightSlotSeconds / Math.max(1, effectiveBgAvailableSlotSeconds),
         ).toFixed(4),
+      ),
+      utilVsEffBg: Number(
+        Math.min(
+          1,
+          bgInFlightSlotSeconds / Math.max(1, effectiveBgAvailableSlotSeconds),
+        ).toFixed(4),
+      ),
+      utilVsMaxConc: Number(
+        Math.min(1, inFlightSlotSeconds / Math.max(1, availableSlotSeconds)).toFixed(4),
       ),
       avgConcurrency: Number(
         (inFlightSlotSeconds / effectiveWindowSeconds).toFixed(3),

@@ -1670,6 +1670,39 @@ describe("AiFillerService", () => {
     expect(cleaned).not.toContain("shop_abc");
   });
 
+  it("R18: tier2 boost only on strong safety evidence; full-width PII redacted", () => {
+    const cfg = fillerConfigFromEnv({});
+    const strong = evaluateConcurrencyCapBatchBoost({
+      cfg, effectiveBgConcurrency: 2, learnedConcurrencyCap: 2,
+      quotaState: "normal", cooldownActive: false, splitRate15m: 0.051,
+      requests15m: 39, successRate: 0.9992, attemptsToday: 500,
+      upstreamP95Ms: 70_625, latencySamples15m: 32,
+    });
+    expect(strong.boostTier).toBe(2);
+    expect(strong.effectiveBatchSizes).toEqual({
+      backfill: 18, deep_analysis: 20, duplicate_detection: 18, dupMaxItemsPerBatch: 72,
+    });
+    expect(strong.appliedBoosts.descMaxChars).toBe(1_500);
+    const weak = evaluateConcurrencyCapBatchBoost({
+      cfg, effectiveBgConcurrency: 2, learnedConcurrencyCap: 2,
+      quotaState: "normal", cooldownActive: false, splitRate15m: 0.051,
+      requests15m: 39, successRate: 0.9992, attemptsToday: 500,
+      upstreamP95Ms: 88_000, latencySamples15m: 32,
+    });
+    expect(weak.boostTier).toBe(1);
+    expect(weak.tier2BlockedReason).toBe("tier2_p95");
+    expect(weak.effectiveBatchSizes.backfill).toBe(16);
+    const off = evaluateConcurrencyCapBatchBoost({
+      cfg: fillerConfigFromEnv({ AI_FILLER_CONC_CAP_BOOST_TIER2_ENABLED: "false" }),
+      effectiveBgConcurrency: 2, learnedConcurrencyCap: 2,
+      quotaState: "normal", cooldownActive: false, splitRate15m: 0.01,
+      requests15m: 39, successRate: 1, attemptsToday: 500,
+      upstreamP95Ms: 60_000, latencySamples15m: 32,
+    });
+    expect(off.boostTier).toBe(1);
+    expect(redactPublicListingText("連絡先 ０９０-１２３４-５６７８ ベルト")).not.toContain("1234");
+  });
+
   it("R5: market brief DB period/slots satisfy ai_briefs CHECK + unique key for all targets, even on Mondays", () => {
     // Monday 00:00Z: dayStart === weekStart.
     const monday = new Date("2026-12-28T00:00:00.000Z");
