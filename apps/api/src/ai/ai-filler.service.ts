@@ -153,6 +153,19 @@ export const FILLER_FAILURE_CLASSIFIER_TYPES = {
 export const DEFAULT_FILLER_FAILURE_COOLDOWN_MS = 6 * 60 * 60_000;
 export const DEFAULT_FILLER_CYCLE_TIME_BUDGET_MS = 180_000;
 export const DEFAULT_FILLER_MARKET_RETRY_COOLDOWN_MS = 15 * 60_000;
+export const DEFAULT_FILLER_PREFETCH_TTL_MS = 90_000;
+export const DEFAULT_FILLER_PEER_STATS_CACHE_TTL_MS = 120_000;
+export const DEFAULT_FILLER_SHORT_BATCH_MAX = 16;
+export const DEFAULT_FILLER_MEDIUM_BATCH_MAX = 12;
+export const DEFAULT_FILLER_LONG_BATCH_MAX = 8;
+export const DEFAULT_FILLER_HIGH_RISK_BATCH_MAX = 10;
+export const DEFAULT_FILLER_BATCH_OUTPUT_WEIGHT_BUDGET = 10_500;
+export const DEFAULT_FILLER_DESC_MAX_CHARS = 600;
+export const DEFAULT_FILLER_DUP_MAX_ITEMS_PER_BATCH = 48;
+const FILLER_TIMING_WINDOW_MS = 15 * 60_000;
+const MAX_FILLER_TIMING_EVENTS = 1_000;
+const MAX_PEER_STATS_CACHE_ENTRIES = 500;
+const NEW_BATCH_MIN_CYCLE_HEADROOM_MS = 25_000;
 const MAX_LAST_ERRORS_PER_CATEGORY = 3;
 const ADAPTIVE_BATCH_CLEAN_RECOVERY_STREAK = 2;
 const ADAPTIVE_BATCH_STALE_RESET_MS = 30 * 60_000;
@@ -326,7 +339,133 @@ export type FillerConfig = {
   failureCooldownMs: number;
   marketRetryCooldownMs: number;
   rotationWeights: Record<FillerWorkloadKind, number>;
+  // R10 slot utilization & timeout-split governance (all env-rollbackable)
+  prefetchEnabled: boolean;
+  prefetchTtlMs: number;
+  pipelineMultiKind: boolean;
+  peerStatsCacheTtlMs: number;
+  sizeBucketingEnabled: boolean;
+  shortBatchMax: number;
+  mediumBatchMax: number;
+  longBatchMax: number;
+  highRiskBatchMax: number;
+  batchOutputWeightBudget: number;
+  descMaxChars: number;
+  dupMaxItemsPerBatch: number;
 };
+
+export type EnrichmentSizeBucket = "short" | "medium" | "long" | "ultra_long";
+
+export type SizeBucketedEntry = {
+  rawDescLen: number;
+  prunedDescLen: number;
+  riskTier: "high" | "normal";
+  isolatedUltraLong?: boolean;
+  serializedChars: number;
+};
+
+export function classifyEnrichmentSizeBucket(
+  entry: Pick<
+    SizeBucketedEntry,
+    "rawDescLen" | "prunedDescLen" | "isolatedUltraLong"
+  >,
+): EnrichmentSizeBucket {
+  if (entry.isolatedUltraLong || entry.rawDescLen > 4_500) return "ultra_long";
+  if (entry.prunedDescLen > 360 || entry.rawDescLen > 600) return "long";
+  if (entry.prunedDescLen > 120 || entry.rawDescLen > 200) return "medium";
+  return "short";
+}
+
+export function estimateEnrichmentOutputWeight(
+  bucket: EnrichmentSizeBucket,
+  riskTier: "high" | "normal",
+): number {
+  const base =
+    bucket === "short"
+      ? 520
+      : bucket === "medium"
+        ? 760
+        : bucket === "long"
+          ? 1_150
+          : 1_550;
+  return Math.ceil(base * (riskTier === "high" ? 1.25 : 1));
+}
+
+export function packEntriesByDualBudget<T>(
+  entries: readonly T[],
+  measure: (entry: T) => { chars: number; weight: number },
+  limits: { maxItems: number; maxChars: number; maxWeight: number },
+): T[][] {
+  const maxItems = Math.max(1, Math.floor(limits.maxItems));
+  const maxChars = Math.max(1, Math.floor(limits.maxChars));
+  const maxWeight = Math.max(1, Math.floor(limits.maxWeight));
+  const batches: T[][] = [];
+  let current: T[] = [];
+  let currentChars = 0;
+  let currentWeight = 0;
+
+  for (const entry of entries) {
+    const m = measure(entry);
+    const chars = Math.max(1, Math.ceil(m.chars));
+    const weight = Math.max(1, Math.ceil(m.weight));
+    if (
+      current.length > 0 &&
+      (current.length >= maxItems ||
+        currentChars + chars > maxChars ||
+        currentWeight + weight > maxWeight)
+    ) {
+      batches.push(current);
+      current = [];
+      currentChars = 0;
+      currentWeight = 0;
+    }
+    current.push(entry);
+    currentChars += chars;
+    currentWeight += weight;
+  }
+  if (current.length > 0) batches.push(current);
+  return batches;
+}
+
+export function bucketMaxItemsForEnrichment(params: {
+  sizeBucket: EnrichmentSizeBucket;
+  riskTier: "high" | "normal";
+  effectiveBatchSize: number;
+  configuredBatchSize: number;
+  cfg: Pick<
+    FillerConfig,
+    "shortBatchMax" | "mediumBatchMax" | "longBatchMax" | "highRiskBatchMax"
+  >;
+}): number {
+  const { sizeBucket, riskTier, effectiveBatchSize, configuredBatchSize, cfg } =
+    params;
+  if (sizeBucket === "ultra_long") {
+    return Math.max(1, Math.min(effectiveBatchSize, 4));
+  }
+  if (riskTier === "high") {
+    const cap =
+      sizeBucket === "long"
+        ? Math.min(cfg.longBatchMax, 6)
+        : cfg.highRiskBatchMax;
+    return Math.max(1, Math.min(effectiveBatchSize, cap));
+  }
+  if (sizeBucket === "long") {
+    return Math.max(1, Math.min(effectiveBatchSize, cfg.longBatchMax));
+  }
+  if (sizeBucket === "medium") {
+    return Math.max(1, Math.min(effectiveBatchSize, cfg.mediumBatchMax));
+  }
+  // Short + normal: allow upsizing slightly (e.g. 14 -> 16) ONLY when healthy
+  // at full configured batch size (>=14) so short items boost tok/req without
+  // breaking smaller configured batch sizes or adaptive shrinks.
+  if (effectiveBatchSize >= configuredBatchSize && configuredBatchSize >= 14) {
+    return Math.max(
+      effectiveBatchSize,
+      Math.min(cfg.shortBatchMax, configuredBatchSize + 2),
+    );
+  }
+  return Math.max(1, effectiveBatchSize);
+}
 
 function envFlag(
   env: Record<string, string | undefined>,
@@ -456,6 +595,76 @@ export function fillerConfigFromEnv(
       60 * 60_000,
     ),
     rotationWeights: parseRotationWeightsEnv(env.AI_FILLER_ROTATION_WEIGHTS),
+    prefetchEnabled: envFlag(env, "AI_FILLER_PREFETCH_ENABLED", true),
+    prefetchTtlMs: envPositiveInt(
+      env,
+      "AI_FILLER_PREFETCH_TTL_MS",
+      DEFAULT_FILLER_PREFETCH_TTL_MS,
+      10_000,
+      300_000,
+    ),
+    pipelineMultiKind: envFlag(env, "AI_FILLER_PIPELINE_MULTI_KIND", true),
+    peerStatsCacheTtlMs: envPositiveInt(
+      env,
+      "AI_FILLER_PEER_STATS_CACHE_TTL_MS",
+      DEFAULT_FILLER_PEER_STATS_CACHE_TTL_MS,
+      0,
+      600_000,
+    ),
+    sizeBucketingEnabled: envFlag(
+      env,
+      "AI_FILLER_SIZE_BUCKETING_ENABLED",
+      true,
+    ),
+    shortBatchMax: envPositiveInt(
+      env,
+      "AI_FILLER_SHORT_BATCH_MAX",
+      DEFAULT_FILLER_SHORT_BATCH_MAX,
+      1,
+      40,
+    ),
+    mediumBatchMax: envPositiveInt(
+      env,
+      "AI_FILLER_MEDIUM_BATCH_MAX",
+      DEFAULT_FILLER_MEDIUM_BATCH_MAX,
+      1,
+      40,
+    ),
+    longBatchMax: envPositiveInt(
+      env,
+      "AI_FILLER_LONG_BATCH_MAX",
+      DEFAULT_FILLER_LONG_BATCH_MAX,
+      1,
+      30,
+    ),
+    highRiskBatchMax: envPositiveInt(
+      env,
+      "AI_FILLER_HIGH_RISK_BATCH_MAX",
+      DEFAULT_FILLER_HIGH_RISK_BATCH_MAX,
+      1,
+      30,
+    ),
+    batchOutputWeightBudget: envPositiveInt(
+      env,
+      "AI_FILLER_BATCH_OUTPUT_WEIGHT_BUDGET",
+      DEFAULT_FILLER_BATCH_OUTPUT_WEIGHT_BUDGET,
+      2_000,
+      MEGASEEK_MAX_OUTPUT_TOKENS,
+    ),
+    descMaxChars: envPositiveInt(
+      env,
+      "AI_FILLER_DESC_MAX_CHARS",
+      DEFAULT_FILLER_DESC_MAX_CHARS,
+      200,
+      2_000,
+    ),
+    dupMaxItemsPerBatch: envPositiveInt(
+      env,
+      "AI_FILLER_DUP_MAX_ITEMS_PER_BATCH",
+      DEFAULT_FILLER_DUP_MAX_ITEMS_PER_BATCH,
+      4,
+      160,
+    ),
   };
 }
 
@@ -1389,11 +1598,258 @@ export class AiFillerService {
     >
   > = {};
 
+  // R10: In-flight item reservation across concurrent cycles (zero duplicate scanning/billing)
+  private readonly inFlightItemIdsByKind: Record<
+    "backfill" | "deep_analysis" | "duplicate_detection",
+    Set<string>
+  > = {
+    backfill: new Set(),
+    deep_analysis: new Set(),
+    duplicate_detection: new Set(),
+  };
+
+  // R10: Process-wide dispatch semaphore aligned with effectiveBgConcurrency so 3 concurrent
+  // worker cycles do not pile up 9 simultaneous requests onto 3 admission slots.
+  private activeDispatchCount = 0;
+  private readonly dispatchWaiters: Array<() => void> = [];
+
+  // R10: Background candidate prefetch cache (overlaps DB fetch with MegaSeek HTTP wait)
+  private readonly prefetchedByKind: Partial<
+    Record<
+      "backfill" | "deep_analysis",
+      {
+        fetchedAtMs: number;
+        rows: PublicFillerItemRow[];
+        peerStats: Map<string, PeerPriceSummary | null>;
+      }
+    >
+  > = {};
+  private readonly prefetchInFlight = new Set<"backfill" | "deep_analysis">();
+
+  // R10: Short-TTL peer-price bucket cache (avoids 10-40 repeated DB queries every cycle)
+  private readonly peerBucketCache = new Map<
+    string,
+    { expiresAtMs: number; rows: PeerPriceCandidateRow[] }
+  >();
+
+  // R10: Market content all-done short-circuit for current UTC day+week (0ms when 16/16 done)
+  private marketAllDoneKey: string | null = null;
+
+  // R10: Rolling 15-minute cycle & batch phase timing observability
+  private readonly timingEvents: Array<{
+    atMs: number;
+    kind: FillerWorkloadKind;
+    candidateFetchMs: number;
+    llmBatchMs: number;
+    persistMs: number;
+    batchGapMs: number | null;
+    splits: number;
+    requests: number;
+    prefetchHit: boolean;
+    sizeBucket?: EnrichmentSizeBucket;
+  }> = [];
+  private lastBatchCompletedAtMs = 0;
+  private totalDuplicateSkips = 0;
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly gateway: AiGatewayService,
     private readonly productAi: ProductAiService,
   ) {}
+
+  private acquireFillerDispatchSlot(
+    maxConcurrent: number,
+    shouldContinue?: () => boolean,
+  ): Promise<(() => void) | null> {
+    const cap = Math.max(1, Math.floor(maxConcurrent));
+    if (shouldContinue && !shouldContinue()) return Promise.resolve(null);
+    if (this.activeDispatchCount < cap) {
+      this.activeDispatchCount += 1;
+      return Promise.resolve(this.createDispatchRelease());
+    }
+    return new Promise<(() => void) | null>((resolve) => {
+      const tryWake = () => {
+        if (shouldContinue && !shouldContinue()) {
+          resolve(null);
+          return;
+        }
+        if (this.activeDispatchCount < cap) {
+          this.activeDispatchCount += 1;
+          resolve(this.createDispatchRelease());
+          return;
+        }
+        this.dispatchWaiters.push(tryWake);
+      };
+      this.dispatchWaiters.push(tryWake);
+    });
+  }
+
+  private createDispatchRelease(): () => void {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.activeDispatchCount = Math.max(0, this.activeDispatchCount - 1);
+      const next = this.dispatchWaiters.shift();
+      if (next) next();
+    };
+  }
+
+  private reserveInFlightItems(
+    kind: "backfill" | "deep_analysis" | "duplicate_detection",
+    ids: readonly string[],
+  ): string[] {
+    const set = this.inFlightItemIdsByKind[kind];
+    const reserved: string[] = [];
+    for (const id of ids) {
+      if (set.has(id)) {
+        this.totalDuplicateSkips += 1;
+        continue;
+      }
+      set.add(id);
+      reserved.push(id);
+    }
+    return reserved;
+  }
+
+  private releaseInFlightItems(
+    kind: "backfill" | "deep_analysis" | "duplicate_detection",
+    ids: readonly string[],
+  ): void {
+    const set = this.inFlightItemIdsByKind[kind];
+    for (const id of ids) set.delete(id);
+  }
+
+  private recordTimingEvent(event: {
+    atMs: number;
+    kind: FillerWorkloadKind;
+    candidateFetchMs?: number;
+    llmBatchMs?: number;
+    persistMs?: number;
+    splits?: number;
+    requests?: number;
+    prefetchHit?: boolean;
+    sizeBucket?: EnrichmentSizeBucket;
+    isBatchCompletion?: boolean;
+  }): void {
+    let batchGapMs: number | null = null;
+    if (event.isBatchCompletion) {
+      if (this.lastBatchCompletedAtMs > 0 && event.atMs >= this.lastBatchCompletedAtMs) {
+        const gap = event.atMs - this.lastBatchCompletedAtMs;
+        if (gap <= FILLER_TIMING_WINDOW_MS) batchGapMs = gap;
+      }
+      this.lastBatchCompletedAtMs = event.atMs;
+    }
+    this.timingEvents.push({
+      atMs: event.atMs,
+      kind: event.kind,
+      candidateFetchMs: Math.max(0, Math.round(event.candidateFetchMs ?? 0)),
+      llmBatchMs: Math.max(0, Math.round(event.llmBatchMs ?? 0)),
+      persistMs: Math.max(0, Math.round(event.persistMs ?? 0)),
+      batchGapMs,
+      splits: Math.max(0, event.splits ?? 0),
+      requests: Math.max(0, event.requests ?? 0),
+      prefetchHit: Boolean(event.prefetchHit),
+      sizeBucket: event.sizeBucket,
+    });
+    const cutoff = event.atMs - FILLER_TIMING_WINDOW_MS;
+    while (
+      this.timingEvents.length > 0 &&
+      this.timingEvents[0]!.atMs < cutoff
+    ) {
+      this.timingEvents.shift();
+    }
+    if (this.timingEvents.length > MAX_FILLER_TIMING_EVENTS) {
+      this.timingEvents.splice(
+        0,
+        this.timingEvents.length - MAX_FILLER_TIMING_EVENTS,
+      );
+    }
+  }
+
+  private buildCycleTiming15m(nowMs: number) {
+    const cutoff = nowMs - FILLER_TIMING_WINDOW_MS;
+    while (
+      this.timingEvents.length > 0 &&
+      this.timingEvents[0]!.atMs < cutoff
+    ) {
+      this.timingEvents.shift();
+    }
+    let fetchCount = 0;
+    let fetchSum = 0;
+    let llmCount = 0;
+    let llmSum = 0;
+    let persistCount = 0;
+    let persistSum = 0;
+    let gapCount = 0;
+    let gapSum = 0;
+    let maxGap = 0;
+    let splits15m = 0;
+    let requests15m = 0;
+    let prefetchHits15m = 0;
+    let prefetchMisses15m = 0;
+    const sizeBucketStats: Record<
+      EnrichmentSizeBucket,
+      { batches: number; splits: number }
+    > = {
+      short: { batches: 0, splits: 0 },
+      medium: { batches: 0, splits: 0 },
+      long: { batches: 0, splits: 0 },
+      ultra_long: { batches: 0, splits: 0 },
+    };
+
+    for (const ev of this.timingEvents) {
+      if (ev.candidateFetchMs > 0 || ev.prefetchHit) {
+        fetchCount += 1;
+        fetchSum += ev.candidateFetchMs;
+        if (ev.prefetchHit) prefetchHits15m += 1;
+        else prefetchMisses15m += 1;
+      }
+      if (ev.llmBatchMs > 0) {
+        llmCount += 1;
+        llmSum += ev.llmBatchMs;
+      }
+      if (ev.persistMs > 0) {
+        persistCount += 1;
+        persistSum += ev.persistMs;
+      }
+      if (ev.batchGapMs !== null) {
+        gapCount += 1;
+        gapSum += ev.batchGapMs;
+        if (ev.batchGapMs > maxGap) maxGap = ev.batchGapMs;
+      }
+      splits15m += ev.splits;
+      requests15m += ev.requests;
+      if (ev.sizeBucket) {
+        sizeBucketStats[ev.sizeBucket].batches += 1;
+        sizeBucketStats[ev.sizeBucket].splits += ev.splits;
+      }
+    }
+
+    const activeInFlightItems =
+      this.inFlightItemIdsByKind.backfill.size +
+      this.inFlightItemIdsByKind.deep_analysis.size +
+      this.inFlightItemIdsByKind.duplicate_detection.size;
+
+    return {
+      windowSeconds: Math.round(FILLER_TIMING_WINDOW_MS / 1_000),
+      activeDispatchCount: this.activeDispatchCount,
+      activeInFlightItems,
+      duplicateSkipsTotal: this.totalDuplicateSkips,
+      avgCandidateFetchMs: fetchCount > 0 ? Math.round(fetchSum / fetchCount) : null,
+      avgLlmBatchMs: llmCount > 0 ? Math.round(llmSum / llmCount) : null,
+      avgPersistMs: persistCount > 0 ? Math.round(persistSum / persistCount) : null,
+      avgBatchGapMs: gapCount > 0 ? Math.round(gapSum / gapCount) : null,
+      maxBatchGapMs: gapCount > 0 ? maxGap : null,
+      prefetchHits15m,
+      prefetchMisses15m,
+      requests15m,
+      splits15m,
+      splitRate15m:
+        requests15m > 0 ? Number((splits15m / requests15m).toFixed(4)) : null,
+      sizeBucketStats,
+    };
+  }
 
   private isAdaptiveHealthy(
     kind: "backfill" | "deep_analysis" | "duplicate_detection",
@@ -1922,6 +2378,9 @@ export class AiFillerService {
     let effectiveBgConcurrency = opsSwitches.backgroundMaxConcurrency;
     let borrowedSlot = false;
     let borrowBlockedReason: string | null = null;
+    let slotUtilization15m: ReturnType<
+      NonNullable<AiGatewayService["globalAdmission"]>["slotUtilizationSnapshot"]
+    > | null = null;
     if (typeof this.gateway.globalAdmission?.effectiveLimits === "function") {
       this.gateway.globalAdmission.setBackgroundMaxConcurrency(
         opsSwitches.backgroundMaxConcurrency,
@@ -1943,6 +2402,15 @@ export class AiFillerService {
       effectiveBgConcurrency = admissionLimits.effectiveBgConcurrency;
       borrowedSlot = admissionLimits.borrowedSlot;
       borrowBlockedReason = admissionLimits.borrowBlockedReason;
+      if (
+        typeof this.gateway.globalAdmission.slotUtilizationSnapshot ===
+        "function"
+      ) {
+        slotUtilization15m = this.gateway.globalAdmission.slotUtilizationSnapshot(
+          nowMs,
+          currentQuotaState,
+        );
+      }
     }
 
     return {
@@ -1954,6 +2422,8 @@ export class AiFillerService {
       effectiveBgConcurrency,
       borrowedSlot,
       borrowBlockedReason,
+      slotUtilization15m,
+      cycleTiming15m: this.buildCycleTiming15m(nowMs),
       adaptiveBatchSizes: {
         backfill: this.effectiveBatchSizeFor("backfill", cfg.backfillBatchSize, nowMs),
         deep_analysis: this.effectiveBatchSizeFor(
@@ -2023,7 +2493,10 @@ export class AiFillerService {
     const requestedKind = options.kind ?? "auto";
     const cfg = this.config();
     const opsSwitches = readAiOpsSwitches();
-    const status = await this.gateway.resourceStatus();
+    const status =
+      typeof this.gateway.fillerQuotaSnapshot === "function"
+        ? await this.gateway.fillerQuotaSnapshot(options.now ?? new Date())
+        : await this.gateway.resourceStatus();
     const quotaState: GatewayQuotaState =
       "quotaState" in status &&
       (status.quotaState === "normal" ||
@@ -2261,40 +2734,89 @@ export class AiFillerService {
       Date.now() < cycleDeadlineMs;
     const useSyntheticNow = options.now !== undefined;
     const currentNow = () => (useSyntheticNow ? effectiveNow : new Date());
+    const canStartNewTopLevelBatch = (alreadyDispatched: number) =>
+      boundedShouldContinue() &&
+      (alreadyDispatched === 0 ||
+        cycleDeadlineMs - Date.now() >= NEW_BATCH_MIN_CYCLE_HEADROOM_MS);
+
+    let primaryExecutedKind: FillerWorkloadKind | undefined;
+    const pipelinedKinds: FillerWorkloadKind[] = [];
+    let aggProcessed = 0;
+    let aggFailed = 0;
+    let aggSplits = 0;
+    let aggRequests = 0;
+    let aggInterrupted = false;
+    let lastDetails: Record<string, unknown> | undefined;
 
     for (const kind of candidates) {
       if (!cfg.switches[kind]) continue;
+      const remainingBatchBudget = Math.max(0, maxBatches - aggRequests);
+      if (primaryExecutedKind && remainingBatchBudget <= 0) break;
+      if (primaryExecutedKind && !canStartNewTopLevelBatch(aggRequests)) break;
+
+      const kindStartMs = currentNow().getTime();
+      this.lastRunAtByKind[kind] = kindStartMs;
       try {
         const result = await this.runWorkload(
           kind,
           cfg,
           quotaState,
-          maxBatches,
+          primaryExecutedKind ? remainingBatchBudget : maxBatches,
           effectiveBatchConcurrency,
           boundedShouldContinue,
           effectiveNow,
           currentNow,
+          canStartNewTopLevelBatch,
         );
-        if (
+        const didWork =
           result.processed > 0 ||
           result.requests > 0 ||
-          result.failed > 0 ||
-          requestedKind !== "auto"
-        ) {
+          result.failed > 0;
+        if (didWork || requestedKind !== "auto") {
           const finishedNow = currentNow();
           this.lastCycleAt = finishedNow.toISOString();
-          if (
-            result.processed > 0 ||
-            result.requests > 0 ||
-            result.failed > 0
-          ) {
+          if (didWork) {
             this.lastRunAtByKind[kind] = finishedNow.getTime();
           }
-          return {
-            ...result,
-            kind: requestedKind,
-            executedKind: kind,
-          };
+          if (!primaryExecutedKind) {
+            primaryExecutedKind = kind;
+          }
+          pipelinedKinds.push(kind);
+          aggProcessed += result.processed;
+          aggFailed += result.failed;
+          aggSplits += result.splits;
+          aggRequests += result.requests;
+          aggInterrupted = aggInterrupted || result.interrupted;
+          lastDetails = result.details;
+
+          // Explicit kind or multi-kind pipelining disabled or interrupted or
+          // batch budget already filled: return immediately.
+          if (
+            requestedKind !== "auto" ||
+            !cfg.pipelineMultiKind ||
+            aggInterrupted ||
+            aggRequests >= maxBatches ||
+            !canStartNewTopLevelBatch(aggRequests)
+          ) {
+            return {
+              ...result,
+              kind: requestedKind,
+              executedKind: primaryExecutedKind,
+              processed: aggProcessed,
+              failed: aggFailed,
+              splits: aggSplits,
+              requests: aggRequests,
+              interrupted: aggInterrupted,
+              ...(lastDetails || pipelinedKinds.length > 1
+                ? {
+                    details: {
+                      ...(lastDetails ?? {}),
+                      ...(pipelinedKinds.length > 1 ? { pipelinedKinds } : {}),
+                    },
+                  }
+                : {}),
+            };
+          }
         }
       } catch (error) {
         const code = extractGatewayErrorCode(error);
@@ -2305,21 +2827,59 @@ export class AiFillerService {
         if (code === "AI_BACKGROUND_QUOTA_STOPPED") {
           return {
             kind: requestedKind,
-            executedKind: kind,
+            executedKind: primaryExecutedKind ?? kind,
             skipped: "quota_95_stopped",
             stopped: true,
             quotaState: "stopped",
             quotaResetAt:
               "resetAt" in status ? String(status.resetAt ?? "") : undefined,
-            processed: 0,
-            failed: 0,
-            splits: 0,
-            requests: 0,
+            processed: aggProcessed,
+            failed: aggFailed,
+            splits: aggSplits,
+            requests: aggRequests,
             interrupted: true,
+          };
+        }
+        if (primaryExecutedKind) {
+          // Primary kind already banked results; return aggregated outcome cleanly.
+          return {
+            kind: requestedKind,
+            executedKind: primaryExecutedKind,
+            quotaState,
+            processed: aggProcessed,
+            failed: aggFailed,
+            splits: aggSplits,
+            requests: aggRequests,
+            interrupted: true,
+            details: {
+              ...(lastDetails ?? {}),
+              ...(pipelinedKinds.length > 1 ? { pipelinedKinds } : {}),
+            },
           };
         }
         throw error;
       }
+    }
+
+    if (primaryExecutedKind) {
+      return {
+        kind: requestedKind,
+        executedKind: primaryExecutedKind,
+        quotaState,
+        processed: aggProcessed,
+        failed: aggFailed,
+        splits: aggSplits,
+        requests: aggRequests,
+        interrupted: aggInterrupted,
+        ...(lastDetails || pipelinedKinds.length > 1
+          ? {
+              details: {
+                ...(lastDetails ?? {}),
+                ...(pipelinedKinds.length > 1 ? { pipelinedKinds } : {}),
+              },
+            }
+          : {}),
+      };
     }
 
     this.lastCycleAt = currentNow().toISOString();
@@ -2344,6 +2904,7 @@ export class AiFillerService {
     shouldContinue?: () => boolean,
     now = new Date(),
     currentNow: () => Date = () => now,
+    canStartNewBatch?: (dispatchedCount: number) => boolean,
   ): Promise<FillerRunResult> {
     if (kind === "backfill") {
       return this.runBackfillOrDeepAnalysis(
@@ -2355,6 +2916,7 @@ export class AiFillerService {
         shouldContinue,
         now,
         currentNow,
+        canStartNewBatch,
       );
     }
     if (kind === "deep_analysis") {
@@ -2367,6 +2929,7 @@ export class AiFillerService {
         shouldContinue,
         now,
         currentNow,
+        canStartNewBatch,
       );
     }
     if (kind === "duplicate_detection") {
@@ -2378,6 +2941,7 @@ export class AiFillerService {
         shouldContinue,
         now,
         currentNow,
+        canStartNewBatch,
       );
     }
     return this.runMarketContent(
@@ -2429,6 +2993,8 @@ export class AiFillerService {
       | "categoryIp"
       | "categoryToyType"
     >[],
+    cacheTtlMs = 0,
+    nowMs = Date.now(),
   ) {
     const productIds = [
       ...new Set(
@@ -2452,8 +3018,33 @@ export class AiFillerService {
     const peersByProduct = new Map<string, PeerPriceCandidateRow[]>();
     const peersByBucket = new Map<string, PeerPriceCandidateRow[]>();
 
+    const readCachedPeers = (key: string): PeerPriceCandidateRow[] | undefined => {
+      if (cacheTtlMs <= 0) return undefined;
+      const entry = this.peerBucketCache.get(key);
+      if (!entry) return undefined;
+      if (entry.expiresAtMs <= nowMs) {
+        this.peerBucketCache.delete(key);
+        return undefined;
+      }
+      return entry.rows;
+    };
+    const writeCachedPeers = (key: string, rows: PeerPriceCandidateRow[]) => {
+      if (cacheTtlMs <= 0 || rows.length === 0) return;
+      if (this.peerBucketCache.size >= MAX_PEER_STATS_CACHE_ENTRIES) {
+        const oldestKey = this.peerBucketCache.keys().next().value;
+        if (oldestKey !== undefined) this.peerBucketCache.delete(oldestKey);
+      }
+      this.peerBucketCache.set(key, { expiresAtMs: nowMs + cacheTtlMs, rows });
+    };
+
     await Promise.all([
       ...productIds.map(async (productId) => {
+        const cacheKey = `p:${productId}`;
+        const cached = readCachedPeers(cacheKey);
+        if (cached) {
+          peersByProduct.set(productId, cached);
+          return;
+        }
         const peers = (await this.prisma.item.findMany({
           where: {
             ...publicFillerItemWhere(),
@@ -2472,8 +3063,15 @@ export class AiFillerService {
           orderBy: { detectedAt: "desc" },
         })) as PeerPriceCandidateRow[];
         peersByProduct.set(productId, peers);
+        writeCachedPeers(cacheKey, peers);
       }),
       ...bucketKeys.map(async (bucket) => {
+        const cacheKey = `b:${bucket}`;
+        const cached = readCachedPeers(cacheKey);
+        if (cached) {
+          peersByBucket.set(bucket, cached);
+          return;
+        }
         const [categoryIp, categoryToyType] = bucket.split(":") as [
           CategoryIp,
           ToyType,
@@ -2499,6 +3097,7 @@ export class AiFillerService {
           orderBy: { detectedAt: "desc" },
         })) as PeerPriceCandidateRow[];
         peersByBucket.set(bucket, peers);
+        writeCachedPeers(cacheKey, peers);
       }),
     ]);
 
@@ -2524,30 +3123,25 @@ export class AiFillerService {
     return stats;
   }
 
-  private async runBackfillOrDeepAnalysis(
+  private async fetchEnrichmentCandidates(
     mode: "backfill" | "deep_analysis",
     cfg: FillerConfig,
-    quotaState: GatewayQuotaState,
-    maxBatches: number,
-    batchConcurrency: number,
-    shouldContinue?: () => boolean,
-    now = new Date(),
-    currentNow: () => Date = () => now,
-  ): Promise<FillerRunResult> {
-    const configuredBatchSize =
-      mode === "backfill" ? cfg.backfillBatchSize : cfg.deepAnalysisBatchSize;
-    const batchSize = this.effectiveBatchSizeFor(
-      mode,
-      configuredBatchSize,
-      now.getTime(),
-    );
-    const takeLimit = batchSize * maxBatches;
+    takeLimit: number,
+    now: Date,
+  ): Promise<{
+    rows: PublicFillerItemRow[];
+    peerStats: Map<string, PeerPriceSummary | null>;
+  }> {
     const failureClassifierType = FILLER_FAILURE_CLASSIFIER_TYPES[mode];
     const cooldownCutoff = new Date(now.getTime() - cfg.failureCooldownMs);
+    const activeIds = [...this.inFlightItemIdsByKind[mode]];
+    const excludeInFlight: Prisma.ItemWhereInput =
+      activeIds.length > 0 ? { id: { notIn: activeIds } } : {};
     const where: Prisma.ItemWhereInput =
       mode === "backfill"
         ? {
             ...backfillNeedsWorkWhere(),
+            ...excludeInFlight,
             classifications: {
               none: { classifierType: FILLER_CLASSIFIER_TYPES.backfill },
             },
@@ -2562,6 +3156,7 @@ export class AiFillerService {
           }
         : {
             ...publicFillerItemWhere(),
+            ...excludeInFlight,
             classifications: {
               none: { classifierType: FILLER_CLASSIFIER_TYPES.deep_analysis },
             },
@@ -2619,6 +3214,7 @@ export class AiFillerService {
       const recoveryItems = (await this.prisma.item.findMany({
         where: {
           ...publicFillerItemWhere(),
+          ...excludeInFlight,
           ...missingTitleZhWhere(),
           classifications: {
             some: { classifierType: FILLER_CLASSIFIER_TYPES.backfill },
@@ -2637,12 +3233,129 @@ export class AiFillerService {
         take: takeLimit,
       })) as PublicFillerItemRow[];
       const extra = recoveryItems.filter(
-        (row) => row && typeof row.id === "string" && Boolean(row.source?.key) && !row.titleZh?.trim(),
+        (row) =>
+          row &&
+          typeof row.id === "string" &&
+          Boolean(row.source?.key) &&
+          !row.titleZh?.trim(),
       );
       if (extra.length > 0) {
         items = extra;
       }
     }
+
+    if (items.length === 0) {
+      return { rows: [], peerStats: new Map() };
+    }
+    const peerStats = await this.peerStatsByItemId(
+      items,
+      cfg.peerStatsCacheTtlMs,
+      now.getTime(),
+    );
+    return { rows: items, peerStats };
+  }
+
+  private consumePrefetchedEnrichment(
+    mode: "backfill" | "deep_analysis",
+    cfg: FillerConfig,
+    nowMs: number,
+  ): {
+    rows: PublicFillerItemRow[];
+    peerStats: Map<string, PeerPriceSummary | null>;
+  } | null {
+    if (!cfg.prefetchEnabled) return null;
+    const cached = this.prefetchedByKind[mode];
+    if (!cached) return null;
+    delete this.prefetchedByKind[mode];
+    if (nowMs - cached.fetchedAtMs > cfg.prefetchTtlMs) return null;
+    const inFlight = this.inFlightItemIdsByKind[mode];
+    const freshRows = cached.rows.filter((row) => !inFlight.has(row.id));
+    if (freshRows.length === 0) return null;
+    return { rows: freshRows, peerStats: cached.peerStats };
+  }
+
+  private triggerEnrichmentPrefetch(
+    nextMode: "backfill" | "deep_analysis",
+    cfg: FillerConfig,
+    maxBatches: number,
+    now: Date,
+  ): void {
+    if (!cfg.prefetchEnabled || !cfg.switches[nextMode]) return;
+    if (this.prefetchedByKind[nextMode] || this.prefetchInFlight.has(nextMode)) {
+      return;
+    }
+    const configuredBatchSize =
+      nextMode === "backfill"
+        ? cfg.backfillBatchSize
+        : cfg.deepAnalysisBatchSize;
+    const batchSize = this.effectiveBatchSizeFor(
+      nextMode,
+      configuredBatchSize,
+      now.getTime(),
+    );
+    const takeLimit = batchSize * maxBatches;
+    this.prefetchInFlight.add(nextMode);
+    void this.fetchEnrichmentCandidates(nextMode, cfg, takeLimit, now)
+      .then((fetched) => {
+        if (fetched.rows.length > 0) {
+          this.prefetchedByKind[nextMode] = {
+            fetchedAtMs: now.getTime(),
+            rows: fetched.rows,
+            peerStats: fetched.peerStats,
+          };
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        this.prefetchInFlight.delete(nextMode);
+      });
+  }
+
+  private async runBackfillOrDeepAnalysis(
+    mode: "backfill" | "deep_analysis",
+    cfg: FillerConfig,
+    quotaState: GatewayQuotaState,
+    maxBatches: number,
+    batchConcurrency: number,
+    shouldContinue?: () => boolean,
+    now = new Date(),
+    currentNow: () => Date = () => now,
+    canStartNewBatch?: (dispatchedCount: number) => boolean,
+  ): Promise<FillerRunResult> {
+    const configuredBatchSize =
+      mode === "backfill" ? cfg.backfillBatchSize : cfg.deepAnalysisBatchSize;
+    const batchSize = this.effectiveBatchSizeFor(
+      mode,
+      configuredBatchSize,
+      now.getTime(),
+    );
+    const takeLimit = batchSize * maxBatches;
+    const failureClassifierType = FILLER_FAILURE_CLASSIFIER_TYPES[mode];
+
+    const fetchStartedAt = Date.now();
+    const prefetched = this.consumePrefetchedEnrichment(
+      mode,
+      cfg,
+      currentNow().getTime(),
+    );
+    let prefetchHit = false;
+    let items: PublicFillerItemRow[];
+    let peerStats: Map<string, PeerPriceSummary | null>;
+    if (prefetched) {
+      prefetchHit = true;
+      items = prefetched.rows.slice(0, takeLimit);
+      peerStats = prefetched.peerStats;
+    } else {
+      const fetched = await this.fetchEnrichmentCandidates(
+        mode,
+        cfg,
+        takeLimit,
+        now,
+      );
+      items = fetched.rows;
+      peerStats = fetched.peerStats;
+    }
+    const candidateFetchMs = Date.now() - fetchStartedAt;
 
     if (items.length === 0) {
       return {
@@ -2656,463 +3369,679 @@ export class AiFillerService {
       };
     }
 
-    const peerStats = await this.peerStatsByItemId(items);
-    const extractionCfg = productExtractionConfigFromEnv();
-    const batcherCfg = unifiedBatcherConfigFromEnv();
-    const promptPayloads = items.map((item) => {
-      const prunedDescription = item.descriptionRaw
-        ? pruneDetailTextForBatch(item.descriptionRaw, 800)
-        : null;
-      const structured = extractionCfg.enabled
-        ? extractStructuredProductFacts({
-            id: item.id,
-            titleRaw: item.titleRaw,
-            descriptionRaw: item.descriptionRaw,
-            conditionRaw: item.conditionRaw,
-            shippingFee: item.shippingFee,
-            sourceKey: item.source.key,
-          })
-        : null;
+    const reservedIds = this.reserveInFlightItems(
+      mode,
+      items.map((item) => item.id),
+    );
+    const reservedSet = new Set(reservedIds);
+    items = items.filter((item) => reservedSet.has(item.id));
+    if (items.length === 0) {
       return {
-        item,
-        prunedDescription,
-        structured,
-        payload: {
+        kind: mode,
+        quotaState,
+        processed: 0,
+        failed: 0,
+        splits: 0,
+        requests: 0,
+        interrupted: false,
+      };
+    }
+
+    this.recordTimingEvent({
+      atMs: currentNow().getTime(),
+      kind: mode,
+      candidateFetchMs,
+      prefetchHit,
+    });
+
+    try {
+      const extractionCfg = productExtractionConfigFromEnv();
+      const batcherCfg = unifiedBatcherConfigFromEnv();
+      const promptPayloads = items.map((item) => {
+        const rawDescLen = item.descriptionRaw?.length ?? 0;
+        const prunedDescription = item.descriptionRaw
+          ? pruneDetailTextForBatch(item.descriptionRaw, cfg.descMaxChars)
+          : null;
+        const structured = extractionCfg.enabled
+          ? extractStructuredProductFacts({
+              id: item.id,
+              titleRaw: item.titleRaw,
+              descriptionRaw: item.descriptionRaw,
+              conditionRaw: item.conditionRaw,
+              shippingFee: item.shippingFee,
+              sourceKey: item.source.key,
+            })
+          : null;
+        const redactedDesc = redactPublicListingText(prunedDescription?.text);
+        const redactedCondition = redactPublicListingText(
+          item.conditionRaw?.slice(0, 140),
+        );
+        const knownCls: Record<string, unknown> = {};
+        if (item.categoryIp !== CategoryIp.unknown)
+          knownCls.categoryIp = item.categoryIp;
+        if (item.categoryToyType !== ToyType.unknown)
+          knownCls.categoryToyType = item.categoryToyType;
+        if (item.manufacturer !== Manufacturer.unknown)
+          knownCls.manufacturer = item.manufacturer;
+        if (item.conditionGrade !== ConditionGrade.unknown)
+          knownCls.conditionGrade = item.conditionGrade;
+        const peer = peerStats.get(item.id) ?? null;
+        const compactPeer = peer
+          ? {
+              count: peer.count,
+              minJpy: peer.minJpy,
+              p25Jpy: peer.p25Jpy,
+              medianJpy: peer.medianJpy,
+              p75Jpy: peer.p75Jpy,
+              maxJpy: peer.maxJpy,
+              ...(peer.bucketScope ? { bucketScope: peer.bucketScope } : {}),
+            }
+          : null;
+        const compactFacts = structured
+          ? {
+              ...(structured.version.productLine !== "unknown"
+                ? { versionLine: structured.version.productLine }
+                : {}),
+              ...(structured.version.releaseEdition !== "unknown"
+                ? { releaseEdition: structured.version.releaseEdition }
+                : {}),
+              ...(structured.lot.saleStructure !== "unknown"
+                ? { saleStructure: structured.lot.saleStructure }
+                : {}),
+              ...(structured.mainBody.status !== "unknown"
+                ? { mainBodyStatus: structured.mainBody.status }
+                : {}),
+              ...(structured.functionality.status !== "unknown"
+                ? { functionalityStatus: structured.functionality.status }
+                : {}),
+              riskFlags: structured.riskFlags,
+            }
+          : null;
+
+        const payload = {
           itemId: item.id,
           titleRaw: redactPublicListingText(item.titleRaw) ?? item.titleRaw,
-          descriptionRaw: redactPublicListingText(prunedDescription?.text),
+          ...(redactedDesc ? { descriptionRaw: redactedDesc } : {}),
           ...(prunedDescription?.incompleteRiskEvidence
             ? { descriptionIncompleteRiskEvidence: true }
             : {}),
-          conditionRaw: redactPublicListingText(item.conditionRaw?.slice(0, 160)),
+          ...(redactedCondition ? { conditionRaw: redactedCondition } : {}),
           priceCurrentJpy: item.priceCurrent,
-          shippingFeeJpy: item.shippingFee,
+          ...(item.shippingFee != null
+            ? { shippingFeeJpy: item.shippingFee }
+            : {}),
           priceTotalEstJpy: item.priceTotalEst,
-          quantityEst: item.quantityEst,
+          ...(item.quantityEst != null ? { quantityEst: item.quantityEst } : {}),
           listingType: item.listingType,
           platform: item.source.displayName,
-          currentClassification: {
-            categoryIp: item.categoryIp,
-            categoryToyType: item.categoryToyType,
-            manufacturer: item.manufacturer,
-            conditionGrade: item.conditionGrade,
-            confidence: item.confidence,
-          },
-          ...(structured
-            ? {
-                deterministicFacts: {
-                  versionLine: structured.version.productLine,
-                  releaseEdition: structured.version.releaseEdition,
-                  saleStructure: structured.lot.saleStructure,
-                  mainBodyStatus: structured.mainBody.status,
-                  functionalityStatus: structured.functionality.status,
-                  riskFlags: structured.riskFlags,
-                },
-              }
+          ...(Object.keys(knownCls).length > 0
+            ? { currentClassification: knownCls }
             : {}),
-          peerPriceStatsJpy: peerStats.get(item.id) ?? null,
+          ...(compactFacts ? { deterministicFacts: compactFacts } : {}),
+          ...(compactPeer ? { peerPriceStatsJpy: compactPeer } : {}),
+        };
+        const serializedChars = JSON.stringify(payload).length;
+        return {
+          item,
+          rawDescLen,
+          prunedDescLen: redactedDesc?.length ?? 0,
+          prunedDescription,
+          structured,
+          payload,
+          serializedChars,
+        };
+      });
+
+      const unifiedPlan = planUnifiedBatches(
+        promptPayloads.map((entry) => ({
+          id: entry.item.id,
+          text: `${entry.item.titleRaw}\n${entry.prunedDescription?.text ?? ""}`,
+          payload: entry,
+          priorityHint: "background",
+          // Keep stock filler packed across marketplaces (each item payload still
+          // carries platform) instead of fragmenting into 20+ tiny per-source batches.
+          sourceKey: "stock",
+        })),
+        {
+          task: "enrichment",
+          backlogBatchSizeOverride: batchSize,
+          maxBatchChars: cfg.batchCharBudget,
+          config: batcherCfg,
         },
+      );
+
+      type PlannedFillerBatch = {
+        groupKey: string;
+        deadlineBucket: "immediate" | "fresh_micro" | "backlog";
+        language: "ja" | "zh" | "en" | "mixed";
+        lengthTier: EnrichmentSizeBucket;
+        riskTier: "high" | "normal";
+        entries: typeof promptPayloads;
       };
-    });
 
-    const unifiedPlan = planUnifiedBatches(
-      promptPayloads.map((entry) => ({
-        id: entry.item.id,
-        text: `${entry.item.titleRaw}\n${entry.prunedDescription?.text ?? ""}`,
-        payload: entry,
-        priorityHint: "background",
-        // Keep stock filler packed across marketplaces (each item payload still
-        // carries platform) instead of fragmenting into 20+ tiny per-source batches.
-        sourceKey: "stock",
-      })),
-      {
-        task: "enrichment",
-        backlogBatchSizeOverride: batchSize,
-        maxBatchChars: cfg.batchCharBudget,
-        config: batcherCfg,
-      },
-    );
-
-    type PlannedFillerBatch = {
-      groupKey: string;
-      deadlineBucket: "immediate" | "fresh_micro" | "backlog";
-      language: "ja" | "zh" | "en" | "mixed";
-      lengthTier: "short" | "medium" | "long" | "ultra_long";
-      riskTier: "high" | "normal";
-      entries: typeof promptPayloads;
-    };
-
-    const rawBatches: PlannedFillerBatch[] = [];
-    if (batcherCfg.enabled && !batcherCfg.shadowMode) {
-      const highRiskEntries: typeof promptPayloads = [];
-      const normalEntries: typeof promptPayloads = [];
-      for (const planned of unifiedPlan.batches) {
-        const entries = planned.items.map((item) => item.payload);
-        if (planned.isolatedUltraLong) {
-          rawBatches.push({
-            groupKey: planned.groupKey,
-            deadlineBucket: planned.deadlineBucket,
-            language: planned.language,
-            lengthTier: planned.lengthTier,
-            riskTier: planned.riskTier,
-            entries,
+      const rawBatches: PlannedFillerBatch[] = [];
+      if (batcherCfg.enabled && !batcherCfg.shadowMode) {
+        if (cfg.sizeBucketingEnabled) {
+          // R10: Bucket items by true raw/pruned size x riskTier so long-description
+          // and high-risk items pack into smaller timeout-safe batches while short
+          // items pack up to 16/batch for higher tok/req and near-zero splits.
+          const bucketed = new Map<
+            string,
+            {
+              sizeBucket: EnrichmentSizeBucket;
+              riskTier: "high" | "normal";
+              entries: typeof promptPayloads;
+            }
+          >();
+          for (const planned of unifiedPlan.batches) {
+            for (const plannedItem of planned.items) {
+              const entry = plannedItem.payload;
+              const sizeBucket = classifyEnrichmentSizeBucket({
+                rawDescLen: entry.rawDescLen,
+                prunedDescLen: entry.prunedDescLen,
+                isolatedUltraLong: planned.isolatedUltraLong,
+              });
+              const key = `${sizeBucket}:${planned.riskTier}`;
+              const bucket = bucketed.get(key) ?? {
+                sizeBucket,
+                riskTier: planned.riskTier,
+                entries: [],
+              };
+              bucket.entries.push(entry);
+              bucketed.set(key, bucket);
+            }
+          }
+          const bucketOrder: EnrichmentSizeBucket[] = [
+            "short",
+            "medium",
+            "long",
+            "ultra_long",
+          ];
+          const sortedBuckets = [...bucketed.values()].sort((a, b) => {
+            const tierDiff =
+              bucketOrder.indexOf(a.sizeBucket) -
+              bucketOrder.indexOf(b.sizeBucket);
+            if (tierDiff !== 0) return tierDiff;
+            return a.riskTier === b.riskTier
+              ? 0
+              : a.riskTier === "normal"
+                ? -1
+                : 1;
           });
-        } else if (planned.riskTier === "high") {
-          highRiskEntries.push(...entries);
+          for (const group of sortedBuckets) {
+            const maxItems = bucketMaxItemsForEnrichment({
+              sizeBucket: group.sizeBucket,
+              riskTier: group.riskTier,
+              effectiveBatchSize: batchSize,
+              configuredBatchSize,
+              cfg,
+            });
+            const weightPerItem = estimateEnrichmentOutputWeight(
+              group.sizeBucket,
+              group.riskTier,
+            );
+            for (const packed of packEntriesByDualBudget(
+              group.entries,
+              (entry) => ({
+                chars: entry.serializedChars,
+                weight: weightPerItem,
+              }),
+              {
+                maxItems,
+                maxChars: cfg.batchCharBudget,
+                maxWeight: cfg.batchOutputWeightBudget,
+              },
+            )) {
+              rawBatches.push({
+                groupKey: `enrichment:backlog:mixed:${group.sizeBucket}:${group.riskTier}:stock`,
+                deadlineBucket: "backlog",
+                language: "mixed",
+                lengthTier: group.sizeBucket,
+                riskTier: group.riskTier,
+                entries: packed,
+              });
+            }
+          }
         } else {
-          normalEntries.push(...entries);
+          const highRiskEntries: typeof promptPayloads = [];
+          const normalEntries: typeof promptPayloads = [];
+          for (const planned of unifiedPlan.batches) {
+            const entries = planned.items.map((item) => item.payload);
+            if (planned.isolatedUltraLong) {
+              rawBatches.push({
+                groupKey: planned.groupKey,
+                deadlineBucket: planned.deadlineBucket,
+                language: planned.language,
+                lengthTier: planned.lengthTier,
+                riskTier: planned.riskTier,
+                entries,
+              });
+            } else if (planned.riskTier === "high") {
+              highRiskEntries.push(...entries);
+            } else {
+              normalEntries.push(...entries);
+            }
+          }
+          if (highRiskEntries.length > 0) {
+            for (const packed of packBatchesByBudget(
+              highRiskEntries,
+              (entry) => entry.serializedChars,
+              {
+                maxItems: Math.min(batchSize, 12),
+                maxChars: cfg.batchCharBudget,
+              },
+            )) {
+              rawBatches.push({
+                groupKey: "enrichment:backlog:mixed:medium:high:stock",
+                deadlineBucket: "backlog",
+                language: "mixed",
+                lengthTier: "medium",
+                riskTier: "high",
+                entries: packed,
+              });
+            }
+          }
+          if (normalEntries.length > 0) {
+            for (const packed of packBatchesByBudget(
+              normalEntries,
+              (entry) => entry.serializedChars,
+              {
+                maxItems: batchSize,
+                maxChars: cfg.batchCharBudget,
+              },
+            )) {
+              rawBatches.push({
+                groupKey: "enrichment:backlog:mixed:medium:normal:stock",
+                deadlineBucket: "backlog",
+                language: "mixed",
+                lengthTier: "medium",
+                riskTier: "normal",
+                entries: packed,
+              });
+            }
+          }
         }
-      }
-      if (highRiskEntries.length > 0) {
-        for (const packed of packBatchesByBudget(
-          highRiskEntries,
-          (entry) => JSON.stringify(entry.payload).length,
-          {
-            maxItems: Math.min(batchSize, 12),
-            maxChars: cfg.batchCharBudget,
-          },
+      } else {
+        for (const entries of packBatchesByBudget(
+          promptPayloads,
+          (entry) => entry.serializedChars,
+          { maxItems: batchSize, maxChars: cfg.batchCharBudget },
         )) {
           rawBatches.push({
-            groupKey: "enrichment:backlog:mixed:medium:high:stock",
-            deadlineBucket: "backlog",
-            language: "mixed",
-            lengthTier: "medium",
-            riskTier: "high",
-            entries: packed,
-          });
-        }
-      }
-      if (normalEntries.length > 0) {
-        for (const packed of packBatchesByBudget(
-          normalEntries,
-          (entry) => JSON.stringify(entry.payload).length,
-          {
-            maxItems: batchSize,
-            maxChars: cfg.batchCharBudget,
-          },
-        )) {
-          rawBatches.push({
-            groupKey: "enrichment:backlog:mixed:medium:normal:stock",
+            groupKey: "enrichment:legacy:mixed:medium:normal:any",
             deadlineBucket: "backlog",
             language: "mixed",
             lengthTier: "medium",
             riskTier: "normal",
-            entries: packed,
+            entries,
           });
         }
       }
-    } else {
-      for (const entries of packBatchesByBudget(
-        promptPayloads,
-        (entry) => JSON.stringify(entry.payload).length,
-        { maxItems: batchSize, maxChars: cfg.batchCharBudget },
-      )) {
-        rawBatches.push({
-          groupKey: "enrichment:legacy:mixed:medium:normal:any",
-          deadlineBucket: "backlog",
-          language: "mixed",
-          lengthTier: "medium",
-          riskTier: "normal",
-          entries,
-        });
+
+      // Strictly cap batches executed per cycle; keep smaller/faster batches first
+      // so fast completions bank settled tokens early before heavier batches.
+      const batches = rawBatches
+        .slice(0, maxBatches)
+        .sort((left, right) => left.entries.length - right.entries.length);
+
+      // R10: Overlap DB prefetch for the complementary enrichment workload while
+      // current batches are in-flight on MegaSeek (only when multi-batch cycle).
+      if (batches.length >= 2) {
+        const nextEnrichMode =
+          mode === "backfill" ? "deep_analysis" : "backfill";
+        this.triggerEnrichmentPrefetch(nextEnrichMode, cfg, maxBatches, now);
       }
-    }
 
-    // Strictly cap batches executed per cycle and schedule smaller batches first
-    // so fast completions bank settled tokens early before heavier batches.
-    const batches = rawBatches
-      .slice(0, maxBatches)
-      .sort((left, right) => left.entries.length - right.entries.length);
+      const recorder = new BatchTelemetryRecorder();
+      const persistedIds = new Set<string>();
+      let processed = 0;
+      let failed = 0;
+      let splits = 0;
+      let requests = 0;
+      let dispatchedTopLevelBatches = 0;
+      let interrupted = false;
 
-    const recorder = new BatchTelemetryRecorder();
-    const persistedIds = new Set<string>();
-    let processed = 0;
-    let failed = 0;
-    let splits = 0;
-    let requests = 0;
-    let interrupted = false;
+      const batchShouldContinue = () =>
+        !interrupted && (shouldContinue ? shouldContinue() : true);
 
-    const batchShouldContinue = () =>
-      !interrupted && (shouldContinue ? shouldContinue() : true);
+      await runWithConcurrency(
+        batches,
+        batchConcurrency,
+        async (batch) => {
+          if (!batchShouldContinue()) {
+            interrupted = true;
+            return;
+          }
+          if (
+            canStartNewBatch &&
+            !canStartNewBatch(dispatchedTopLevelBatches)
+          ) {
+            interrupted = true;
+            return;
+          }
+          const releaseDispatch = await this.acquireFillerDispatchSlot(
+            batchConcurrency,
+            batchShouldContinue,
+          );
+          if (!releaseDispatch) {
+            interrupted = true;
+            return;
+          }
+          dispatchedTopLevelBatches += 1;
+          const startedAt = Date.now();
+          let llmMsSum = 0;
+          let persistMsSum = 0;
+          const droppedInBatch = new Map<string, string>();
+          let outcome:
+            | Awaited<
+                ReturnType<
+                  typeof executeSplittableBatch<
+                    (typeof promptPayloads)[number],
+                    BatchEnrichmentEntry
+                  >
+                >
+              >
+            | undefined;
+          let batchHardInterrupted = false;
+          let batchErrorRequests = 0;
+          let batchRecordedAdaptiveTimeout = false;
 
-    await runWithConcurrency(
-      batches,
-      batchConcurrency,
-      async (batch) => {
-        if (!batchShouldContinue()) {
-          interrupted = true;
-          return;
-        }
-        const startedAt = Date.now();
-        const droppedInBatch = new Map<string, string>();
-        let outcome:
-          | Awaited<ReturnType<typeof executeSplittableBatch<(typeof promptPayloads)[number], BatchEnrichmentEntry>>>
-          | undefined;
-        let batchHardInterrupted = false;
-        let batchErrorRequests = 0;
-        let batchRecordedAdaptiveTimeout = false;
-
-        try {
-          outcome = await executeSplittableBatch(
-            batch.entries,
-            async (slice) => {
-              const pendingSlice = slice.filter(
-                (entry) => !persistedIds.has(entry.item.id),
-              );
-              if (pendingSlice.length === 0) return [];
-              const expectedIds = pendingSlice.map((entry) => entry.item.id);
-              const operation =
-                mode === "backfill"
-                  ? "automatic_classification"
-                  : "procurement_filter";
-              const userContent = JSON.stringify({
-                mode,
-                items: pendingSlice.map((entry) => entry.payload),
-              });
-              const outputBudget = estimateBatchOutputBudget({
-                task: "enrichment",
-                itemCount: pendingSlice.length,
-                totalInputChars: userContent.length,
-                riskTier: batch.riskTier,
-              });
-              const execution = await this.productAi.execute<{
-                items?: unknown;
-              }>(operation, {
-                responseSchema: batchItemEnrichmentSchema(expectedIds),
-                dataClass: "public_market",
-                costPolicy: "free_only",
-                priority: "background",
-                maxTokens: outputBudget,
-                messages: [
-                  {
-                    role: "system",
-                    content:
-                      '你是日本特摄中古商品批量翻译与极简采购分析引擎。保持极简输出（勿赘述）完成：1) 中文翻译：titleZh 必填准确完整不可照抄日文；descriptionZh 提炼缺件/瑕疵/配件<=100字；conditionZh/shippingZh<=20字；2) normalizedTitle 与枚举分类：categoryIp(kamen_rider|ultraman|super_sentai|godzilla|other|unknown)、categoryToyType(figure[SHF/S.H.Figuarts/真骨彫/S.I.C.]|dx_belt[変身ベルト/ドライバー/CSM]|henshin_item|shokugan[装动/掌动/SHODO/CONVERGE]|sofubi|model[Figure-rise/拼装]|gashapon|medal|finger_puppet|set|other|unknown)、manufacturer(bandai_spirits|bandai|banpresto|megahouse|plex|other|unknown)、conditionGrade(new_sealed|like_new|used|stained_or_damaged|junk|unknown)、quantityEst；3) 一句话简评（每项<=45字，无冗余重复）：sellingPointsZh/jianlouRationaleZh/priceComparisonZh/conditionSummaryZh，严格依据输入 peerPriceStatsJpy（null或count<3写"同类样本不足"）。严禁编造事实；deterministicFacts 提示空箱/缺本体/任选其一/ジャンク时绝不可写完整品捡漏。覆盖全部 itemId，直接输出紧凑严格 JSON：{"items":[{"itemId":"...","titleZh":"...","descriptionZh":"...|null","conditionZh":"...|null","shippingZh":"...|null","normalizedTitle":"...|null","categoryIp":"...","categoryToyType":"...","manufacturer":"...","conditionGrade":"...","quantityEst":整数或null,"sellingPointsZh":"...","jianlouRationaleZh":"...","priceComparisonZh":"...","conditionSummaryZh":"...","confidence":0到1}]}。',
-                  },
-                  {
-                    role: "user",
-                    content: userContent,
-                  },
-                ],
-              });
-
-              const rawItems = Array.isArray(execution.data.items)
-                ? (execution.data.items as BatchEnrichmentEntry[])
-                : [];
-              const byId = new Map(
-                rawItems.map((entry) => [entry.itemId, entry]),
-              );
-              const persisted: BatchEnrichmentEntry[] = [];
-              for (const { item } of pendingSlice) {
-                if (persistedIds.has(item.id)) continue;
-                const enriched = byId.get(item.id);
-                if (!enriched) {
-                  droppedInBatch.set(item.id, "missing_or_dropped_by_salvage");
-                  continue;
-                }
-                // Isolate per-item DB persistence so one failing transaction
-                // never aborts sibling items in the same paid AI batch.
-                try {
-                  await this.persistItemEnrichment(
-                    item,
-                    enriched,
-                    execution.model,
+          try {
+            try {
+              outcome = await executeSplittableBatch(
+                batch.entries,
+                async (slice) => {
+                  const pendingSlice = slice.filter(
+                    (entry) => !persistedIds.has(entry.item.id),
+                  );
+                  if (pendingSlice.length === 0) return [];
+                  const expectedIds = pendingSlice.map(
+                    (entry) => entry.item.id,
+                  );
+                  const operation =
+                    mode === "backfill"
+                      ? "automatic_classification"
+                      : "procurement_filter";
+                  const userContent = JSON.stringify({
                     mode,
-                    now,
+                    items: pendingSlice.map((entry) => entry.payload),
+                  });
+                  const outputBudget = estimateBatchOutputBudget({
+                    task: "enrichment",
+                    itemCount: pendingSlice.length,
+                    totalInputChars: userContent.length,
+                    riskTier: batch.riskTier,
+                  });
+                  const llmStart = Date.now();
+                  const execution = await this.productAi.execute<{
+                    items?: unknown;
+                  }>(operation, {
+                    responseSchema: batchItemEnrichmentSchema(expectedIds),
+                    dataClass: "public_market",
+                    costPolicy: "free_only",
+                    priority: "background",
+                    maxTokens: outputBudget,
+                    messages: [
+                      {
+                        role: "system",
+                        content:
+                          '日本特摄中古批量翻译与极简采购分析引擎。极简输出勿赘述：1) titleZh必填准确中文勿照抄日文；descriptionZh提炼缺件/瑕疵/配件<=60字(无描述或无重点填null)；conditionZh/shippingZh<=15字(无则null)；2) normalizedTitle与枚举：categoryIp(kamen_rider|ultraman|super_sentai|godzilla|other|unknown)、categoryToyType(figure[SHF/真骨彫/SIC]|dx_belt[ベルト/ドライバー/CSM]|henshin_item|shokugan[装动/掌动/SHODO/CONVERGE]|sofubi|model[Figure-rise]|gashapon|medal|finger_puppet|set|other|unknown)、manufacturer(bandai_spirits|bandai|banpresto|megahouse|plex|other|unknown)、conditionGrade(new_sealed|like_new|used|stained_or_damaged|junk|unknown)、quantityEst；3) 四项短评每项<=30字勿复述标题价位：sellingPointsZh/jianlouRationaleZh/priceComparisonZh/conditionSummaryZh，严格据peerPriceStatsJpy(缺失或count<3写"同类样本不足")。禁编造；deterministicFacts示空箱/缺本体/任选其一/ジャンク时绝不写完整品捡漏。覆盖全itemId，输出紧凑JSON：{"items":[{"itemId":"...","titleZh":"...","descriptionZh":"...|null","conditionZh":"...|null","shippingZh":"...|null","normalizedTitle":"...|null","categoryIp":"...","categoryToyType":"...","manufacturer":"...","conditionGrade":"...","quantityEst":整数或null,"sellingPointsZh":"...","jianlouRationaleZh":"...","priceComparisonZh":"...","conditionSummaryZh":"...","confidence":0到1}]}。',
+                      },
+                      {
+                        role: "user",
+                        content: userContent,
+                      },
+                    ],
+                  });
+                  llmMsSum += Date.now() - llmStart;
+
+                  const rawItems = Array.isArray(execution.data.items)
+                    ? (execution.data.items as BatchEnrichmentEntry[])
+                    : [];
+                  const byId = new Map(
+                    rawItems.map((entry) => [entry.itemId, entry]),
                   );
-                  persistedIds.add(item.id);
-                  droppedInBatch.delete(item.id);
-                  persisted.push(enriched);
-                } catch (persistError) {
-                  const detail = extractGatewayErrorDetails(persistError);
-                  const persistCode = detail.code.startsWith("PERSIST_")
-                    ? detail.code
-                    : `PERSIST_${detail.code}`;
-                  droppedInBatch.set(
-                    item.id,
-                    `${persistCode}: ${detail.reason}`,
-                  );
-                  this.recordCategoryError(
-                    mode,
-                    persistCode,
-                    `persist item failed: ${detail.reason}`,
-                    currentNow(),
-                  );
-                  this.logger.warn(
-                    `Per-item persistence failed in ${mode} for item ${item.id} (${persistCode}): ${sanitizeFillerErrorReason(detail.reason)}`,
-                  );
-                }
+                  const persisted: BatchEnrichmentEntry[] = [];
+                  const persistStart = Date.now();
+                  for (const { item } of pendingSlice) {
+                    if (persistedIds.has(item.id)) continue;
+                    const enriched = byId.get(item.id);
+                    if (!enriched) {
+                      droppedInBatch.set(item.id, "missing_or_dropped_by_salvage");
+                      continue;
+                    }
+                    // Isolate per-item DB persistence so one failing transaction
+                    // never aborts sibling items in the same paid AI batch.
+                    try {
+                      await this.persistItemEnrichment(
+                        item,
+                        enriched,
+                        execution.model,
+                        mode,
+                        now,
+                      );
+                      persistedIds.add(item.id);
+                      droppedInBatch.delete(item.id);
+                      persisted.push(enriched);
+                    } catch (persistError) {
+                      const detail = extractGatewayErrorDetails(persistError);
+                      const persistCode = detail.code.startsWith("PERSIST_")
+                        ? detail.code
+                        : `PERSIST_${detail.code}`;
+                      droppedInBatch.set(
+                        item.id,
+                        `${persistCode}: ${detail.reason}`,
+                      );
+                      this.recordCategoryError(
+                        mode,
+                        persistCode,
+                        `persist item failed: ${detail.reason}`,
+                        currentNow(),
+                      );
+                      this.logger.warn(
+                        `Per-item persistence failed in ${mode} for item ${item.id} (${persistCode}): ${sanitizeFillerErrorReason(detail.reason)}`,
+                      );
+                    }
+                  }
+                  persistMsSum += Date.now() - persistStart;
+                  return persisted;
+                },
+                {
+                  minBatchSize: 1,
+                  allowPartialResults: true,
+                  smallBatchFirst: true,
+                  shouldContinue: batchShouldContinue,
+                  onSplit: (slice, splitError) => {
+                    const detail = extractGatewayErrorDetails(splitError);
+                    const splitNow = currentNow();
+                    // Actual upstream model TIMEOUT or output truncation shrinks
+                    // adaptive batch size (never queue-wait GATEWAY_DEADLINE false
+                    // positives), and at most once per batch so recursive splits
+                    // never cascade-collapse batch size.
+                    const shrinkCause = classifyAdaptiveShrinkCause(detail);
+                    if (!batchRecordedAdaptiveTimeout && shrinkCause) {
+                      batchRecordedAdaptiveTimeout = true;
+                      this.recordBatchTimeoutShrink(
+                        mode,
+                        slice.length,
+                        configuredBatchSize,
+                        cfg,
+                        splitNow.getTime(),
+                        shrinkCause,
+                      );
+                    }
+                    this.recordCategoryError(
+                      mode,
+                      detail.code,
+                      `split(${slice.length}): ${detail.reason}`,
+                      splitNow,
+                    );
+                    this.logger.warn(
+                      `Splitting ${mode} batch of ${slice.length} items after ${detail.code}: ${sanitizeFillerErrorReason(detail.reason)}`,
+                    );
+                  },
+                },
+              );
+            } catch (batchError) {
+              const code = extractGatewayErrorCode(batchError);
+              if (code === "AI_BACKGROUND_QUOTA_STOPPED") {
+                throw batchError;
               }
-              return persisted;
-            },
-            {
-              minBatchSize: 1,
-              allowPartialResults: true,
-              smallBatchFirst: true,
-              shouldContinue: batchShouldContinue,
-              onSplit: (slice, splitError) => {
-                const detail = extractGatewayErrorDetails(splitError);
-                const splitNow = currentNow();
-                // Actual upstream model TIMEOUT or output truncation shrinks
-                // adaptive batch size (never queue-wait GATEWAY_DEADLINE false
-                // positives), and at most once per batch so recursive splits
-                // never cascade-collapse batch size.
-                const shrinkCause = classifyAdaptiveShrinkCause(detail);
-                if (!batchRecordedAdaptiveTimeout && shrinkCause) {
-                  batchRecordedAdaptiveTimeout = true;
-                  this.recordBatchTimeoutShrink(
-                    mode,
-                    slice.length,
-                    configuredBatchSize,
-                    cfg,
-                    splitNow.getTime(),
-                    shrinkCause,
-                  );
-                }
-                this.recordCategoryError(
-                  mode,
-                  detail.code,
-                  `split(${slice.length}): ${detail.reason}`,
-                  splitNow,
-                );
-                this.logger.warn(
-                  `Splitting ${mode} batch of ${slice.length} items after ${detail.code}: ${sanitizeFillerErrorReason(detail.reason)}`,
-                );
-              },
-            },
-          );
-        } catch (batchError) {
-          const code = extractGatewayErrorCode(batchError);
-          if (code === "AI_BACKGROUND_QUOTA_STOPPED") {
-            throw batchError;
+              const detail = extractGatewayErrorDetails(batchError);
+              this.recordCategoryError(
+                mode,
+                detail.code,
+                detail.reason,
+                currentNow(),
+              );
+              this.logger.warn(
+                `${mode} batch interrupted by ${detail.code}: ${sanitizeFillerErrorReason(detail.reason)}`,
+              );
+              batchHardInterrupted = true;
+              interrupted = true;
+              batchErrorRequests = 1;
+            }
+          } finally {
+            releaseDispatch();
           }
-          const detail = extractGatewayErrorDetails(batchError);
-          this.recordCategoryError(
-            mode,
-            detail.code,
-            detail.reason,
-            currentNow(),
-          );
-          this.logger.warn(
-            `${mode} batch interrupted by ${detail.code}: ${sanitizeFillerErrorReason(detail.reason)}`,
-          );
-          batchHardInterrupted = true;
-          interrupted = true;
-          batchErrorRequests = 1;
-        }
 
-        if (outcome) {
-          for (const failedEntry of outcome.failedItems) {
-            const failedItemId = failedEntry.item.item.id;
-            const detail = extractGatewayErrorDetails(failedEntry.error);
-            if (!persistedIds.has(failedItemId)) {
-              droppedInBatch.set(
+          if (outcome) {
+            for (const failedEntry of outcome.failedItems) {
+              const failedItemId = failedEntry.item.item.id;
+              const detail = extractGatewayErrorDetails(failedEntry.error);
+              if (!persistedIds.has(failedItemId)) {
+                droppedInBatch.set(
+                  failedItemId,
+                  `${detail.code}: ${detail.reason}`,
+                );
+              }
+            }
+            if (outcome.failedItems.length > 0) {
+              const sampleErr = extractGatewayErrorDetails(
+                outcome.failedItems[0]!.error,
+              );
+              this.recordCategoryError(
+                mode,
+                sampleErr.code,
+                `leaf_failed(${outcome.failedItems.length}): ${sampleErr.reason}`,
+                currentNow(),
+              );
+            }
+            for (const [failedItemId, reason] of droppedInBatch.entries()) {
+              if (persistedIds.has(failedItemId)) continue;
+              // R7: Pure transient timeout/deadline failures should not quarantine
+              // a valid item for 6 hours; adaptive batch shrink handles retry next cycle.
+              if (
+                /^(?:AI_GATEWAY_DEADLINE_EXCEEDED|AI_GATEWAY_UNAVAILABLE:TIMEOUT|TIMEOUT|GATEWAY_DEADLINE)\b/i.test(
+                  reason,
+                )
+              ) {
+                continue;
+              }
+              await this.recordFailedAttemptMarker(
                 failedItemId,
-                `${detail.code}: ${detail.reason}`,
+                failureClassifierType,
+                reason,
+                now,
               );
             }
           }
-          if (outcome.failedItems.length > 0) {
-            const sampleErr = extractGatewayErrorDetails(
-              outcome.failedItems[0]!.error,
-            );
-            this.recordCategoryError(
+
+          const batchProcessed = outcome?.results.length ?? 0;
+          const batchFailedCount = droppedInBatch.size;
+          const batchSplits = outcome?.splits ?? 0;
+          const batchRequests = (outcome?.requests ?? 0) + batchErrorRequests;
+          processed += batchProcessed;
+          failed += batchFailedCount;
+          splits += batchSplits;
+          requests += batchRequests;
+
+          const doneNow = currentNow();
+          this.recordTimingEvent({
+            atMs: doneNow.getTime(),
+            kind: mode,
+            llmBatchMs: llmMsSum || Date.now() - startedAt,
+            persistMs: persistMsSum,
+            splits: batchSplits,
+            requests: batchRequests,
+            sizeBucket: batch.lengthTier,
+            isBatchCompletion: true,
+          });
+
+          if (
+            batchSplits === 0 &&
+            batchFailedCount === 0 &&
+            batchProcessed > 0
+          ) {
+            this.recordCleanBatchSuccess(
               mode,
-              sampleErr.code,
-              `leaf_failed(${outcome.failedItems.length}): ${sampleErr.reason}`,
-              currentNow(),
+              configuredBatchSize,
+              cfg,
+              doneNow.getTime(),
             );
           }
-          for (const [failedItemId, reason] of droppedInBatch.entries()) {
-            if (persistedIds.has(failedItemId)) continue;
-            // R7: Pure transient timeout/deadline failures should not quarantine
-            // a valid item for 6 hours; adaptive batch shrink handles retry next cycle.
-            if (/^(?:AI_GATEWAY_DEADLINE_EXCEEDED|AI_GATEWAY_UNAVAILABLE:TIMEOUT|TIMEOUT|GATEWAY_DEADLINE)\b/i.test(reason)) {
-              continue;
-            }
-            await this.recordFailedAttemptMarker(
-              failedItemId,
-              failureClassifierType,
-              reason,
-              now,
+
+          // Record per-batch stats immediately (never wait until cycle end).
+          if (
+            batchProcessed > 0 ||
+            batchFailedCount > 0 ||
+            batchSplits > 0 ||
+            batchRequests > 0
+          ) {
+            this.recordCategoryRunStats(
+              mode,
+              {
+                processed: batchProcessed,
+                failed: batchFailedCount,
+                splits: batchSplits,
+                requests: batchRequests,
+              },
+              doneNow,
             );
           }
-        }
 
-        const batchProcessed = outcome?.results.length ?? 0;
-        const batchFailedCount = droppedInBatch.size;
-        const batchSplits = outcome?.splits ?? 0;
-        const batchRequests = (outcome?.requests ?? 0) + batchErrorRequests;
-        processed += batchProcessed;
-        failed += batchFailedCount;
-        splits += batchSplits;
-        requests += batchRequests;
+          recorder.record({
+            groupKey: batch.groupKey,
+            task: "enrichment",
+            deadlineBucket: batch.deadlineBucket,
+            language: batch.language,
+            lengthTier: batch.lengthTier,
+            riskTier: batch.riskTier,
+            plannedItems: batch.entries.length,
+            sentItems: batch.entries.length,
+            passedItems: batchProcessed,
+            failedItems: batchFailedCount,
+            retriedBadItems: 0,
+            cacheHits: 0,
+            truncatedItems: batch.entries.filter(
+              (entry) => entry.prunedDescription?.truncated,
+            ).length,
+            durationMs: Date.now() - startedAt,
+          });
+          if (outcome?.interrupted || batchHardInterrupted) {
+            interrupted = true;
+          }
+        },
+        batchShouldContinue,
+      );
 
-        if (batchSplits === 0 && batchFailedCount === 0 && batchProcessed > 0) {
-          this.recordCleanBatchSuccess(
-            mode,
-            configuredBatchSize,
-            cfg,
-            currentNow().getTime(),
-          );
-        }
-
-        // Record per-batch stats immediately (never wait until cycle end).
-        if (
-          batchProcessed > 0 ||
-          batchFailedCount > 0 ||
-          batchSplits > 0 ||
-          batchRequests > 0
-        ) {
-          this.recordCategoryRunStats(
-            mode,
-            {
-              processed: batchProcessed,
-              failed: batchFailedCount,
-              splits: batchSplits,
-              requests: batchRequests,
-            },
-            currentNow(),
-          );
-        }
-
-        recorder.record({
-          groupKey: batch.groupKey,
-          task: "enrichment",
-          deadlineBucket: batch.deadlineBucket,
-          language: batch.language,
-          lengthTier: batch.lengthTier,
-          riskTier: batch.riskTier,
-          plannedItems: batch.entries.length,
-          sentItems: batch.entries.length,
-          passedItems: batchProcessed,
-          failedItems: batchFailedCount,
-          retriedBadItems: 0,
-          cacheHits: 0,
-          truncatedItems: batch.entries.filter(
-            (entry) => entry.prunedDescription?.truncated,
-          ).length,
-          durationMs: Date.now() - startedAt,
-        });
-        if (outcome?.interrupted || batchHardInterrupted) {
-          interrupted = true;
-        }
-      },
-      batchShouldContinue,
-    );
-
-    return {
-      kind: mode,
-      quotaState,
-      processed,
-      failed,
-      splits,
-      requests,
-      interrupted,
-      details: {
-        batchTelemetry: recorder.snapshot(),
-      },
-    };
+      return {
+        kind: mode,
+        quotaState,
+        processed,
+        failed,
+        splits,
+        requests,
+        interrupted,
+        details: {
+          batchTelemetry: recorder.snapshot(),
+          prefetchHit,
+          candidateFetchMs,
+        },
+      };
+    } finally {
+      this.releaseInFlightItems(mode, reservedIds);
+    }
   }
 
   private async persistItemEnrichment(
@@ -3362,11 +4291,15 @@ export class AiFillerService {
     shouldContinue?: () => boolean,
     now = new Date(),
     currentNow: () => Date = () => now,
+    canStartNewBatch?: (dispatchedCount: number) => boolean,
   ): Promise<FillerRunResult> {
+    const fetchStartedAt = Date.now();
     const cooldownCutoff = new Date(now.getTime() - cfg.failureCooldownMs);
+    const activeIds = [...this.inFlightItemIdsByKind.duplicate_detection];
     const candidates = (await this.prisma.item.findMany({
       where: {
         ...publicFillerItemWhere(),
+        ...(activeIds.length > 0 ? { id: { notIn: activeIds } } : {}),
         classifications: {
           none: { classifierType: FILLER_CLASSIFIER_TYPES.duplicate_detection },
         },
@@ -3412,451 +4345,576 @@ export class AiFillerService {
       };
     }
 
-    const { groups, singletons } = buildSimilarTitleGroups(candidates);
-    const selectedGroups = groups.slice(
-      0,
-      cfg.duplicateGroupBatchSize * maxBatches,
+    const reservedIds = this.reserveInFlightItems(
+      "duplicate_detection",
+      candidates.map((c) => c.id),
     );
-
-    let singletonsMarked = 0;
-    let singletonsFailed = 0;
-    if (singletons.length > 0) {
-      const settled = await Promise.allSettled(
-        singletons.map((item) =>
-          this.prisma.itemClassification.create({
-            data: {
-              itemId: item.id,
-              classifierType: FILLER_CLASSIFIER_TYPES.duplicate_detection,
-              modelVersion: "prefilter_no_similar_v1",
-              result: {
-                sameProduct: false,
-                reason: "no_similar_title_candidate",
-              } as Prisma.InputJsonValue,
-              confidence: 1,
-              conflict: false,
-            },
-          }),
-        ),
-      );
-      for (const outcome of settled) {
-        if (outcome.status === "fulfilled") {
-          singletonsMarked += 1;
-        } else {
-          singletonsFailed += 1;
-          const detail = extractGatewayErrorDetails(outcome.reason);
-          this.recordCategoryError(
-            "duplicate_detection",
-            `PERSIST_${detail.code}`,
-            `singleton persist failed: ${detail.reason}`,
-            currentNow(),
-          );
-        }
-      }
-      if (singletonsMarked > 0 || singletonsFailed > 0) {
-        this.recordCategoryRunStats(
-          "duplicate_detection",
-          {
-            processed: singletonsMarked,
-            failed: singletonsFailed,
-            splits: 0,
-            requests: 0,
-          },
-          currentNow(),
-        );
-      }
-    }
-
-    if (selectedGroups.length === 0) {
+    const reservedSet = new Set(reservedIds);
+    const filteredCandidates = candidates.filter((c) => reservedSet.has(c.id));
+    if (filteredCandidates.length === 0) {
       return {
         kind: "duplicate_detection",
         quotaState,
-        processed: singletonsMarked,
-        failed: singletonsFailed,
+        processed: 0,
+        failed: 0,
         splits: 0,
         requests: 0,
         interrupted: false,
-        details: { singletonsMarked, groupsEvaluated: 0 },
       };
     }
 
-    const configuredDupBatchSize = cfg.duplicateGroupBatchSize;
-    const effectiveDupBatchSize = this.effectiveBatchSizeFor(
-      "duplicate_detection",
-      configuredDupBatchSize,
-      now.getTime(),
-    );
-    const groupBatches = packBatchesByBudget(
-      selectedGroups,
-      (group) =>
-        group.items.reduce(
-          (sum, item) =>
-            sum + item.titleRaw.length + (item.descriptionRaw?.length ?? 0),
-          120,
-        ),
-      {
-        maxItems: effectiveDupBatchSize,
-        maxChars: cfg.batchCharBudget,
-      },
-    )
-      .slice(0, maxBatches)
-      .sort((left, right) => left.length - right.length);
+    try {
+      const { groups, singletons } = buildSimilarTitleGroups(filteredCandidates);
+      const selectedGroups = groups.slice(
+        0,
+        cfg.duplicateGroupBatchSize * maxBatches,
+      );
 
-    let processedItems = singletonsMarked;
-    let duplicatesFlagged = 0;
-    let failed = singletonsFailed;
-    let splits = 0;
-    let requests = 0;
-    let interrupted = false;
-
-    const persistedGroupIds = new Set<string>();
-    const dupShouldContinue = () =>
-      !interrupted && (shouldContinue ? shouldContinue() : true);
-
-    await runWithConcurrency(
-      groupBatches,
-      batchConcurrency,
-      async (batch) => {
-        if (!dupShouldContinue()) {
-          interrupted = true;
-          return;
-        }
-        let batchProcessedItems = 0;
-        let batchFailedGroups = 0;
-        let batchErrorRequests = 0;
-        let batchHardInterrupted = false;
-        let batchRecordedAdaptiveTimeout = false;
-        let outcome:
-          | Awaited<ReturnType<typeof executeSplittableBatch<DuplicateCandidateGroup, Record<string, unknown>>>>
-          | undefined;
-
-        try {
-          outcome = await executeSplittableBatch(
-            batch,
-            async (slice) => {
-              const pendingGroups = slice.filter(
-                (group) => !persistedGroupIds.has(group.groupId),
-              );
-              if (pendingGroups.length === 0) return [];
-              const expectedGroupIds = pendingGroups.map(
-                (group) => group.groupId,
-              );
-              type DuplicateVerdict = {
-                groupId: string;
-                sameProduct: boolean;
-                confidence: number;
-                canonicalTitleZh: string;
-                canonicalItemId: string | null;
-                duplicateItemIds: string[];
-                reasonZh: string;
-              };
-              const dupUserContent = JSON.stringify({
-                groups: pendingGroups.map((group) => ({
-                  groupId: group.groupId,
-                  titleSimilarity: group.maxSimilarity,
-                  items: group.items.map((item) => ({
-                    id: item.id,
-                    titleRaw:
-                      redactPublicListingText(item.titleRaw) ??
-                      item.titleRaw,
-                    titleZh: item.titleZh,
-                    priceCurrentJpy: item.priceCurrent,
-                    shippingFeeJpy: item.shippingFee,
-                    conditionGrade: item.conditionGrade,
-                    platform: item.source.displayName,
-                    descriptionSnippet: redactPublicListingText(
-                      item.descriptionRaw?.slice(0, 240),
-                    ),
-                  })),
-                })),
-              });
-              const dupOutputBudget = estimateBatchOutputBudget({
-                task: "duplicate",
-                itemCount: pendingGroups.length,
-                totalInputChars: dupUserContent.length,
-              });
-              const execution = await this.gateway.executeJson<{
-                groups?: unknown;
-              }>({
-                task: "cross_validation",
-                dataClass: "public_market",
-                costPolicy: "free_only",
-                priority: "background",
-                maxTokens: dupOutputBudget,
-                responseSchema: batchDuplicateDetectionSchema(expectedGroupIds),
-                messages: [
-                  {
-                    role: "system",
-                    content:
-                      '你是日本特摄中古商品同款归并审核员。输入是若干组标题相似的公开在售商品。逐组判断组内商品是否属于同一款具体商品（版本/系列/型号/单品vs打包一致），给出规范中文名 canonicalTitleZh、代表商品 canonicalItemId 与应归并的 duplicateItemIds（仅限输入中的 id，不含 canonicalItemId），以及简短中文判断理由 reasonZh（<=50字）。若仅是同IP不同型号/不同打包数量，sameProduct 必须为 false。直接输出紧凑严格 JSON：{"groups":[{"groupId":"...","sameProduct":true或false,"confidence":0到1,"canonicalTitleZh":"...","canonicalItemId":"...|null","duplicateItemIds":["..."],"reasonZh":"..."}]}。',
-                  },
-                  {
-                    role: "user",
-                    content: dupUserContent,
-                  },
-                ],
-              });
-
-              const parsedGroups = Array.isArray(execution.data.groups)
-                ? (execution.data.groups as DuplicateVerdict[])
-                : [];
-              const byGroupId = new Map(
-                parsedGroups.map((entry) => [entry.groupId, entry]),
-              );
-              const persisted: DuplicateVerdict[] = [];
-              for (const group of pendingGroups) {
-                if (persistedGroupIds.has(group.groupId)) continue;
-                const verdict = byGroupId.get(group.groupId);
-                if (!verdict) {
-                  batchFailedGroups += 1;
-                  for (const member of group.items) {
-                    await this.recordFailedAttemptMarker(
-                      member.id,
-                      FILLER_FAILURE_CLASSIFIER_TYPES.duplicate_detection,
-                      "missing_or_dropped_by_salvage",
-                      now,
-                    );
-                  }
-                  continue;
+      let singletonsMarked = 0;
+      let singletonsFailed = 0;
+      if (singletons.length > 0) {
+        const singletonRows = singletons.map((item) => ({
+          itemId: item.id,
+          classifierType: FILLER_CLASSIFIER_TYPES.duplicate_detection,
+          modelVersion: "prefilter_no_similar_v1",
+          result: {
+            sameProduct: false,
+            reason: "no_similar_title_candidate",
+          } as Prisma.InputJsonValue,
+          confidence: 1,
+          conflict: false,
+        }));
+        const canCreateMany =
+          typeof (
+            this.prisma.itemClassification as unknown as {
+              createMany?: unknown;
+            }
+          )?.createMany === "function";
+        if (canCreateMany && singletonRows.length >= 4) {
+          // R10: Bulk insert singletons in chunks of 200 instead of 800 serial INSERTs
+          // that previously stalled Postgres for 5-15s before the first LLM batch.
+          for (let offset = 0; offset < singletonRows.length; offset += 200) {
+            const chunk = singletonRows.slice(offset, offset + 200);
+            try {
+              const res = await (
+                this.prisma.itemClassification as unknown as {
+                  createMany: (args: {
+                    data: typeof chunk;
+                    skipDuplicates?: boolean;
+                  }) => Promise<{ count: number }>;
                 }
-                const validIds = new Set(group.items.map((item) => item.id));
-                const canonicalId =
-                  verdict.canonicalItemId &&
-                  validIds.has(verdict.canonicalItemId)
-                    ? verdict.canonicalItemId
-                    : group.items[0]!.id;
-                const dupIds = verdict.duplicateItemIds.filter(
-                  (id) => validIds.has(id) && id !== canonicalId,
-                );
-                const isConfirmedDuplicate =
-                  verdict.sameProduct &&
-                  verdict.confidence >= 0.8 &&
-                  dupIds.length > 0;
-
-                // Isolate per-group DB writes so one failing group never kills sibling groups.
-                try {
-                  for (const member of group.items) {
-                    await this.prisma.itemClassification.create({
-                      data: {
-                        itemId: member.id,
-                        classifierType:
-                          FILLER_CLASSIFIER_TYPES.duplicate_detection,
-                        modelVersion: execution.model,
-                        result: {
-                          groupId: group.groupId,
-                          sameProduct: verdict.sameProduct,
-                          canonicalItemId: canonicalId,
-                          canonicalTitleZh: verdict.canonicalTitleZh,
-                          duplicateItemIds: dupIds,
-                          reasonZh: verdict.reasonZh,
-                        } as Prisma.InputJsonValue,
-                        confidence: verdict.confidence,
-                        conflict: false,
-                      },
-                    });
-                  }
-
-                  if (isConfirmedDuplicate) {
-                    await this.prisma.item.updateMany({
-                      where: { id: { in: dupIds } },
-                      data: { suspectedDuplicate: true },
-                    });
-                    await this.prisma.reviewQueue.upsert({
-                      where: {
-                        itemId_status: {
-                          itemId: canonicalId,
-                          status: "pending",
-                        },
-                      },
-                      update: {
-                        reasons: ["ai:同款归并建议"],
-                        fieldConfidences: {
-                          duplicateMerge: verdict.confidence,
-                        } as Prisma.InputJsonValue,
-                        suggestedChanges: {
-                          duplicateMerge: {
-                            groupId: group.groupId,
-                            canonicalItemId: canonicalId,
-                            canonicalTitleZh: verdict.canonicalTitleZh,
-                            duplicateItemIds: dupIds,
-                            confidence: verdict.confidence,
-                            reasonZh: verdict.reasonZh,
-                          },
-                        } as Prisma.InputJsonValue,
-                      },
-                      create: {
-                        itemId: canonicalId,
-                        status: "pending",
-                        reasons: ["ai:同款归并建议"],
-                        fieldConfidences: {
-                          duplicateMerge: verdict.confidence,
-                        } as Prisma.InputJsonValue,
-                        suggestedChanges: {
-                          duplicateMerge: {
-                            groupId: group.groupId,
-                            canonicalItemId: canonicalId,
-                            canonicalTitleZh: verdict.canonicalTitleZh,
-                            duplicateItemIds: dupIds,
-                            confidence: verdict.confidence,
-                            reasonZh: verdict.reasonZh,
-                          },
-                        } as Prisma.InputJsonValue,
-                      },
-                    });
-                    duplicatesFlagged += dupIds.length;
-                  }
-                  persistedGroupIds.add(group.groupId);
-                  batchProcessedItems += group.items.length;
-                  persisted.push(verdict);
-                } catch (persistError) {
-                  batchFailedGroups += 1;
-                  const detail = extractGatewayErrorDetails(persistError);
-                  const persistCode = detail.code.startsWith("PERSIST_")
-                    ? detail.code
-                    : `PERSIST_${detail.code}`;
-                  this.recordCategoryError(
-                    "duplicate_detection",
-                    persistCode,
-                    `group ${group.groupId}: ${detail.reason}`,
-                    currentNow(),
-                  );
-                  for (const member of group.items) {
-                    await this.recordFailedAttemptMarker(
-                      member.id,
-                      FILLER_FAILURE_CLASSIFIER_TYPES.duplicate_detection,
-                      `${persistCode}: ${detail.reason}`,
-                      now,
-                    );
-                  }
-                }
-              }
-              return persisted;
-            },
-            {
-              minBatchSize: 1,
-              allowPartialResults: true,
-              smallBatchFirst: true,
-              shouldContinue: dupShouldContinue,
-              onSplit: (slice, splitError) => {
-                const detail = extractGatewayErrorDetails(splitError);
-                const splitNow = currentNow();
-                const shrinkCause = classifyAdaptiveShrinkCause(detail);
-                if (!batchRecordedAdaptiveTimeout && shrinkCause) {
-                  batchRecordedAdaptiveTimeout = true;
-                  this.recordBatchTimeoutShrink(
-                    "duplicate_detection",
-                    slice.length,
-                    configuredDupBatchSize,
-                    cfg,
-                    splitNow.getTime(),
-                    shrinkCause,
-                  );
-                }
-                this.recordCategoryError(
-                  "duplicate_detection",
-                  detail.code,
-                  `split(${slice.length}): ${detail.reason}`,
-                  splitNow,
-                );
-              },
-            },
-          );
-        } catch (batchError) {
-          const code = extractGatewayErrorCode(batchError);
-          if (code === "AI_BACKGROUND_QUOTA_STOPPED") {
-            throw batchError;
-          }
-          const detail = extractGatewayErrorDetails(batchError);
-          this.recordCategoryError(
-            "duplicate_detection",
-            detail.code,
-            detail.reason,
-            currentNow(),
-          );
-          batchHardInterrupted = true;
-          interrupted = true;
-          batchErrorRequests = 1;
-        }
-
-        if (outcome) {
-          for (const failedGroup of outcome.failedItems) {
-            const detail = extractGatewayErrorDetails(failedGroup.error);
-            for (const member of failedGroup.item.items) {
-              await this.recordFailedAttemptMarker(
-                member.id,
-                FILLER_FAILURE_CLASSIFIER_TYPES.duplicate_detection,
-                `${detail.code}: ${detail.reason}`,
-                now,
+              ).createMany({ data: chunk, skipDuplicates: true });
+              singletonsMarked += Number(res?.count ?? chunk.length);
+            } catch (bulkError) {
+              const detail = extractGatewayErrorDetails(bulkError);
+              singletonsFailed += chunk.length;
+              this.recordCategoryError(
+                "duplicate_detection",
+                `PERSIST_${detail.code}`,
+                `singleton bulk persist failed: ${detail.reason}`,
+                currentNow(),
               );
             }
           }
-          if (outcome.failedItems.length > 0) {
-            const sampleErr = extractGatewayErrorDetails(
-              outcome.failedItems[0]!.error,
-            );
-            this.recordCategoryError(
-              "duplicate_detection",
-              sampleErr.code,
-              `leaf_failed(${outcome.failedItems.length}): ${sampleErr.reason}`,
-              currentNow(),
-            );
-          }
-          batchFailedGroups += outcome.failedItems.length;
-        }
-
-        const batchSplits = outcome?.splits ?? 0;
-        const batchRequests = (outcome?.requests ?? 0) + batchErrorRequests;
-        processedItems += batchProcessedItems;
-        failed += batchFailedGroups;
-        splits += batchSplits;
-        requests += batchRequests;
-
-        if (batchSplits === 0 && batchFailedGroups === 0 && batchProcessedItems > 0) {
-          this.recordCleanBatchSuccess(
-            "duplicate_detection",
-            configuredDupBatchSize,
-            cfg,
-            currentNow().getTime(),
+        } else {
+          const settled = await Promise.allSettled(
+            singletonRows.map((data) =>
+              this.prisma.itemClassification.create({ data }),
+            ),
           );
+          for (const outcome of settled) {
+            if (outcome.status === "fulfilled") {
+              singletonsMarked += 1;
+            } else {
+              singletonsFailed += 1;
+              const detail = extractGatewayErrorDetails(outcome.reason);
+              this.recordCategoryError(
+                "duplicate_detection",
+                `PERSIST_${detail.code}`,
+                `singleton persist failed: ${detail.reason}`,
+                currentNow(),
+              );
+            }
+          }
         }
-
-        if (
-          batchProcessedItems > 0 ||
-          batchFailedGroups > 0 ||
-          batchSplits > 0 ||
-          batchRequests > 0
-        ) {
+        if (singletonsMarked > 0 || singletonsFailed > 0) {
           this.recordCategoryRunStats(
             "duplicate_detection",
             {
-              processed: batchProcessedItems,
-              failed: batchFailedGroups,
-              splits: batchSplits,
-              requests: batchRequests,
+              processed: singletonsMarked,
+              failed: singletonsFailed,
+              splits: 0,
+              requests: 0,
             },
             currentNow(),
           );
         }
-        if (outcome?.interrupted || batchHardInterrupted) {
-          interrupted = true;
-        }
-      },
-      dupShouldContinue,
-    );
+      }
 
-    return {
-      kind: "duplicate_detection",
-      quotaState,
-      processed: processedItems,
-      failed,
-      splits,
-      requests,
-      interrupted,
-      details: {
-        singletonsMarked,
-        groupsEvaluated: selectedGroups.length,
-        duplicatesFlagged,
-      },
-    };
+      const candidateFetchMs = Date.now() - fetchStartedAt;
+      this.recordTimingEvent({
+        atMs: currentNow().getTime(),
+        kind: "duplicate_detection",
+        candidateFetchMs,
+      });
+
+      if (selectedGroups.length === 0) {
+        return {
+          kind: "duplicate_detection",
+          quotaState,
+          processed: singletonsMarked,
+          failed: singletonsFailed,
+          splits: 0,
+          requests: 0,
+          interrupted: false,
+          details: { singletonsMarked, groupsEvaluated: 0, candidateFetchMs },
+        };
+      }
+
+      const configuredDupBatchSize = cfg.duplicateGroupBatchSize;
+      const effectiveDupBatchSize = this.effectiveBatchSizeFor(
+        "duplicate_detection",
+        configuredDupBatchSize,
+        now.getTime(),
+      );
+      // R10: Bound duplicate batches by BOTH group count AND total member items
+      // (default 48 items/batch) so large 6-8 item clusters never explode into
+      // 120-item mega-requests that time out and shrink duplicate 16 -> 14.
+      const groupBatches = packEntriesByDualBudget(
+        selectedGroups,
+        (group) => ({
+          chars: group.items.reduce(
+            (sum, item) =>
+              sum + item.titleRaw.length + Math.min(180, item.descriptionRaw?.length ?? 0),
+            120,
+          ),
+          weight: group.items.length,
+        }),
+        {
+          maxItems: effectiveDupBatchSize,
+          maxChars: cfg.batchCharBudget,
+          maxWeight: cfg.dupMaxItemsPerBatch,
+        },
+      )
+        .slice(0, maxBatches)
+        .sort((left, right) => left.length - right.length);
+
+      let processedItems = singletonsMarked;
+      let duplicatesFlagged = 0;
+      let failed = singletonsFailed;
+      let splits = 0;
+      let requests = 0;
+      let dispatchedTopLevelBatches = 0;
+      let interrupted = false;
+
+      const persistedGroupIds = new Set<string>();
+      const dupShouldContinue = () =>
+        !interrupted && (shouldContinue ? shouldContinue() : true);
+
+      await runWithConcurrency(
+        groupBatches,
+        batchConcurrency,
+        async (batch) => {
+          if (!dupShouldContinue()) {
+            interrupted = true;
+            return;
+          }
+          if (
+            canStartNewBatch &&
+            !canStartNewBatch(dispatchedTopLevelBatches)
+          ) {
+            interrupted = true;
+            return;
+          }
+          const releaseDispatch = await this.acquireFillerDispatchSlot(
+            batchConcurrency,
+            dupShouldContinue,
+          );
+          if (!releaseDispatch) {
+            interrupted = true;
+            return;
+          }
+          dispatchedTopLevelBatches += 1;
+          const startedAt = Date.now();
+          let llmMsSum = 0;
+          let persistMsSum = 0;
+          let batchProcessedItems = 0;
+          let batchFailedGroups = 0;
+          let batchErrorRequests = 0;
+          let batchHardInterrupted = false;
+          let batchRecordedAdaptiveTimeout = false;
+          let outcome:
+            | Awaited<
+                ReturnType<
+                  typeof executeSplittableBatch<
+                    DuplicateCandidateGroup,
+                    Record<string, unknown>
+                  >
+                >
+              >
+            | undefined;
+
+          try {
+            try {
+              outcome = await executeSplittableBatch(
+                batch,
+                async (slice) => {
+                  const pendingGroups = slice.filter(
+                    (group) => !persistedGroupIds.has(group.groupId),
+                  );
+                  if (pendingGroups.length === 0) return [];
+                  const expectedGroupIds = pendingGroups.map(
+                    (group) => group.groupId,
+                  );
+                  type DuplicateVerdict = {
+                    groupId: string;
+                    sameProduct: boolean;
+                    confidence: number;
+                    canonicalTitleZh: string;
+                    canonicalItemId: string | null;
+                    duplicateItemIds: string[];
+                    reasonZh: string;
+                  };
+                  const dupUserContent = JSON.stringify({
+                    groups: pendingGroups.map((group) => ({
+                      groupId: group.groupId,
+                      titleSimilarity: group.maxSimilarity,
+                      items: group.items.map((item) => {
+                        const snippet = redactPublicListingText(
+                          item.descriptionRaw?.slice(0, 180),
+                        );
+                        return {
+                          id: item.id,
+                          titleRaw:
+                            redactPublicListingText(item.titleRaw) ??
+                            item.titleRaw,
+                          ...(item.titleZh ? { titleZh: item.titleZh } : {}),
+                          priceCurrentJpy: item.priceCurrent,
+                          ...(item.shippingFee != null
+                            ? { shippingFeeJpy: item.shippingFee }
+                            : {}),
+                          conditionGrade: item.conditionGrade,
+                          platform: item.source.displayName,
+                          ...(snippet ? { descriptionSnippet: snippet } : {}),
+                        };
+                      }),
+                    })),
+                  });
+                  const dupOutputBudget = estimateBatchOutputBudget({
+                    task: "duplicate",
+                    itemCount: pendingGroups.length,
+                    totalInputChars: dupUserContent.length,
+                  });
+                  const llmStart = Date.now();
+                  const execution = await this.gateway.executeJson<{
+                    groups?: unknown;
+                  }>({
+                    task: "cross_validation",
+                    dataClass: "public_market",
+                    costPolicy: "free_only",
+                    priority: "background",
+                    maxTokens: dupOutputBudget,
+                    responseSchema:
+                      batchDuplicateDetectionSchema(expectedGroupIds),
+                    messages: [
+                      {
+                        role: "system",
+                        content:
+                          '日本特摄中古同款归并审核员。逐组判断是否同一具体商品(版本/系列/型号/单品vs打包一致)，输出规范中文名canonicalTitleZh、代表canonicalItemId、应归并duplicateItemIds(仅限输入id且不含canonicalItemId)与简短理由reasonZh(<=35字)。同IP不同型号或不同数量时sameProduct必须false。直接输出紧凑JSON：{"groups":[{"groupId":"...","sameProduct":true或false,"confidence":0到1,"canonicalTitleZh":"...","canonicalItemId":"...|null","duplicateItemIds":["..."],"reasonZh":"..."}]}。',
+                      },
+                      {
+                        role: "user",
+                        content: dupUserContent,
+                      },
+                    ],
+                  });
+                  llmMsSum += Date.now() - llmStart;
+
+                  const parsedGroups = Array.isArray(execution.data.groups)
+                    ? (execution.data.groups as DuplicateVerdict[])
+                    : [];
+                  const byGroupId = new Map(
+                    parsedGroups.map((entry) => [entry.groupId, entry]),
+                  );
+                  const persisted: DuplicateVerdict[] = [];
+                  const persistStart = Date.now();
+                  for (const group of pendingGroups) {
+                    if (persistedGroupIds.has(group.groupId)) continue;
+                    const verdict = byGroupId.get(group.groupId);
+                    if (!verdict) {
+                      batchFailedGroups += 1;
+                      for (const member of group.items) {
+                        await this.recordFailedAttemptMarker(
+                          member.id,
+                          FILLER_FAILURE_CLASSIFIER_TYPES.duplicate_detection,
+                          "missing_or_dropped_by_salvage",
+                          now,
+                        );
+                      }
+                      continue;
+                    }
+                    const validIds = new Set(group.items.map((item) => item.id));
+                    const canonicalId =
+                      verdict.canonicalItemId &&
+                      validIds.has(verdict.canonicalItemId)
+                        ? verdict.canonicalItemId
+                        : group.items[0]!.id;
+                    const dupIds = verdict.duplicateItemIds.filter(
+                      (id) => validIds.has(id) && id !== canonicalId,
+                    );
+                    const isConfirmedDuplicate =
+                      verdict.sameProduct &&
+                      verdict.confidence >= 0.8 &&
+                      dupIds.length > 0;
+
+                    // Isolate per-group DB writes so one failing group never kills sibling groups.
+                    try {
+                      for (const member of group.items) {
+                        await this.prisma.itemClassification.create({
+                          data: {
+                            itemId: member.id,
+                            classifierType:
+                              FILLER_CLASSIFIER_TYPES.duplicate_detection,
+                            modelVersion: execution.model,
+                            result: {
+                              groupId: group.groupId,
+                              sameProduct: verdict.sameProduct,
+                              canonicalItemId: canonicalId,
+                              canonicalTitleZh: verdict.canonicalTitleZh,
+                              duplicateItemIds: dupIds,
+                              reasonZh: verdict.reasonZh,
+                            } as Prisma.InputJsonValue,
+                            confidence: verdict.confidence,
+                            conflict: false,
+                          },
+                        });
+                      }
+
+                      if (isConfirmedDuplicate) {
+                        await this.prisma.item.updateMany({
+                          where: { id: { in: dupIds } },
+                          data: { suspectedDuplicate: true },
+                        });
+                        await this.prisma.reviewQueue.upsert({
+                          where: {
+                            itemId_status: {
+                              itemId: canonicalId,
+                              status: "pending",
+                            },
+                          },
+                          update: {
+                            reasons: ["ai:同款归并建议"],
+                            fieldConfidences: {
+                              duplicateMerge: verdict.confidence,
+                            } as Prisma.InputJsonValue,
+                            suggestedChanges: {
+                              duplicateMerge: {
+                                groupId: group.groupId,
+                                canonicalItemId: canonicalId,
+                                canonicalTitleZh: verdict.canonicalTitleZh,
+                                duplicateItemIds: dupIds,
+                                confidence: verdict.confidence,
+                                reasonZh: verdict.reasonZh,
+                              },
+                            } as Prisma.InputJsonValue,
+                          },
+                          create: {
+                            itemId: canonicalId,
+                            status: "pending",
+                            reasons: ["ai:同款归并建议"],
+                            fieldConfidences: {
+                              duplicateMerge: verdict.confidence,
+                            } as Prisma.InputJsonValue,
+                            suggestedChanges: {
+                              duplicateMerge: {
+                                groupId: group.groupId,
+                                canonicalItemId: canonicalId,
+                                canonicalTitleZh: verdict.canonicalTitleZh,
+                                duplicateItemIds: dupIds,
+                                confidence: verdict.confidence,
+                                reasonZh: verdict.reasonZh,
+                              },
+                            } as Prisma.InputJsonValue,
+                          },
+                        });
+                        duplicatesFlagged += dupIds.length;
+                      }
+                      persistedGroupIds.add(group.groupId);
+                      batchProcessedItems += group.items.length;
+                      persisted.push(verdict);
+                    } catch (persistError) {
+                      batchFailedGroups += 1;
+                      const detail = extractGatewayErrorDetails(persistError);
+                      const persistCode = detail.code.startsWith("PERSIST_")
+                        ? detail.code
+                        : `PERSIST_${detail.code}`;
+                      this.recordCategoryError(
+                        "duplicate_detection",
+                        persistCode,
+                        `group ${group.groupId}: ${detail.reason}`,
+                        currentNow(),
+                      );
+                      for (const member of group.items) {
+                        await this.recordFailedAttemptMarker(
+                          member.id,
+                          FILLER_FAILURE_CLASSIFIER_TYPES.duplicate_detection,
+                          `${persistCode}: ${detail.reason}`,
+                          now,
+                        );
+                      }
+                    }
+                  }
+                  persistMsSum += Date.now() - persistStart;
+                  return persisted;
+                },
+                {
+                  minBatchSize: 1,
+                  allowPartialResults: true,
+                  smallBatchFirst: true,
+                  shouldContinue: dupShouldContinue,
+                  onSplit: (slice, splitError) => {
+                    const detail = extractGatewayErrorDetails(splitError);
+                    const splitNow = currentNow();
+                    const shrinkCause = classifyAdaptiveShrinkCause(detail);
+                    if (!batchRecordedAdaptiveTimeout && shrinkCause) {
+                      batchRecordedAdaptiveTimeout = true;
+                      this.recordBatchTimeoutShrink(
+                        "duplicate_detection",
+                        slice.length,
+                        configuredDupBatchSize,
+                        cfg,
+                        splitNow.getTime(),
+                        shrinkCause,
+                      );
+                    }
+                    this.recordCategoryError(
+                      "duplicate_detection",
+                      detail.code,
+                      `split(${slice.length}): ${detail.reason}`,
+                      splitNow,
+                    );
+                  },
+                },
+              );
+            } catch (batchError) {
+              const code = extractGatewayErrorCode(batchError);
+              if (code === "AI_BACKGROUND_QUOTA_STOPPED") {
+                throw batchError;
+              }
+              const detail = extractGatewayErrorDetails(batchError);
+              this.recordCategoryError(
+                "duplicate_detection",
+                detail.code,
+                detail.reason,
+                currentNow(),
+              );
+              batchHardInterrupted = true;
+              interrupted = true;
+              batchErrorRequests = 1;
+            }
+          } finally {
+            releaseDispatch();
+          }
+
+          if (outcome) {
+            for (const failedGroup of outcome.failedItems) {
+              const detail = extractGatewayErrorDetails(failedGroup.error);
+              for (const member of failedGroup.item.items) {
+                await this.recordFailedAttemptMarker(
+                  member.id,
+                  FILLER_FAILURE_CLASSIFIER_TYPES.duplicate_detection,
+                  `${detail.code}: ${detail.reason}`,
+                  now,
+                );
+              }
+            }
+            if (outcome.failedItems.length > 0) {
+              const sampleErr = extractGatewayErrorDetails(
+                outcome.failedItems[0]!.error,
+              );
+              this.recordCategoryError(
+                "duplicate_detection",
+                sampleErr.code,
+                `leaf_failed(${outcome.failedItems.length}): ${sampleErr.reason}`,
+                currentNow(),
+              );
+            }
+            batchFailedGroups += outcome.failedItems.length;
+          }
+
+          const batchSplits = outcome?.splits ?? 0;
+          const batchRequests = (outcome?.requests ?? 0) + batchErrorRequests;
+          processedItems += batchProcessedItems;
+          failed += batchFailedGroups;
+          splits += batchSplits;
+          requests += batchRequests;
+
+          const doneNow = currentNow();
+          this.recordTimingEvent({
+            atMs: doneNow.getTime(),
+            kind: "duplicate_detection",
+            llmBatchMs: llmMsSum || Date.now() - startedAt,
+            persistMs: persistMsSum,
+            splits: batchSplits,
+            requests: batchRequests,
+            isBatchCompletion: true,
+          });
+
+          if (
+            batchSplits === 0 &&
+            batchFailedGroups === 0 &&
+            batchProcessedItems > 0
+          ) {
+            this.recordCleanBatchSuccess(
+              "duplicate_detection",
+              configuredDupBatchSize,
+              cfg,
+              doneNow.getTime(),
+            );
+          }
+
+          if (
+            batchProcessedItems > 0 ||
+            batchFailedGroups > 0 ||
+            batchSplits > 0 ||
+            batchRequests > 0
+          ) {
+            this.recordCategoryRunStats(
+              "duplicate_detection",
+              {
+                processed: batchProcessedItems,
+                failed: batchFailedGroups,
+                splits: batchSplits,
+                requests: batchRequests,
+              },
+              doneNow,
+            );
+          }
+          if (outcome?.interrupted || batchHardInterrupted) {
+            interrupted = true;
+          }
+        },
+        dupShouldContinue,
+      );
+
+      return {
+        kind: "duplicate_detection",
+        quotaState,
+        processed: processedItems,
+        failed,
+        splits,
+        requests,
+        interrupted,
+        details: {
+          singletonsMarked,
+          groupsEvaluated: selectedGroups.length,
+          duplicatesFlagged,
+          candidateFetchMs,
+        },
+      };
+    } finally {
+      this.releaseInFlightItems("duplicate_detection", reservedIds);
+    }
   }
 
   private async runMarketContent(
@@ -3874,6 +4932,19 @@ export class AiFillerService {
 
     const dayStart = utcDayStart(now);
     const weekStart = utcWeekStart(now);
+    const allDoneKey = `${dayStart.toISOString()}:${weekStart.toISOString()}`;
+    if (this.marketAllDoneKey === allDoneKey) {
+      return {
+        kind: "market_content",
+        quotaState,
+        processed: 0,
+        failed: 0,
+        splits: 0,
+        requests: 0,
+        interrupted: false,
+        details: { briefsGenerated: 0, targetsFailed: 0, targetsSkippedCooldown: 0, allDoneCached: true },
+      };
+    }
     type MarketTarget = {
       kind: MarketContentKind;
       segment: MarketSegmentSpec;
@@ -3915,10 +4986,59 @@ export class AiFillerService {
       });
     }
 
+    // R10: Batch-check existing market briefs in 1 query instead of 16 sequential findUnique calls.
+    let existingPeriodStarts: Set<number> | null = null;
+    const canFindManyBriefs =
+      typeof (
+        this.prisma.aiBrief as unknown as { findMany?: unknown }
+      )?.findMany === "function";
+    if (canFindManyBriefs) {
+      try {
+        const existingRows = await (
+          this.prisma.aiBrief as unknown as {
+            findMany: (args: {
+              where: {
+                period: typeof MARKET_BRIEF_DB_PERIOD;
+                periodStart: { in: Date[] };
+              };
+              select: { periodStart: true };
+            }) => Promise<Array<{ periodStart: Date }>>;
+          }
+        ).findMany({
+          where: {
+            period: MARKET_BRIEF_DB_PERIOD,
+            periodStart: { in: targets.map((t) => t.dbPeriodStart) },
+          },
+          select: { periodStart: true },
+        });
+        existingPeriodStarts = new Set(
+          existingRows
+            .filter((r) => r?.periodStart instanceof Date)
+            .map((r) => r.periodStart.getTime()),
+        );
+        if (existingPeriodStarts.size >= targets.length) {
+          this.marketAllDoneKey = allDoneKey;
+          return {
+            kind: "market_content",
+            quotaState,
+            processed: 0,
+            failed: 0,
+            splits: 0,
+            requests: 0,
+            interrupted: false,
+            details: { briefsGenerated: 0, targetsFailed: 0, targetsSkippedCooldown: 0 },
+          };
+        }
+      } catch {
+        existingPeriodStarts = null;
+      }
+    }
+
     let generated = 0;
     let failed = 0;
     let requests = 0;
     let targetsSkippedCooldown = 0;
+    let existingMatchedCount = 0;
     let interrupted = false;
     let attempts = 0;
     const maxAttempts = Math.min(
@@ -3975,16 +5095,26 @@ export class AiFillerService {
           continue;
         }
 
-        const existing = await this.prisma.aiBrief.findUnique({
-          where: {
-            period_periodStart: {
-              period: target.dbPeriod,
-              periodStart: target.dbPeriodStart,
+        if (existingPeriodStarts) {
+          if (existingPeriodStarts.has(target.dbPeriodStart.getTime())) {
+            existingMatchedCount += 1;
+            continue;
+          }
+        } else {
+          const existing = await this.prisma.aiBrief.findUnique({
+            where: {
+              period_periodStart: {
+                period: target.dbPeriod,
+                periodStart: target.dbPeriodStart,
+              },
             },
-          },
-          select: { id: true },
-        });
-        if (existing) continue;
+            select: { id: true },
+          });
+          if (existing) {
+            existingMatchedCount += 1;
+            continue;
+          }
+        }
 
         const marketSampleSelect = {
           id: true,
@@ -4188,6 +5318,15 @@ export class AiFillerService {
       if (quotaStoppedError) {
         throw quotaStoppedError;
       }
+    }
+
+    if (
+      !interrupted &&
+      failed === 0 &&
+      targetsSkippedCooldown === 0 &&
+      existingMatchedCount + generated >= targets.length
+    ) {
+      this.marketAllDoneKey = allDoneKey;
     }
 
     return {

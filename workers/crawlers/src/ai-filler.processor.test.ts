@@ -218,4 +218,49 @@ describe("ai-filler worker processor", () => {
       maxBatchesPerCycle: 12,
     });
   });
+
+  it("R10: single filler cycle HTTP timeout does NOT trigger global 60s pause across sibling worker slots, while real transport errors still pause", async () => {
+    vi.stubEnv("BACKGROUND_AI_FREE_AUTOMATION_ENABLED", "true");
+    vi.stubEnv("AI_FILLER_ENABLED", "true");
+    vi.stubEnv("AI_INTERNAL_TOKEN", "secret-token");
+    vi.stubEnv("API_INTERNAL_URL", "http://api:3001");
+
+    const now = Date.parse("2026-12-30T13:00:00.000Z");
+    const timeoutErr = Object.assign(new Error("The operation was aborted due to timeout"), {
+      name: "TimeoutError",
+    });
+    const fetcher = vi
+      .fn<typeof fetch>()
+      .mockRejectedValueOnce(timeoutErr)
+      .mockResolvedValueOnce(
+        Response.json({
+          kind: "auto",
+          executedKind: "backfill",
+          quotaState: "normal",
+          processed: 14,
+          requests: 1,
+        }),
+      )
+      .mockRejectedValueOnce(new Error("connect ECONNREFUSED 127.0.0.1:3001"));
+
+    // 1. TimeoutError returns deferred without setting global pause
+    const timedOut = await processAiFiller({ fetcher, now: () => now });
+    expect(timedOut).toEqual({
+      skipped: "ai_filler_cycle_timeout",
+      deferred: true,
+    });
+    expect(aiFillerPauseState(now)).toBeNull();
+
+    // 2. Sibling worker slot immediately proceeds without waiting 60s!
+    const siblingOk = await processAiFiller({ fetcher, now: () => now });
+    expect(siblingOk).toMatchObject({ executedKind: "backfill", processed: 14 });
+
+    // 3. Genuine connection refused still sets global 60s transport pause
+    const connErr = await processAiFiller({ fetcher, now: () => now });
+    expect(connErr).toMatchObject({
+      skipped: "ai_gateway_transport_error",
+      deferred: true,
+    });
+    expect(aiFillerPauseState(now)?.reason).toBe("ai_gateway_transport_error");
+  });
 });

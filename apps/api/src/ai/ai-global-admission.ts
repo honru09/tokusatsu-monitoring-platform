@@ -36,6 +36,32 @@ export type IdleSlotBorrowBlockedReason =
   | "recent_realtime_activity"
   | "startup_idle_warmup";
 
+export type SlotUtilizationSnapshot = {
+  windowSeconds: number;
+  effectiveWindowSeconds: number;
+  inFlightSlotSeconds: number;
+  bgInFlightSlotSeconds: number;
+  availableSlotSeconds: number;
+  effectiveBgAvailableSlotSeconds: number;
+  utilizationRatio: number;
+  bgUtilizationRatio: number;
+  avgConcurrency: number;
+  avgBgConcurrency: number;
+  activeBusySeconds: number;
+  fullSaturationSeconds: number;
+  zeroActiveIdleSeconds: number;
+  zeroActiveIdleRatio: number;
+  activeCount: number;
+  activeBackgroundCount: number;
+  activeRealtimeCount: number;
+  completedRequests: number;
+  avgServiceSeconds: number | null;
+  effectiveRpm: number;
+};
+
+const SLOT_UTILIZATION_WINDOW_MS = 15 * 60_000;
+const MAX_COMPLETED_LEASE_SPANS = 5_000;
+
 export type AdmissionRedisClient = {
   eval(
     script: string,
@@ -348,6 +374,22 @@ export class GlobalAiAdmissionController {
   private lastRealtimeAtMs = 0;
   private readonly activeRealtimeLeases = new Map<string, number>();
 
+  // R10 in-flight lease & 15-minute slot-second utilization telemetry (tracked for BOTH Redis & local modes)
+  private readonly trackedActiveLeases = new Map<
+    string,
+    { priority: AdmissionPriority; acquiredAtMs: number; expiresAtMs: number }
+  >();
+  private readonly trackedDispatches: Array<{
+    at: number;
+    priority: AdmissionPriority;
+    leaseId: string;
+  }> = [];
+  private readonly completedLeaseSpans: Array<{
+    priority: AdmissionPriority;
+    startedAtMs: number;
+    endedAtMs: number;
+  }> = [];
+
   // Local fallback state (used ONLY when Redis is not configured and not required)
   private localGeneration = 0;
   private localCooldownUntilMs = 0;
@@ -485,6 +527,211 @@ export class GlobalAiAdmissionController {
       if (exp <= nowMs) this.activeRealtimeLeases.delete(id);
     }
     return this.activeRealtimeLeases.size;
+  }
+
+  private recordTrackedLeaseAcquire(
+    leaseId: string,
+    priority: AdmissionPriority,
+    nowMs: number,
+    leaseMs: number,
+  ): void {
+    this.trackedDispatches.push({ at: nowMs, priority, leaseId });
+    this.trackedActiveLeases.set(leaseId, {
+      priority,
+      acquiredAtMs: nowMs,
+      expiresAtMs: nowMs + leaseMs,
+    });
+    this.pruneTrackedTelemetry(nowMs);
+  }
+
+  private recordTrackedLeaseRenew(
+    leaseId: string,
+    nowMs: number,
+    nextLeaseMs: number,
+  ): void {
+    const entry = this.trackedActiveLeases.get(leaseId);
+    if (entry) {
+      entry.expiresAtMs = nowMs + nextLeaseMs;
+    }
+  }
+
+  private recordTrackedLeaseRelease(leaseId: string, nowMs: number): void {
+    const entry = this.trackedActiveLeases.get(leaseId);
+    if (!entry) return;
+    this.trackedActiveLeases.delete(leaseId);
+    const endedAtMs = Math.max(entry.acquiredAtMs, nowMs);
+    this.completedLeaseSpans.push({
+      priority: entry.priority,
+      startedAtMs: entry.acquiredAtMs,
+      endedAtMs,
+    });
+    this.pruneTrackedTelemetry(nowMs);
+  }
+
+  private pruneTrackedTelemetry(
+    nowMs: number,
+    utilizationWindowMs = SLOT_UTILIZATION_WINDOW_MS,
+  ): void {
+    const dispatchCutoff = nowMs - Math.max(this.windowMs, utilizationWindowMs);
+    while (
+      this.trackedDispatches.length > 0 &&
+      this.trackedDispatches[0]!.at <= dispatchCutoff
+    ) {
+      this.trackedDispatches.shift();
+    }
+    for (const [id, entry] of this.trackedActiveLeases.entries()) {
+      if (entry.expiresAtMs <= nowMs) {
+        this.trackedActiveLeases.delete(id);
+        this.completedLeaseSpans.push({
+          priority: entry.priority,
+          startedAtMs: entry.acquiredAtMs,
+          endedAtMs: Math.max(entry.acquiredAtMs, entry.expiresAtMs),
+        });
+      }
+    }
+    const spanCutoff = nowMs - utilizationWindowMs;
+    while (
+      this.completedLeaseSpans.length > 0 &&
+      this.completedLeaseSpans[0]!.endedAtMs <= spanCutoff
+    ) {
+      this.completedLeaseSpans.shift();
+    }
+    if (this.completedLeaseSpans.length > MAX_COMPLETED_LEASE_SPANS) {
+      this.completedLeaseSpans.splice(
+        0,
+        this.completedLeaseSpans.length - MAX_COMPLETED_LEASE_SPANS,
+      );
+    }
+  }
+
+  /**
+   * R10: Computes exact in-flight slot-second utilization over a rolling window
+   * (default 15 minutes) using sweep-line integration over all active and
+   * recently completed admission leases (works identically in Redis & local mode).
+   */
+  slotUtilizationSnapshot(
+    nowMs = this.now(),
+    quotaState: AdmissionQuotaState = "normal",
+    windowMs = SLOT_UTILIZATION_WINDOW_MS,
+  ): SlotUtilizationSnapshot {
+    const safeWindowMs = Math.max(1_000, Math.floor(windowMs));
+    this.pruneTrackedTelemetry(nowMs, Math.max(SLOT_UTILIZATION_WINDOW_MS, safeWindowMs));
+    const limits = this.effectiveLimits(quotaState, nowMs);
+    const windowStart = Math.max(this.createdAtMs, nowMs - safeWindowMs);
+    const effectiveWindowMs = Math.max(1_000, nowMs - windowStart);
+    const effectiveWindowSeconds = effectiveWindowMs / 1_000;
+
+    type SweepEvent = { at: number; delta: number };
+    const allEvents: SweepEvent[] = [];
+    let inFlightSlotMs = 0;
+    let bgInFlightSlotMs = 0;
+    let completedInWindow = 0;
+    let completedDurationSumMs = 0;
+
+    const addSpan = (
+      priority: AdmissionPriority,
+      startedAtMs: number,
+      endedAtMs: number,
+      completed: boolean,
+    ) => {
+      if (completed && endedAtMs >= windowStart && endedAtMs <= nowMs) {
+        completedInWindow += 1;
+        completedDurationSumMs += Math.max(0, endedAtMs - startedAtMs);
+      }
+      const clampedStart = Math.max(windowStart, startedAtMs);
+      const clampedEnd = Math.min(nowMs, endedAtMs);
+      if (clampedEnd <= clampedStart) return;
+      const dur = clampedEnd - clampedStart;
+      inFlightSlotMs += dur;
+      if (priority === "background") bgInFlightSlotMs += dur;
+      allEvents.push({ at: clampedStart, delta: 1 });
+      allEvents.push({ at: clampedEnd, delta: -1 });
+    };
+
+    for (const span of this.completedLeaseSpans) {
+      addSpan(span.priority, span.startedAtMs, span.endedAtMs, true);
+    }
+    let activeCount = 0;
+    let activeBackgroundCount = 0;
+    for (const entry of this.trackedActiveLeases.values()) {
+      if (entry.expiresAtMs <= nowMs) continue;
+      activeCount += 1;
+      if (entry.priority === "background") activeBackgroundCount += 1;
+      addSpan(entry.priority, entry.acquiredAtMs, nowMs, false);
+    }
+
+    // Sweep-line to measure exact wall-clock seconds with >=1 active lease and
+    // >=effectiveBgConcurrency active leases (full saturation).
+    allEvents.sort((a, b) => (a.at !== b.at ? a.at - b.at : a.delta - b.delta));
+    let activeBusyMs = 0;
+    let fullSaturationMs = 0;
+    let curConc = 0;
+    let prevAt = windowStart;
+    const saturationTarget = Math.max(1, limits.effectiveBgConcurrency);
+    for (const ev of allEvents) {
+      if (ev.at > prevAt) {
+        const dt = ev.at - prevAt;
+        if (curConc >= 1) activeBusyMs += dt;
+        if (curConc >= saturationTarget) fullSaturationMs += dt;
+      }
+      curConc += ev.delta;
+      prevAt = ev.at;
+    }
+
+    const inFlightSlotSeconds = inFlightSlotMs / 1_000;
+    const bgInFlightSlotSeconds = bgInFlightSlotMs / 1_000;
+    const availableSlotSeconds =
+      effectiveWindowSeconds * Math.max(1, limits.maxConcurrency);
+    const effectiveBgAvailableSlotSeconds =
+      effectiveWindowSeconds * Math.max(1, limits.effectiveBgConcurrency);
+    const zeroActiveIdleMs = Math.max(0, effectiveWindowMs - activeBusyMs);
+
+    const dispatchesInWindow = this.trackedDispatches.filter(
+      (d) => d.at >= windowStart && d.at <= nowMs,
+    ).length;
+
+    return {
+      windowSeconds: Math.round(safeWindowMs / 1_000),
+      effectiveWindowSeconds: Number(effectiveWindowSeconds.toFixed(1)),
+      inFlightSlotSeconds: Number(inFlightSlotSeconds.toFixed(2)),
+      bgInFlightSlotSeconds: Number(bgInFlightSlotSeconds.toFixed(2)),
+      availableSlotSeconds: Number(availableSlotSeconds.toFixed(2)),
+      effectiveBgAvailableSlotSeconds: Number(
+        effectiveBgAvailableSlotSeconds.toFixed(2),
+      ),
+      utilizationRatio: Number(
+        Math.min(1, inFlightSlotSeconds / Math.max(1, availableSlotSeconds)).toFixed(4),
+      ),
+      bgUtilizationRatio: Number(
+        Math.min(
+          1,
+          bgInFlightSlotSeconds / Math.max(1, effectiveBgAvailableSlotSeconds),
+        ).toFixed(4),
+      ),
+      avgConcurrency: Number(
+        (inFlightSlotSeconds / effectiveWindowSeconds).toFixed(3),
+      ),
+      avgBgConcurrency: Number(
+        (bgInFlightSlotSeconds / effectiveWindowSeconds).toFixed(3),
+      ),
+      activeBusySeconds: Number((activeBusyMs / 1_000).toFixed(2)),
+      fullSaturationSeconds: Number((fullSaturationMs / 1_000).toFixed(2)),
+      zeroActiveIdleSeconds: Number((zeroActiveIdleMs / 1_000).toFixed(2)),
+      zeroActiveIdleRatio: Number(
+        (zeroActiveIdleMs / effectiveWindowMs).toFixed(4),
+      ),
+      activeCount,
+      activeBackgroundCount,
+      activeRealtimeCount: this.activeRealtimeCount(nowMs),
+      completedRequests: completedInWindow,
+      avgServiceSeconds:
+        completedInWindow > 0
+          ? Number((completedDurationSumMs / completedInWindow / 1_000).toFixed(2))
+          : null,
+      effectiveRpm: Number(
+        ((dispatchesInWindow / effectiveWindowSeconds) * 60).toFixed(2),
+      ),
+    };
   }
 
   /**
@@ -803,6 +1050,7 @@ export class GlobalAiAdmissionController {
 
         const generation = Number(raw[1]);
         const expiresAtMs = Number(raw[2]);
+        this.recordTrackedLeaseAcquire(leaseId, params.priority, callNowMs, leaseMs);
         if (params.priority === "realtime") {
           this.activeRealtimeLeases.set(leaseId, callNowMs + leaseMs);
         }
@@ -825,8 +1073,12 @@ export class GlobalAiAdmissionController {
                 nextLeaseMs,
               );
               const ok = Number(res) === 1;
-              if (ok && params.priority === "realtime") {
-                this.activeRealtimeLeases.set(leaseId, this.now() + nextLeaseMs);
+              if (ok) {
+                const renewNow = this.now();
+                this.recordTrackedLeaseRenew(leaseId, renewNow, nextLeaseMs);
+                if (params.priority === "realtime") {
+                  this.activeRealtimeLeases.set(leaseId, renewNow + nextLeaseMs);
+                }
               }
               return ok;
             } catch {
@@ -836,9 +1088,11 @@ export class GlobalAiAdmissionController {
           release: async () => {
             if (released || !this.redis) return;
             released = true;
+            const releaseNow = this.now();
+            this.recordTrackedLeaseRelease(leaseId, releaseNow);
             if (params.priority === "realtime") {
               this.activeRealtimeLeases.delete(leaseId);
-              this.recordRealtimeActivity(this.now());
+              this.recordRealtimeActivity(releaseNow);
             }
             await this.redis
               .eval(
@@ -980,6 +1234,7 @@ export class GlobalAiAdmissionController {
     const expiresAtMs = nowMs + leaseMs;
     this.localDispatches.push({ at: nowMs, priority, leaseId });
     this.localActive.set(leaseId, { priority, expiresAtMs });
+    this.recordTrackedLeaseAcquire(leaseId, priority, nowMs, leaseMs);
     if (priority === "realtime") {
       this.activeRealtimeLeases.set(leaseId, expiresAtMs);
     }
@@ -996,8 +1251,10 @@ export class GlobalAiAdmissionController {
         if (released) return false;
         const entry = this.localActive.get(leaseId);
         if (!entry) return false;
-        const nextExp = this.now() + nextLeaseMs;
+        const renewNow = this.now();
+        const nextExp = renewNow + nextLeaseMs;
         entry.expiresAtMs = nextExp;
+        this.recordTrackedLeaseRenew(leaseId, renewNow, nextLeaseMs);
         if (priority === "realtime") {
           this.activeRealtimeLeases.set(leaseId, nextExp);
         }
@@ -1007,9 +1264,11 @@ export class GlobalAiAdmissionController {
         if (released) return;
         released = true;
         this.localActive.delete(leaseId);
+        const releaseNow = this.now();
+        this.recordTrackedLeaseRelease(leaseId, releaseNow);
         if (priority === "realtime") {
           this.activeRealtimeLeases.delete(leaseId);
-          this.recordRealtimeActivity(this.now());
+          this.recordRealtimeActivity(releaseNow);
         }
       },
     };
@@ -1020,9 +1279,13 @@ export class GlobalAiAdmissionController {
     nowMs = this.now(),
     quotaState: AdmissionQuotaState = "normal",
   ) {
+    this.pruneTrackedTelemetry(nowMs);
     const cutoff = nowMs - this.windowMs;
-    const recent = this.localDispatches.filter((d) => d.at > cutoff);
-    const active = [...this.localActive.values()].filter((e) => e.expiresAtMs > nowMs);
+    const recent = this.trackedDispatches.filter((d) => d.at > cutoff);
+    const active = [...this.trackedActiveLeases.values()].filter(
+      (e) => e.expiresAtMs > nowMs,
+    );
+    const slotUtilization15m = this.slotUtilizationSnapshot(nowMs, quotaState);
     return {
       mode: this.redis ? "redis" : this.redisRequired ? "redis_required_missing" : "local",
       recentWindowCount: recent.length,
@@ -1035,6 +1298,7 @@ export class GlobalAiAdmissionController {
       cooldownActive: this.localCooldownUntilMs > nowMs,
       cleanSuccessStreak: this.cleanSuccessStreak,
       limits: this.effectiveLimits(quotaState, nowMs),
+      slotUtilization15m,
     };
   }
 }

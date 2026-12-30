@@ -15,12 +15,16 @@ import {
   AI_BRIEF_ALLOWED_PERIODS,
   MARKET_BRIEF_DB_PERIOD,
   MARKET_CONTENT_SEGMENTS,
+  bucketMaxItemsForEnrichment,
   buildMarketBriefUpsertArgs,
   buildSimilarTitleGroups,
   buildWeightedRotationRing,
+  classifyEnrichmentSizeBucket,
+  estimateEnrichmentOutputWeight,
   fillerConfigFromEnv,
   marketBriefDbPeriodStart,
   mergeDeepAnalysisDetailsZh,
+  packEntriesByDualBudget,
   redactPublicListingText,
   sanitizeJsonValueForPrisma,
   sanitizeMarketBriefModel,
@@ -2608,5 +2612,334 @@ describe("AiFillerService", () => {
     expect(degradedStatus.adaptiveBatchSizes.backfill).toBe(10);
     expect(degradedStatus.adaptiveBatchSizes.deep_analysis).toBe(10);
     expect(degradedStatus.adaptiveBatchSizes.duplicate_detection).toBe(12);
+  });
+
+  it("R10: buckets enrichment items by size & risk (short<=16, medium<=12, long<=8, high-risk long<=6) with output weight budget, avoiding long-item timeout splits and supporting env rollback", async () => {
+    const defaults = fillerConfigFromEnv({});
+    expect(defaults).toMatchObject({
+      prefetchEnabled: true,
+      pipelineMultiKind: true,
+      sizeBucketingEnabled: true,
+      shortBatchMax: 16,
+      mediumBatchMax: 12,
+      longBatchMax: 8,
+      highRiskBatchMax: 10,
+      batchOutputWeightBudget: 10_500,
+      descMaxChars: 600,
+      dupMaxItemsPerBatch: 48,
+    });
+
+    // Unit-check bucket classification & max-item calculation
+    expect(classifyEnrichmentSizeBucket({ rawDescLen: 40, prunedDescLen: 40 })).toBe("short");
+    expect(classifyEnrichmentSizeBucket({ rawDescLen: 300, prunedDescLen: 260 })).toBe("medium");
+    expect(classifyEnrichmentSizeBucket({ rawDescLen: 900, prunedDescLen: 550 })).toBe("long");
+    expect(classifyEnrichmentSizeBucket({ rawDescLen: 5_000, prunedDescLen: 600 })).toBe("ultra_long");
+
+    expect(
+      bucketMaxItemsForEnrichment({
+        sizeBucket: "short",
+        riskTier: "normal",
+        effectiveBatchSize: 14,
+        configuredBatchSize: 14,
+        cfg: defaults,
+      }),
+    ).toBe(16);
+    expect(
+      bucketMaxItemsForEnrichment({
+        sizeBucket: "medium",
+        riskTier: "normal",
+        effectiveBatchSize: 14,
+        configuredBatchSize: 14,
+        cfg: defaults,
+      }),
+    ).toBe(12);
+    expect(
+      bucketMaxItemsForEnrichment({
+        sizeBucket: "long",
+        riskTier: "normal",
+        effectiveBatchSize: 14,
+        configuredBatchSize: 14,
+        cfg: defaults,
+      }),
+    ).toBe(8);
+    expect(
+      bucketMaxItemsForEnrichment({
+        sizeBucket: "long",
+        riskTier: "high",
+        effectiveBatchSize: 14,
+        configuredBatchSize: 14,
+        cfg: defaults,
+      }),
+    ).toBe(6);
+
+    // Pack dual budget enforces output weight ceiling (10,500)
+    const longWeight = estimateEnrichmentOutputWeight("long", "normal");
+    expect(longWeight).toBe(1_150);
+    const dualPacked = packEntriesByDualBudget(
+      Array.from({ length: 12 }, (_, i) => ({ id: i })),
+      () => ({ chars: 1_000, weight: longWeight }),
+      { maxItems: 14, maxChars: 120_000, maxWeight: 10_500 },
+    );
+    expect(dualPacked.map((b) => b.length)).toEqual([9, 3]);
+
+    // End-to-end mixed backfill cycle: 16 short + 10 long items
+    // Without size bucketing, 10 long items would mix into a 14-item batch and time out!
+    // With R10 size bucketing, short packs into 1 batch of 16 and long packs into 8 + 2 (0 splits!).
+    vi.stubEnv("AI_FILLER_BACKFILL_BATCH_SIZE", "14");
+    vi.stubEnv("AI_FILLER_MAX_BATCHES_PER_CYCLE", "6");
+    vi.stubEnv("AI_FILLER_BATCH_CONCURRENCY", "3");
+    vi.stubEnv("AI_FILLER_PREFETCH_ENABLED", "false");
+
+    const shortItems = Array.from({ length: 16 }, (_, idx) =>
+      makePublicItem({
+        id: `short-${idx + 1}`,
+        descriptionRaw: "美品です。",
+      }),
+    );
+    const longItems = Array.from({ length: 10 }, (_, idx) =>
+      makePublicItem({
+        id: `long-${idx + 1}`,
+        descriptionRaw: "仮面ライダー変身ベルト付属品多数の詳細説明です。".repeat(35),
+      }),
+    );
+
+    const prisma = createPrismaMock();
+    prisma.item.findMany
+      .mockResolvedValueOnce([...shortItems, ...longItems])
+      .mockResolvedValue([]);
+
+    const observedBatchSizes: number[] = [];
+    const productAi = {
+      execute: vi.fn(
+        async (_op: string, req: { messages: Array<{ content: string }> }) => {
+          const parsed = JSON.parse(req.messages[1]!.content) as {
+            items: Array<{ itemId: string; descriptionRaw?: string }>;
+          };
+          observedBatchSizes.push(parsed.items.length);
+          // Simulate upstream timeout ONLY if >8 long items ever land in one batch
+          const longCount = parsed.items.filter((x) =>
+            x.itemId.startsWith("long-"),
+          ).length;
+          if (longCount > 8) {
+            throw new ServiceUnavailableException({
+              code: "AI_GATEWAY_UNAVAILABLE",
+              attempts: [{ provider: "megaseek", model: "deepseek-v4.1-flash", attempt: 1, code: "TIMEOUT" }],
+            });
+          }
+          // Verify payload slimming: unknown currentClassification omitted on default unknown items
+          expect((parsed.items[0] as Record<string, unknown>).currentClassification).toBeUndefined();
+          return {
+            model: "deepseek-v4.1-flash",
+            data: {
+              items: parsed.items.map((x) => makeEnrichment(x.itemId)),
+            },
+          };
+        },
+      ),
+    };
+
+    const service = new AiFillerService(
+      prisma as never,
+      {
+        resourceStatus: vi.fn().mockResolvedValue({
+          configured: true,
+          available: true,
+          quotaState: "normal",
+        }),
+        executeJson: vi.fn(),
+      } as never,
+      productAi as never,
+    );
+
+    const t0 = new Date("2026-12-30T13:00:00.000Z");
+    const res = await service.runFillerCycle({ kind: "backfill", now: t0 });
+    expect(res).toMatchObject({
+      processed: 26,
+      failed: 0,
+      splits: 0,
+      requests: 3,
+    });
+    expect(observedBatchSizes.sort((a, b) => a - b)).toEqual([2, 8, 16]);
+
+    const status = await service.fillerStatus(t0);
+    expect(status.adaptiveBatchSizes.backfill).toBe(14);
+    expect(status.cycleTiming15m.splits15m).toBe(0);
+    expect(status.cycleTiming15m.sizeBucketStats.short.batches).toBe(1);
+    expect(status.cycleTiming15m.sizeBucketStats.long.batches).toBe(2);
+
+    // Env rollback: AI_FILLER_SIZE_BUCKETING_ENABLED=false reverts to flat 14-item packing
+    vi.stubEnv("AI_FILLER_SIZE_BUCKETING_ENABLED", "false");
+    expect(fillerConfigFromEnv().sizeBucketingEnabled).toBe(false);
+  });
+
+  it("R10: prevents duplicate item processing across concurrent cycles, pipelines multi-kind waves, prefetches next kind, bulk-inserts duplicate singletons, caps duplicate member items, and short-circuits done market_content", async () => {
+    vi.stubEnv("AI_FILLER_MAX_BATCHES_PER_CYCLE", "4");
+    vi.stubEnv("AI_FILLER_BATCH_CONCURRENCY", "3");
+    vi.stubEnv("AI_FILLER_PREFETCH_ENABLED", "true");
+    vi.stubEnv("AI_FILLER_PIPELINE_MULTI_KIND", "true");
+    vi.stubEnv("AI_FILLER_DUP_MAX_ITEMS_PER_BATCH", "6");
+
+    // 1. Concurrent cycles never process the same item twice (in-flight item reservation)
+    const prismaConcurrent = createPrismaMock();
+    let releaseFirstBatch!: () => void;
+    const firstBatchGate = new Promise<void>((resolve) => {
+      releaseFirstBatch = resolve;
+    });
+    const concurrentIdsSeen: string[] = [];
+    prismaConcurrent.item.findMany.mockImplementation(
+      async (args?: { where?: Record<string, unknown>; select?: Record<string, unknown> }) => {
+        if (args?.select && !("titleZh" in args.select)) return [];
+        const excluded = new Set<string>(
+          ((args?.where as { id?: { notIn?: string[] } } | undefined)?.id?.notIn) ?? [],
+        );
+        const pool = [
+          makePublicItem({ id: "conc-1" }),
+          makePublicItem({ id: "conc-2" }),
+        ].filter((row) => !excluded.has(row.id));
+        return pool;
+      },
+    );
+    let callIdx = 0;
+    const concurrentService = new AiFillerService(
+      prismaConcurrent as never,
+      {
+        resourceStatus: vi.fn().mockResolvedValue({
+          configured: true,
+          available: true,
+          quotaState: "normal",
+        }),
+        executeJson: vi.fn(),
+      } as never,
+      {
+        execute: vi.fn(
+          async (_op: string, req: { messages: Array<{ content: string }> }) => {
+            const parsed = JSON.parse(req.messages[1]!.content) as {
+              items: Array<{ itemId: string }>;
+            };
+            concurrentIdsSeen.push(...parsed.items.map((x) => x.itemId));
+            callIdx += 1;
+            if (callIdx === 1) await firstBatchGate;
+            return {
+              model: "deepseek-v4.1-flash",
+              data: { items: parsed.items.map((x) => makeEnrichment(x.itemId)) },
+            };
+          },
+        ),
+      } as never,
+    );
+
+    const p1 = concurrentService.runFillerCycle({ kind: "backfill" });
+    await new Promise((r) => setTimeout(r, 10));
+    // While p1 holds conc-1 and conc-2 in flight, a 2nd concurrent backfill cycle excludes them!
+    const p2 = concurrentService.runFillerCycle({ kind: "backfill" });
+    const res2 = await p2;
+    expect(res2.processed).toBe(0);
+    releaseFirstBatch();
+    const res1 = await p1;
+    expect(res1.processed).toBe(2);
+    expect(concurrentIdsSeen).toEqual(["conc-1", "conc-2"]);
+
+    // 2. Duplicate detection: bulk createMany for singletons + member-item cap (6 items/batch)
+    const prismaDup = createPrismaMock();
+    (prismaDup.itemClassification as Record<string, unknown>).createMany = vi
+      .fn()
+      .mockResolvedValue({ count: 5 });
+    const dupCandidates = [
+      // 5 singletons (distinct titles -> bulk createMany)
+      makePublicItem({ id: "s1", titleRaw: "ウルトラマン ソフビ バルタン星人" }),
+      makePublicItem({ id: "s2", titleRaw: "ゴジラ ムービーモンスター キングギドラ" }),
+      makePublicItem({ id: "s3", titleRaw: "スーパー戦隊 ロボ ゴーカイオー" }),
+      makePublicItem({ id: "s4", titleRaw: "CSM オーズドライバー コンプリートセット" }),
+      makePublicItem({ id: "s5", titleRaw: "装動 仮面ライダーガヴ アクションボディ" }),
+      // Group 1 (4 items)
+      makePublicItem({ id: "g1a", titleRaw: "S.H.Figuarts 真骨彫 仮面ライダーカブト ライダーフォーム", categoryIp: "kamen_rider" }),
+      makePublicItem({ id: "g1b", titleRaw: "美品 S.H.Figuarts 真骨彫 仮面ライダーカブト ライダーフォーム", categoryIp: "kamen_rider" }),
+      makePublicItem({ id: "g1c", titleRaw: "未開封 S.H.Figuarts 真骨彫 仮面ライダーカブト ライダーフォーム", categoryIp: "kamen_rider" }),
+      makePublicItem({ id: "g1d", titleRaw: "中古 S.H.Figuarts 真骨彫 仮面ライダーカブト ライダーフォーム", categoryIp: "kamen_rider" }),
+      // Group 2 (4 items, distinct series so it forms its own 4-item group) -> 4 + 4 = 8 > dupMaxItemsPerBatch(6), so MUST split into 2 batches!
+      makePublicItem({ id: "g2a", titleRaw: "DX ゼロワンドライバー 飛電ゼロワンドライバー プログライズキー", categoryIp: "kamen_rider" }),
+      makePublicItem({ id: "g2b", titleRaw: "美品 DX ゼロワンドライバー 飛電ゼロワンドライバー プログライズキー", categoryIp: "kamen_rider" }),
+      makePublicItem({ id: "g2c", titleRaw: "未開封 DX ゼロワンドライバー 飛電ゼロワンドライバー プログライズキー", categoryIp: "kamen_rider" }),
+      makePublicItem({ id: "g2d", titleRaw: "中古 DX ゼロワンドライバー 飛電ゼロワンドライバー プログライズキー", categoryIp: "kamen_rider" }),
+    ];
+    prismaDup.item.findMany.mockResolvedValueOnce(dupCandidates);
+    const dupGroupCounts: number[] = [];
+    const dupService = new AiFillerService(
+      prismaDup as never,
+      {
+        resourceStatus: vi.fn().mockResolvedValue({
+          configured: true,
+          available: true,
+          quotaState: "normal",
+        }),
+        executeJson: vi.fn(async (req: { messages: Array<{ content: string }> }) => {
+          const parsed = JSON.parse(req.messages[1]!.content) as {
+            groups: Array<{ groupId: string }>;
+          };
+          dupGroupCounts.push(parsed.groups.length);
+          return {
+            model: "deepseek-v4.1-flash",
+            data: {
+              groups: parsed.groups.map((g) => ({
+                groupId: g.groupId,
+                sameProduct: false,
+                confidence: 0.9,
+                canonicalTitleZh: "测试",
+                canonicalItemId: null,
+                duplicateItemIds: [],
+                reasonZh: "测试",
+              })),
+            },
+          };
+        }),
+      } as never,
+      { execute: vi.fn() } as never,
+    );
+    const dupRes = await dupService.runFillerCycle({ kind: "duplicate_detection" });
+    expect(dupRes.requests).toBe(2);
+    expect(dupGroupCounts).toEqual([1, 1]);
+    expect(
+      (prismaDup.itemClassification as Record<string, ReturnType<typeof vi.fn>>).createMany,
+    ).toHaveBeenCalledTimes(1);
+
+    // 3. Market content batch findMany + all-done cache avoids 16 repeated DB queries
+    const prismaMarket = createPrismaMock();
+    const day = new Date("2026-12-30T13:00:00.000Z");
+    const dayStart = new Date("2026-12-30T00:00:00.000Z");
+    const weekStart = new Date("2026-12-28T00:00:00.000Z");
+    const all16Starts = [
+      ...MARKET_CONTENT_SEGMENTS.map((_, idx) =>
+        marketBriefDbPeriodStart("price_guide", dayStart, idx),
+      ),
+      ...MARKET_CONTENT_SEGMENTS.map((_, idx) =>
+        marketBriefDbPeriodStart("weekly_report", weekStart, idx),
+      ),
+    ];
+    const findManyBriefs = vi.fn().mockResolvedValue(
+      all16Starts.map((periodStart) => ({ periodStart })),
+    );
+    (prismaMarket.aiBrief as Record<string, unknown>).findMany = findManyBriefs;
+    const marketService = new AiFillerService(
+      prismaMarket as never,
+      {
+        resourceStatus: vi.fn().mockResolvedValue({
+          configured: true,
+          available: true,
+          quotaState: "normal",
+        }),
+        executeJson: vi.fn(),
+      } as never,
+      { execute: vi.fn() } as never,
+    );
+    await marketService.runFillerCycle({ kind: "market_content", now: day });
+    expect(findManyBriefs).toHaveBeenCalledTimes(1);
+    expect(prismaMarket.aiBrief.findUnique).not.toHaveBeenCalled();
+    // Second call on same UTC day hits allDoneCached with 0 additional DB queries!
+    const cachedMarket = await marketService.runFillerCycle({
+      kind: "market_content",
+      now: day,
+    });
+    expect(findManyBriefs).toHaveBeenCalledTimes(1);
+    expect(cachedMarket.details).toMatchObject({ allDoneCached: true });
   });
 });
