@@ -4570,7 +4570,7 @@ describe("AiFillerService", () => {
       deepShortCapBoostItems: 2,
     });
 
-    // Safety guardrail: recent 429 blocks adaptive boost while keeping alert=true
+    // R21: a single recent 429 no longer blocks; two or more still block.
     const blockedBy429 = evaluateSustainedThroughputGuard({
       enabled: true,
       nowMs: tBase + 1_860_000,
@@ -4582,7 +4582,7 @@ describe("AiFillerService", () => {
       avgTokPerReq60m: 12_000,
       splitRate60m: 0.02,
       successRate: 0.999,
-      recent429Count: 1,
+      recent429Count: 2,
       hasPendingWork: true,
       minRatePerDay: 55_000_000,
       minUtilRatio: 0.78,

@@ -73,6 +73,7 @@ export type AiOpsSwitches = {
   concurrencyCapCleanProbeMs: number;
   tpmPacingEnabled: boolean;
   tpmPacingBudgetPerMin: number;
+  tpmBudgetProbeUpEnabled: boolean;
   deadlineBudgetSplitEnabled: boolean;
   globalAdmissionRedisRequired: boolean;
   fieldAdoption: AiFieldAdoptionMap;
@@ -324,6 +325,13 @@ export function readAiOpsSwitches(
   // R13 deadline budget split: separates queue wait budget from execution budget
   // and refreshes execution deadline on upstream dispatch. Roll back via
   // AI_DEADLINE_BUDGET_SPLIT_ENABLED=false.
+  // R21 learned TPM budget probe-up: clean windows slowly raise the learned
+  // budget toward the env ceiling; roll back via AI_TPM_BUDGET_PROBE_UP_ENABLED=false.
+  const tpmBudgetProbeUpEnabled = parseBoolEnv(
+    env,
+    "AI_TPM_BUDGET_PROBE_UP_ENABLED",
+    true,
+  );
   const deadlineBudgetSplitEnabled = parseBoolEnv(
     env,
     "AI_DEADLINE_BUDGET_SPLIT_ENABLED",
@@ -362,6 +370,7 @@ export function readAiOpsSwitches(
     concurrencyCapCleanProbeMs,
     tpmPacingEnabled,
     tpmPacingBudgetPerMin,
+    tpmBudgetProbeUpEnabled,
     deadlineBudgetSplitEnabled,
     globalAdmissionRedisRequired,
     fieldAdoption: resolveFieldAdoptionSwitches(env),
