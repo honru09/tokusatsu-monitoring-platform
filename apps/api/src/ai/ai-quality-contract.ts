@@ -311,7 +311,6 @@ export function verifyBatchQualityContract(params: {
   const itemsById = new Map<string, ItemQualityAudit>();
   const expectedIds = params.inputs.map((item) => item.id);
   const expectedSet = new Set(expectedIds);
-  const inputById = new Map(params.inputs.map((item) => [item.id, item]));
   const normalizedSourceById = new Map(
     params.inputs.map((item) => [
       item.id,

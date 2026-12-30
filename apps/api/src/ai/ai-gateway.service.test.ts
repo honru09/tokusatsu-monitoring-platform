@@ -1,3 +1,4 @@
+import { ServiceUnavailableException } from "@nestjs/common";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PrismaService } from "../prisma.service.js";
 import {
@@ -5,6 +6,7 @@ import {
   GatewayTokenBucket,
   httpRetryDelayMs,
   modelTimeoutForTask,
+  resolveGatewayDeadlineBudget,
   resolveModelTimeoutMs,
   resolveRequestPriority,
 } from "./ai-gateway.service.js";
@@ -166,6 +168,17 @@ function clearProviderEnvironment() {
     "AI_GLOBAL_ADMISSION_REDIS_REQUIRED",
     "AI_ADMISSION_CLEAN_WINDOW_MS",
     "AI_ADMISSION_CLEAN_SUCCESSES_PER_STEP",
+    "AI_DEADLINE_BUDGET_SPLIT_ENABLED",
+    "AI_GATEWAY_QUEUE_BUDGET_MS",
+    "AI_GATEWAY_REALTIME_QUEUE_BUDGET_MS",
+    "AI_GATEWAY_EXECUTION_HEADROOM_MS",
+    "AI_GATEWAY_TOTAL_DEADLINE_CEILING_MS",
+    "AI_429_STEPPED_RECOVERY_ENABLED",
+    "AI_IDLE_SLOT_BORROW_429_SHORT_COOLDOWN_MS",
+    "AI_IDLE_SLOT_BORROW_429_PROBE_CLEAN_STREAK",
+    "AI_IDLE_SLOT_BORROW_429_FULL_CLEAN_STREAK",
+    "AI_IDLE_SLOT_BORROW_429_PROBE_BG_RPM",
+    "AI_IDLE_SLOT_BORROW_429_PROBE_MIN_SPACING_MS",
   ])
     delete process.env[name];
 }
@@ -1701,5 +1714,152 @@ describe("AI task timeout budgets", () => {
     expect(res.timing).toBeDefined();
     expect(res.timing!.admissionWaitMs).toBeGreaterThanOrEqual(0);
     expect(res.timing!.upstreamMs).toBeGreaterThanOrEqual(0);
+  });
+
+  it("R13: splits queue wait budget from execution budget, refreshes execution deadline on dispatch so queue wait never starves execution, and exposes deadlineBudget/rateLimitRecovery in resourceStatus()", async () => {
+    const bgBudget = resolveGatewayDeadlineBudget({
+      task: "classification",
+      priority: "background",
+      gatewayDeadlineMs: 240_000,
+      timeoutMs: 150_000,
+      estimatedExecutionMs: 130_000,
+      env: {
+        AI_DEADLINE_BUDGET_SPLIT_ENABLED: "true",
+        AI_GATEWAY_QUEUE_BUDGET_MS: "90000",
+        AI_GATEWAY_EXECUTION_HEADROOM_MS: "15000",
+        AI_GATEWAY_TOTAL_DEADLINE_CEILING_MS: "330000",
+      },
+    });
+    expect(bgBudget).toMatchObject({
+      splitEnabled: true,
+      queueWaitBudgetMs: 90_000,
+      executionBudgetMs: 175_500,
+      executionHeadroomMs: 15_000,
+      totalBudgetMs: 280_500,
+    });
+
+    const legacyBudget = resolveGatewayDeadlineBudget({
+      task: "classification",
+      priority: "background",
+      gatewayDeadlineMs: 240_000,
+      timeoutMs: 150_000,
+      env: { AI_DEADLINE_BUDGET_SPLIT_ENABLED: "false" },
+    });
+    expect(legacyBudget).toMatchObject({
+      splitEnabled: false,
+      queueWaitBudgetMs: 240_000,
+      executionBudgetMs: 150_000,
+      totalBudgetMs: 240_000,
+    });
+
+    vi.useFakeTimers();
+    const startMs = Date.UTC(2026, 11, 31, 3, 0, 0);
+    vi.setSystemTime(startMs);
+    configure(megaseekCase, "free");
+    process.env.AI_DEADLINE_BUDGET_SPLIT_ENABLED = "true";
+    process.env.AI_GATEWAY_QUEUE_BUDGET_MS = "90000";
+    process.env.AI_GATEWAY_TOTAL_DEADLINE_CEILING_MS = "330000";
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string, init?: { signal?: AbortSignal }) => {
+        return new Promise<Response>((resolve, reject) => {
+          const timer = setTimeout(() => {
+            resolve(
+              Response.json(
+                {
+                  model: MEGASEEK_MODEL,
+                  choices: [
+                    {
+                      finish_reason: "stop",
+                      message: { content: JSON.stringify({ titleZh: "长尾成功" }) },
+                    },
+                  ],
+                  usage: { prompt_tokens: 4_500, completion_tokens: 6_200, total_tokens: 10_700 },
+                },
+                { status: 200 },
+              ),
+            );
+          }, 140_000);
+          init?.signal?.addEventListener("abort", () => {
+            clearTimeout(timer);
+            const err = new Error("Aborted");
+            err.name = "AbortError";
+            reject(err);
+          });
+        });
+      }),
+    );
+
+    const { gateway } = service();
+    await gateway.globalAdmission.setCooldown(startMs + 70_000);
+
+    const execPromise = gateway.executeJson({
+      ...request("r13-split-budget"),
+      task: "classification",
+      priority: "background",
+      timeoutMs: 150_000,
+    });
+    await vi.advanceTimersByTimeAsync(70_000 + 140_000 + 500);
+    const result = await execPromise;
+    expect(result.data).toEqual({ titleZh: "长尾成功" });
+    expect(result.timing).toMatchObject({
+      queueWaitBudgetMs: 90_000,
+      executionBudgetMs: 150_000,
+      executionDeadlineRefreshed: true,
+    });
+    expect(result.timing!.admissionWaitMs).toBeGreaterThanOrEqual(70_000);
+    expect(result.timing!.upstreamMs).toBeGreaterThanOrEqual(140_000);
+
+    const status = await gateway.resourceStatus();
+    expect(status.provider).toBe("megaseek");
+    if (status.provider === "megaseek") {
+      expect(status.deadlineBudget).toMatchObject({
+        splitEnabled: true,
+        samples15m: 1,
+        refreshedExecutionDeadlines15m: 1,
+        queueDeadlineTimeouts15m: 0,
+        executionDeadlineTimeouts15m: 0,
+      });
+      expect(status.rateLimitRecovery).toMatchObject({
+        enabled: true,
+        stage: "normal",
+      });
+    }
+  });
+
+  it("R13: fails fast with [QUEUE_WAIT_DEADLINE] before upstream dispatch when queue wait exceeds queueBudgetMs (zero billed fetch)", async () => {
+    vi.useFakeTimers();
+    const startMs = Date.UTC(2026, 11, 31, 4, 0, 0);
+    vi.setSystemTime(startMs);
+    configure(megaseekCase, "free");
+    process.env.AI_DEADLINE_BUDGET_SPLIT_ENABLED = "true";
+    process.env.AI_GATEWAY_QUEUE_BUDGET_MS = "10000";
+
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const { gateway } = service();
+    await gateway.globalAdmission.setCooldown(startMs + 45_000);
+
+    const errPromise = gateway
+      .executeJson({
+        ...request("r13-queue-timeout"),
+        task: "classification",
+        priority: "background",
+        queueBudgetMs: 10_000,
+        timeoutMs: 120_000,
+      })
+      .catch((err: unknown) => err);
+    await vi.advanceTimersByTimeAsync(11_000);
+    const err = await errPromise;
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(err).toBeInstanceOf(ServiceUnavailableException);
+    const body = (err as ServiceUnavailableException).getResponse() as {
+      code?: string;
+      attempts?: Array<{ code?: string; message?: string }>;
+    };
+    expect(body.code).toBe("AI_GATEWAY_DEADLINE_EXCEEDED");
+    expect(body.attempts?.[0]?.message).toContain("[QUEUE_WAIT_DEADLINE]");
+    expect(gateway.deadlineBudgetSnapshot(Date.now()).queueDeadlineTimeouts15m).toBe(1);
   });
 });
