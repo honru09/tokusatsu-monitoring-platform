@@ -18,6 +18,7 @@ import {
   MEGASEEK_RPM_LIMIT,
   ZHIPU_MAX_IMAGES_PER_REQUEST,
   extendedAiScopesEnabled,
+  megaseekBackgroundRpmLimit,
   type AiDataClass,
   type AiTask,
 } from "./ai-config.js";
@@ -58,7 +59,7 @@ export function megaseekResourcePolicy() {
     hardRpmLimit: MEGASEEK_HARD_RPM_LIMIT,
     rpmLimit: MEGASEEK_RPM_LIMIT,
     idleTotalRpmLimit: MEGASEEK_IDLE_TOTAL_RPM_LIMIT,
-    backgroundRpmLimit: MEGASEEK_BACKGROUND_RPM_LIMIT,
+    backgroundRpmLimit: megaseekBackgroundRpmLimit(),
     degradedBackgroundRpmLimit: MEGASEEK_DEGRADED_BACKGROUND_RPM_LIMIT,
     maxConcurrency: MEGASEEK_MAX_CONCURRENCY,
     backgroundMaxConcurrency: readAiOpsSwitches().backgroundMaxConcurrency,

@@ -15,12 +15,26 @@ import {
   MEGASEEK_BACKGROUND_MAX_CONCURRENCY,
   MEGASEEK_BACKGROUND_RPM_LIMIT,
   MEGASEEK_HARD_RPM_LIMIT,
+  MEGASEEK_IDLE_SLOT_BORROW_429_COOLDOWN_MS,
+  MEGASEEK_IDLE_SLOT_BORROW_IDLE_MS,
   MEGASEEK_MAX_CONCURRENCY,
   MEGASEEK_RPM_LIMIT,
 } from "./ai-config.js";
 
 export type AdmissionPriority = "realtime" | "high" | "background";
 export type AdmissionQuotaState = "normal" | "degraded" | "stopped";
+export type IdleSlotBorrowBlockedReason =
+  | "disabled"
+  | "quota_not_normal"
+  | "recovery_ramp_active"
+  | "cooldown_active"
+  | "rate_backoff_active"
+  | "recent_rate_limit_429"
+  | "base_concurrency_below_2"
+  | "no_spare_slot"
+  | "realtime_in_flight"
+  | "recent_realtime_activity"
+  | "startup_idle_warmup";
 
 export type AdmissionRedisClient = {
   eval(
@@ -71,6 +85,9 @@ export type GlobalAdmissionConfig = {
   maxConcurrency?: number;
   backgroundMaxConcurrency?: number;
   degradedBackgroundMaxConcurrency?: number;
+  idleSlotBorrowEnabled?: boolean;
+  idleSlotBorrowIdleMs?: number;
+  idleSlotBorrow429CooldownMs?: number;
   windowMs?: number;
   leaseMs?: number;
   cleanWindowMs?: number;
@@ -127,6 +144,7 @@ local bgMaxConc = tonumber(ARGV[8])
 local leaseMs = tonumber(ARGV[9])
 local minSpacingMs = tonumber(ARGV[10])
 local quotaState = ARGV[11]
+local baseBgMaxConc = tonumber(ARGV[12]) or bgMaxConc
 
 -- Prune expired rolling window dispatches and stale leases
 local cutoff = nowMs - windowMs
@@ -154,7 +172,11 @@ end
 
 if priority == 'background' then
   local activeBgCount = redis.call('ZCARD', activeBgKey)
-  if activeBgCount >= bgMaxConc then
+  local effectiveBgLimit = bgMaxConc
+  if activeCount > activeBgCount then
+    effectiveBgLimit = math.min(bgMaxConc, baseBgMaxConc)
+  end
+  if activeBgCount >= effectiveBgLimit then
     local oldestBg = redis.call('ZRANGE', activeBgKey, 0, 0, 'WITHSCORES')
     local wait = 250
     if oldestBg[2] then wait = math.max(50, math.min(5000, tonumber(oldestBg[2]) - nowMs)) end
@@ -295,11 +317,14 @@ export class GlobalAiAdmissionController {
   private readonly accountKey: string;
   private readonly hardRpmLimit: number;
   private readonly baseTotalRpmLimit: number;
-  private readonly baseBackgroundRpmLimit: number;
+  private baseBackgroundRpmLimit: number;
   private readonly degradedBackgroundRpmLimit: number;
   private readonly maxConcurrency: number;
   private backgroundMaxConcurrency: number;
   private readonly degradedBackgroundMaxConcurrency: number;
+  private idleSlotBorrowEnabled: boolean;
+  private readonly idleSlotBorrowIdleMs: number;
+  private readonly idleSlotBorrow429CooldownMs: number;
   private readonly windowMs: number;
   private readonly leaseMs: number;
   private readonly cleanWindowMs: number;
@@ -307,6 +332,7 @@ export class GlobalAiAdmissionController {
   private readonly idleCleanWindowMs: number;
   private readonly prefix: string;
   private readonly now: () => number;
+  private readonly createdAtMs: number;
   private redis?: AdmissionRedisClient;
   private redisRequired: boolean;
 
@@ -316,6 +342,11 @@ export class GlobalAiAdmissionController {
   private cleanSuccessStreak = 0;
   private lastRateLimitAtMs = 0;
   private lastRecoveryStepAtMs = 0;
+  private readonly recentRateLimit429Timestamps: number[] = [];
+
+  // R9 idle slot borrowing realtime activity tracking (local + Redis-backed leases)
+  private lastRealtimeAtMs = 0;
+  private readonly activeRealtimeLeases = new Map<string, number>();
 
   // Local fallback state (used ONLY when Redis is not configured and not required)
   private localGeneration = 0;
@@ -355,6 +386,18 @@ export class GlobalAiAdmissionController {
       1,
       Math.min(this.backgroundMaxConcurrency, Math.floor(config.degradedBackgroundMaxConcurrency ?? 1)),
     );
+    this.idleSlotBorrowEnabled = config.idleSlotBorrowEnabled ?? true;
+    this.idleSlotBorrowIdleMs = Math.max(
+      5_000,
+      Math.min(600_000, Math.floor(config.idleSlotBorrowIdleMs ?? MEGASEEK_IDLE_SLOT_BORROW_IDLE_MS)),
+    );
+    this.idleSlotBorrow429CooldownMs = Math.max(
+      60_000,
+      Math.min(
+        3_600_000,
+        Math.floor(config.idleSlotBorrow429CooldownMs ?? MEGASEEK_IDLE_SLOT_BORROW_429_COOLDOWN_MS),
+      ),
+    );
     this.windowMs = Math.max(1_000, Math.floor(config.windowMs ?? 60_000));
     this.leaseMs = Math.max(5_000, Math.floor(config.leaseMs ?? 65_000));
     this.cleanWindowMs = Math.max(
@@ -374,6 +417,7 @@ export class GlobalAiAdmissionController {
     );
     this.prefix = config.prefix ?? `tokusatsu:ai-admission:v1:${this.accountKey}`;
     this.now = config.now ?? Date.now;
+    this.createdAtMs = this.now();
     this.redis = config.redis;
     this.redisRequired = config.redisRequired ?? Boolean(config.redis);
   }
@@ -388,6 +432,59 @@ export class GlobalAiAdmissionController {
       1,
       Math.min(Math.max(1, this.maxConcurrency - 1), Math.floor(limit)),
     );
+  }
+
+  setBackgroundRpmLimit(limit: number): void {
+    const ceiling = Math.max(1, Math.min(this.baseTotalRpmLimit, this.hardRpmLimit - 1));
+    this.baseBackgroundRpmLimit = Math.max(1, Math.min(ceiling, Math.floor(limit)));
+  }
+
+  setIdleSlotBorrowEnabled(enabled: boolean): void {
+    this.idleSlotBorrowEnabled = enabled;
+  }
+
+  /**
+   * Immediately records realtime traffic arrival/completion so idle slot
+   * borrowing drops effectiveBgConcurrency back to 2 without killing in-flight
+   * background requests.
+   */
+  recordRealtimeActivity(nowMs = this.now()): void {
+    if (nowMs > this.lastRealtimeAtMs) {
+      this.lastRealtimeAtMs = nowMs;
+    }
+  }
+
+  /**
+   * Syncs a recent rate-limit 429 timestamp discovered in persistent storage
+   * (e.g. after API restart) so idle slot borrowing still respects the 15m guard.
+   */
+  syncExternalRateLimitAt(atMs: number, nowMs = this.now()): void {
+    if (!Number.isFinite(atMs) || atMs <= 0) return;
+    if (nowMs - atMs >= this.idleSlotBorrow429CooldownMs) return;
+    if (atMs > this.lastRateLimitAtMs) {
+      this.lastRateLimitAtMs = atMs;
+    }
+  }
+
+  recentRateLimitCount(
+    nowMs = this.now(),
+    windowMs = this.idleSlotBorrow429CooldownMs,
+  ): number {
+    const cutoff = nowMs - Math.max(1_000, windowMs);
+    while (
+      this.recentRateLimit429Timestamps.length > 0 &&
+      this.recentRateLimit429Timestamps[0]! <= cutoff
+    ) {
+      this.recentRateLimit429Timestamps.shift();
+    }
+    return this.recentRateLimit429Timestamps.length;
+  }
+
+  private activeRealtimeCount(nowMs: number): number {
+    for (const [id, exp] of this.activeRealtimeLeases.entries()) {
+      if (exp <= nowMs) this.activeRealtimeLeases.delete(id);
+    }
+    return this.activeRealtimeLeases.size;
   }
 
   /**
@@ -414,6 +511,8 @@ export class GlobalAiAdmissionController {
     }
     this.cleanSuccessStreak = 0;
     this.lastRateLimitAtMs = nowMs;
+    this.recentRateLimit429Timestamps.push(nowMs);
+    this.recentRateLimitCount(nowMs);
     this.lastRecoveryStepAtMs = Math.max(nowMs, params.cooldownUntilMs);
     await this.setCooldown(params.cooldownUntilMs);
   }
@@ -576,12 +675,55 @@ export class GlobalAiAdmissionController {
       Math.max(1, this.maxConcurrency - 1),
       rawBgConc,
     );
+
+    const activeRealtime = this.activeRealtimeCount(nowMs);
+    const realtimeAnchorMs = Math.max(this.createdAtMs, this.lastRealtimeAtMs);
+    const msSinceRealtimeOrStart = Math.max(0, nowMs - realtimeAnchorMs);
+    const hasRecentRateLimit429 =
+      this.lastRateLimitAtMs > 0 &&
+      nowMs - this.lastRateLimitAtMs < this.idleSlotBorrow429CooldownMs;
+
+    let borrowBlockedReason: IdleSlotBorrowBlockedReason | null = null;
+    if (!this.idleSlotBorrowEnabled) {
+      borrowBlockedReason = "disabled";
+    } else if (quotaState !== "normal") {
+      borrowBlockedReason = "quota_not_normal";
+    } else if (ramp < 1) {
+      borrowBlockedReason = "recovery_ramp_active";
+    } else if (this.localCooldownUntilMs > nowMs) {
+      borrowBlockedReason = "cooldown_active";
+    } else if (this.rateMultiplier < 1 || this.backgroundSlotPenalty > 0) {
+      borrowBlockedReason = "rate_backoff_active";
+    } else if (hasRecentRateLimit429) {
+      borrowBlockedReason = "recent_rate_limit_429";
+    } else if (backgroundMaxConcurrency < 2) {
+      borrowBlockedReason = "base_concurrency_below_2";
+    } else if (backgroundMaxConcurrency >= this.maxConcurrency) {
+      borrowBlockedReason = "no_spare_slot";
+    } else if (activeRealtime > 0) {
+      borrowBlockedReason = "realtime_in_flight";
+    } else if (msSinceRealtimeOrStart < this.idleSlotBorrowIdleMs) {
+      borrowBlockedReason =
+        this.lastRealtimeAtMs > 0
+          ? "recent_realtime_activity"
+          : "startup_idle_warmup";
+    }
+
+    const borrowedSlot = borrowBlockedReason === null;
+    const effectiveBgConcurrency = borrowedSlot
+      ? Math.min(this.maxConcurrency, backgroundMaxConcurrency + 1)
+      : backgroundMaxConcurrency;
+
     return {
       hardRpmLimit: this.hardRpmLimit,
       totalRpmLimit: totalRpm,
       backgroundRpmLimit: backgroundRpm,
       maxConcurrency: this.maxConcurrency,
       backgroundMaxConcurrency,
+      effectiveBgConcurrency,
+      borrowedSlot,
+      idleSlotBorrowEnabled: this.idleSlotBorrowEnabled,
+      borrowBlockedReason,
       backgroundSlotPenalty: this.backgroundSlotPenalty,
       rateMultiplier: this.rateMultiplier,
       recoveryRampRatio: ramp,
@@ -610,9 +752,16 @@ export class GlobalAiAdmissionController {
     const leaseId = `${params.priority}:${randomUUID()}`;
     const leaseMs = Math.max(5_000, Math.floor(params.leaseMs ?? this.leaseMs));
     const minSpacingMs = Math.max(0, Math.floor(params.minSpacingMs ?? 0));
+    const callNowMs = this.now();
+
+    // Realtime arrival immediately revokes idle slot borrowing (without killing
+    // in-flight background requests).
+    if (params.priority === "realtime") {
+      this.recordRealtimeActivity(callNowMs);
+    }
 
     if (this.redis) {
-      const limits = this.effectiveLimits(quotaState, this.now());
+      const limits = this.effectiveLimits(quotaState, callNowMs);
       try {
         const raw = (await this.redis.eval(
           REDIS_ADMIT_LUA,
@@ -631,14 +780,15 @@ export class GlobalAiAdmissionController {
           limits.totalRpmLimit,
           limits.backgroundRpmLimit,
           limits.maxConcurrency,
-          limits.backgroundMaxConcurrency,
+          limits.effectiveBgConcurrency,
           leaseMs,
           minSpacingMs,
           quotaState,
+          limits.backgroundMaxConcurrency,
         )) as [number, string | number, number, number];
 
         const granted = Number(raw[0]) === 1;
-        const serverNowMs = Number(raw[3] ?? this.now());
+        const serverNowMs = Number(raw[3] ?? callNowMs);
         if (!granted) {
           return {
             granted: false,
@@ -653,6 +803,9 @@ export class GlobalAiAdmissionController {
 
         const generation = Number(raw[1]);
         const expiresAtMs = Number(raw[2]);
+        if (params.priority === "realtime") {
+          this.activeRealtimeLeases.set(leaseId, callNowMs + leaseMs);
+        }
         let released = false;
         const lease: GlobalAdmissionLease = {
           leaseId,
@@ -671,7 +824,11 @@ export class GlobalAiAdmissionController {
                 leaseId,
                 nextLeaseMs,
               );
-              return Number(res) === 1;
+              const ok = Number(res) === 1;
+              if (ok && params.priority === "realtime") {
+                this.activeRealtimeLeases.set(leaseId, this.now() + nextLeaseMs);
+              }
+              return ok;
             } catch {
               return false;
             }
@@ -679,6 +836,10 @@ export class GlobalAiAdmissionController {
           release: async () => {
             if (released || !this.redis) return;
             released = true;
+            if (params.priority === "realtime") {
+              this.activeRealtimeLeases.delete(leaseId);
+              this.recordRealtimeActivity(this.now());
+            }
             await this.redis
               .eval(
                 REDIS_RELEASE_LUA,
@@ -755,7 +916,11 @@ export class GlobalAiAdmissionController {
     }
     if (priority === "background") {
       const activeBg = [...this.localActive.values()].filter((e) => e.priority === "background");
-      if (activeBg.length >= limits.backgroundMaxConcurrency) {
+      const hasNonBgActive = this.localActive.size > activeBg.length;
+      const effectiveBgLimit = hasNonBgActive
+        ? Math.min(limits.effectiveBgConcurrency, limits.backgroundMaxConcurrency)
+        : limits.effectiveBgConcurrency;
+      if (activeBg.length >= effectiveBgLimit) {
         const soonest = Math.min(...activeBg.map((e) => e.expiresAtMs));
         return {
           granted: false,
@@ -815,6 +980,9 @@ export class GlobalAiAdmissionController {
     const expiresAtMs = nowMs + leaseMs;
     this.localDispatches.push({ at: nowMs, priority, leaseId });
     this.localActive.set(leaseId, { priority, expiresAtMs });
+    if (priority === "realtime") {
+      this.activeRealtimeLeases.set(leaseId, expiresAtMs);
+    }
     this.localLastDispatchMs = nowMs;
 
     let released = false;
@@ -828,19 +996,30 @@ export class GlobalAiAdmissionController {
         if (released) return false;
         const entry = this.localActive.get(leaseId);
         if (!entry) return false;
-        entry.expiresAtMs = this.now() + nextLeaseMs;
+        const nextExp = this.now() + nextLeaseMs;
+        entry.expiresAtMs = nextExp;
+        if (priority === "realtime") {
+          this.activeRealtimeLeases.set(leaseId, nextExp);
+        }
         return true;
       },
       release: async () => {
         if (released) return;
         released = true;
         this.localActive.delete(leaseId);
+        if (priority === "realtime") {
+          this.activeRealtimeLeases.delete(leaseId);
+          this.recordRealtimeActivity(this.now());
+        }
       },
     };
     return { granted: true, lease, serverNowMs: nowMs };
   }
 
-  localDiagnostics(nowMs = this.now()) {
+  localDiagnostics(
+    nowMs = this.now(),
+    quotaState: AdmissionQuotaState = "normal",
+  ) {
     const cutoff = nowMs - this.windowMs;
     const recent = this.localDispatches.filter((d) => d.at > cutoff);
     const active = [...this.localActive.values()].filter((e) => e.expiresAtMs > nowMs);
@@ -850,9 +1029,12 @@ export class GlobalAiAdmissionController {
       recentBackgroundCount: recent.filter((d) => d.priority === "background").length,
       activeCount: active.length,
       activeBackgroundCount: active.filter((e) => e.priority === "background").length,
+      activeRealtimeCount: this.activeRealtimeCount(nowMs),
+      lastRealtimeAtMs: this.lastRealtimeAtMs > 0 ? this.lastRealtimeAtMs : null,
+      lastRateLimitAtMs: this.lastRateLimitAtMs > 0 ? this.lastRateLimitAtMs : null,
       cooldownActive: this.localCooldownUntilMs > nowMs,
       cleanSuccessStreak: this.cleanSuccessStreak,
-      limits: this.effectiveLimits("normal", nowMs),
+      limits: this.effectiveLimits(quotaState, nowMs),
     };
   }
 }

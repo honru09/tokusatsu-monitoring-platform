@@ -258,4 +258,51 @@ describe("AiController internal endpoints", () => {
       version: 1,
     });
   });
+
+  it("R9: fillerStatus endpoint surfaces effectiveBgConcurrency, borrowedSlot, and recentHourSettledRatePerDay", async () => {
+    const gateway = {
+      resourceStatus: vi.fn().mockResolvedValue({
+        quotaState: "normal",
+        todayTokens: 30_000_000,
+        dailyTokenLimit: 100_000_000,
+        projectedDailyTokens: 65_000_000,
+        recentHourSettledTokens: 2_700_000,
+        recentHourSettledRatePerDay: 64_800_000,
+        effectiveBgConcurrency: 3,
+        borrowedSlot: true,
+        borrowBlockedReason: null,
+        tokenBucket: { effectiveBackgroundRpm: 8 },
+      }),
+    };
+    const filler = {
+      fillerStatus: vi.fn().mockResolvedValue({
+        effectiveBgConcurrency: 3,
+        borrowedSlot: true,
+        borrowBlockedReason: null,
+        recentHourSettledTokens: 2_500_000,
+        settledRatePerDay: 60_000_000,
+      }),
+    };
+    const controller = new AiController(
+      {} as never,
+      gateway as never,
+      {} as never,
+      filler as never,
+    );
+
+    const out = await controller.fillerStatus();
+    expect(out).toMatchObject({
+      quotaState: "normal",
+      effectiveBgConcurrency: 3,
+      borrowedSlot: true,
+      borrowBlockedReason: null,
+      recentHourSettledTokens: 2_700_000,
+      recentHourSettledRatePerDay: 64_800_000,
+      filler: expect.objectContaining({
+        effectiveBgConcurrency: 3,
+        borrowedSlot: true,
+        settledRatePerDay: 60_000_000,
+      }),
+    });
+  });
 });

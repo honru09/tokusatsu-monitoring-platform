@@ -132,13 +132,13 @@ services:
       - key: AI_FILLER_MARKET_CONTENT_ENABLED
         value: "true"
       - key: AI_FILLER_BACKFILL_BATCH_SIZE
-        value: "10"
+        value: "14"
       - key: AI_FILLER_DEEP_ANALYSIS_BATCH_SIZE
-        value: "10"
+        value: "14"
       - key: AI_FILLER_DUPLICATE_GROUP_BATCH_SIZE
-        value: "12"
+        value: "16"
       - key: AI_FILLER_ADAPTIVE_HEALTHY_FLOOR
-        value: "8"
+        value: "10"
       - key: AI_FILLER_ADAPTIVE_DEGRADED_FLOOR
         value: "4"
       - key: AI_FILLER_MARKET_SEGMENTS_PER_CYCLE
@@ -146,9 +146,9 @@ services:
       - key: AI_FILLER_BATCH_CHAR_BUDGET
         value: "120000"
       - key: AI_FILLER_MAX_BATCHES_PER_CYCLE
-        value: "4"
+        value: "6"
       - key: AI_FILLER_BATCH_CONCURRENCY
-        value: "2"
+        value: "3"
       - key: AI_FILLER_CYCLE_TIME_BUDGET_MS
         value: "180000"
       - key: AI_FILLER_FAILURE_COOLDOWN_MS
@@ -157,6 +157,14 @@ services:
         value: "900000"
       - key: BACKGROUND_AI_MAX_CONCURRENCY
         value: "2"
+      - key: AI_IDLE_SLOT_BORROW_ENABLED
+        value: "true"
+      - key: AI_IDLE_SLOT_BORROW_IDLE_MS
+        value: "60000"
+      - key: AI_IDLE_SLOT_BORROW_429_COOLDOWN_MS
+        value: "900000"
+      - key: AI_BACKGROUND_RPM_LIMIT
+        value: "8"
       - key: AI_CHAT_PLANNER_ENABLED
         value: "false"
       # The API uses the same refresh/stale contract as the worker when
@@ -298,11 +306,11 @@ services:
       - key: AI_FILLER_IDLE_BACKOFF_MS
         value: "60000"
       - key: AI_FILLER_MAX_BATCHES_PER_CYCLE
-        value: "4"
+        value: "6"
       - key: AI_FILLER_RPM
         value: "9"
       - key: AI_FILLER_CONCURRENCY
-        value: "2"
+        value: "3"
       - key: BACKGROUND_AI_MAX_CONCURRENCY
         value: "2"
       - key: IMAGE_CLASSIFICATION_RPM

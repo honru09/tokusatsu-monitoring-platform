@@ -44,6 +44,8 @@ class MockAdmissionRedis implements AdmissionRedisClient {
       const leaseMs = Number(args[15]);
       const minSpacingMs = Number(args[16]);
       const quotaState = String(args[17]);
+      const baseBgMaxConc =
+        args[18] !== undefined ? Number(args[18]) : bgMaxConc;
 
       const cutoff = nowMs - windowMs;
       this.dispatches = this.dispatches.filter((e) => e.score > cutoff);
@@ -65,7 +67,11 @@ class MockAdmissionRedis implements AdmissionRedisClient {
         const soonest = Math.min(...this.active.values());
         return [0, "concurrency_full", Math.max(50, Math.min(5000, soonest - nowMs)), nowMs];
       }
-      if (priority === "background" && this.activeBg.size >= bgMaxConc) {
+      const effectiveBgLimit =
+        this.active.size > this.activeBg.size
+          ? Math.min(bgMaxConc, baseBgMaxConc)
+          : bgMaxConc;
+      if (priority === "background" && this.activeBg.size >= effectiveBgLimit) {
         const soonest = Math.min(...this.activeBg.values());
         return [0, "background_concurrency_full", Math.max(50, Math.min(5000, soonest - nowMs)), nowMs];
       }
@@ -376,5 +382,186 @@ describe("K05 Global Concurrency, Rolling-Window Pacing & Redis Fail-Closed", ()
       backgroundSlotPenalty: 0,
     });
     expect(controller.effectiveLimits("normal", nowMs).backgroundMaxConcurrency).toBe(2);
+  });
+
+  it("R9: borrows slot 3 after 60s realtime idle with no 15m 429, drops back to 2 immediately on realtime arrival without killing in-flight leases, and honors env rollback", async () => {
+    let nowMs = Date.UTC(2026, 11, 30, 12, 0, 0);
+    const redis = new MockAdmissionRedis(nowMs);
+    const controller = new GlobalAiAdmissionController({
+      redis,
+      redisRequired: true,
+      backgroundMaxConcurrency: 2,
+      idleSlotBorrowEnabled: true,
+      idleSlotBorrowIdleMs: 60_000,
+      idleSlotBorrow429CooldownMs: 15 * 60_000,
+      leaseMs: 30_000,
+      now: () => nowMs,
+    });
+
+    // At startup (t=0): warmup < 60s -> base 2, borrowedSlot=false
+    expect(controller.effectiveLimits("normal", nowMs)).toMatchObject({
+      backgroundRpmLimit: 8,
+      totalRpmLimit: 9,
+      hardRpmLimit: 10,
+      backgroundMaxConcurrency: 2,
+      effectiveBgConcurrency: 2,
+      borrowedSlot: false,
+      borrowBlockedReason: "startup_idle_warmup",
+    });
+
+    // Advance 60s with no realtime traffic and no 429 -> borrows 3rd slot!
+    nowMs += 60_000;
+    redis.serverNowMs = nowMs;
+    expect(controller.effectiveLimits("normal", nowMs)).toMatchObject({
+      backgroundMaxConcurrency: 2,
+      effectiveBgConcurrency: 3,
+      borrowedSlot: true,
+      borrowBlockedReason: null,
+    });
+
+    // All 3 background leases can run concurrently
+    const bg1 = await controller.tryAcquire({ priority: "background" });
+    const bg2 = await controller.tryAcquire({ priority: "background" });
+    const bg3 = await controller.tryAcquire({ priority: "background" });
+    expect(bg1.granted && bg2.granted && bg3.granted).toBe(true);
+
+    // Realtime arrives while all 3 bg slots are busy:
+    // 1) Realtime sees concurrency_full right now,
+    // 2) borrowedSlot IMMEDIATELY drops to false and effectiveBgConcurrency to 2,
+    // 3) All 3 in-flight bg leases stay alive (not killed) and can still renew!
+    const rtBlocked = await controller.tryAcquire({ priority: "realtime" });
+    expect(rtBlocked.granted).toBe(false);
+    expect(controller.effectiveLimits("normal", nowMs)).toMatchObject({
+      backgroundMaxConcurrency: 2,
+      effectiveBgConcurrency: 2,
+      borrowedSlot: false,
+      borrowBlockedReason: "recent_realtime_activity",
+    });
+    if (bg1.granted && bg2.granted && bg3.granted) {
+      expect(await bg3.lease.renew(30_000)).toBe(true);
+
+      // One bg finishes -> 2 bg remain in-flight; a new bg is blocked at 2, while realtime immediately acquires slot 3!
+      await bg1.lease.release();
+      const bg4Blocked = await controller.tryAcquire({ priority: "background" });
+      expect(bg4Blocked.granted).toBe(false);
+      if (!bg4Blocked.granted) {
+        expect(bg4Blocked.reason).toBe("background_concurrency_full");
+      }
+
+      const rtGranted = await controller.tryAcquire({ priority: "realtime" });
+      expect(rtGranted.granted).toBe(true);
+      expect(controller.effectiveLimits("normal", nowMs)).toMatchObject({
+        effectiveBgConcurrency: 2,
+        borrowedSlot: false,
+        borrowBlockedReason: "realtime_in_flight",
+      });
+
+      // Release remaining bg and realtime at t + 5s
+      nowMs += 5_000;
+      redis.serverNowMs = nowMs;
+      await bg2.lease.release();
+      await bg3.lease.release();
+      if (rtGranted.granted) await rtGranted.lease.release();
+    }
+
+    // 59s after realtime release: still blocked (<60s)
+    nowMs += 59_000;
+    redis.serverNowMs = nowMs;
+    expect(controller.effectiveLimits("normal", nowMs)).toMatchObject({
+      effectiveBgConcurrency: 2,
+      borrowedSlot: false,
+      borrowBlockedReason: "recent_realtime_activity",
+    });
+
+    // 60s after realtime release: borrowing re-activates
+    nowMs += 1_000;
+    redis.serverNowMs = nowMs;
+    expect(controller.effectiveLimits("normal", nowMs)).toMatchObject({
+      effectiveBgConcurrency: 3,
+      borrowedSlot: true,
+      borrowBlockedReason: null,
+    });
+
+    // Env rollback: disabling idleSlotBorrowEnabled immediately drops back to 2
+    controller.setIdleSlotBorrowEnabled(false);
+    expect(controller.effectiveLimits("normal", nowMs)).toMatchObject({
+      effectiveBgConcurrency: 2,
+      borrowedSlot: false,
+      borrowBlockedReason: "disabled",
+    });
+    controller.setIdleSlotBorrowEnabled(true);
+
+    // Quota degraded/stopped never borrows
+    expect(controller.effectiveLimits("degraded", nowMs)).toMatchObject({
+      effectiveBgConcurrency: 1,
+      borrowedSlot: false,
+      borrowBlockedReason: "quota_not_normal",
+    });
+  });
+
+  it("R9: blocks idle slot borrowing for full 15 minutes after a rate-limit 429 even after rateMultiplier recovers to 1.0, and supports bg RPM 8 -> 7 rollback", async () => {
+    let nowMs = Date.UTC(2026, 11, 30, 14, 0, 0);
+    const controller = new GlobalAiAdmissionController({
+      totalRpmLimit: 9,
+      backgroundRpmLimit: 8,
+      maxConcurrency: 3,
+      backgroundMaxConcurrency: 2,
+      idleSlotBorrowEnabled: true,
+      idleSlotBorrowIdleMs: 60_000,
+      idleSlotBorrow429CooldownMs: 15 * 60_000,
+      cleanWindowMs: 60_000,
+      cleanSuccessesPerStep: 2,
+      now: () => nowMs,
+    });
+
+    // Warm up 60s -> borrowing active with default bgRpmLimit=8
+    nowMs += 60_000;
+    expect(controller.effectiveLimits("normal", nowMs)).toMatchObject({
+      backgroundRpmLimit: 8,
+      effectiveBgConcurrency: 3,
+      borrowedSlot: true,
+    });
+
+    // Hit 1 rate-limit 429: backs off bgRpm (floor(8*0.8)=6), bgConc=1, borrowedSlot=false
+    await controller.recordRateLimitBackoff({
+      cooldownUntilMs: nowMs + 60_000,
+      throttleMultiplier: 0.8,
+      dropBackgroundSlot: true,
+    });
+    expect(controller.effectiveLimits("normal", nowMs)).toMatchObject({
+      rateMultiplier: 0.8,
+      backgroundRpmLimit: 6,
+      backgroundMaxConcurrency: 1,
+      effectiveBgConcurrency: 1,
+      borrowedSlot: false,
+      borrowBlockedReason: "cooldown_active",
+    });
+
+    // 2 minutes later: clean successes restore rateMultiplier=1.0, bgRpm=8, bgConc=2,
+    // BUT 15-minute 429 guard still blocks borrowing slot 3!
+    nowMs += 125_000;
+    controller.recordSuccess(nowMs);
+    controller.recordSuccess(nowMs);
+    expect(controller.effectiveLimits("normal", nowMs)).toMatchObject({
+      rateMultiplier: 1,
+      backgroundRpmLimit: 8,
+      backgroundMaxConcurrency: 2,
+      effectiveBgConcurrency: 2,
+      borrowedSlot: false,
+      borrowBlockedReason: "recent_rate_limit_429",
+    });
+
+    // After full 15 minutes from 429 with no new 429 -> borrowing re-opens!
+    nowMs += 15 * 60_000 - 125_000;
+    expect(controller.effectiveLimits("normal", nowMs)).toMatchObject({
+      backgroundRpmLimit: 8,
+      effectiveBgConcurrency: 3,
+      borrowedSlot: true,
+      borrowBlockedReason: null,
+    });
+
+    // Operator env rollback AI_BACKGROUND_RPM_LIMIT=7 takes effect cleanly
+    controller.setBackgroundRpmLimit(7);
+    expect(controller.effectiveLimits("normal", nowMs).backgroundRpmLimit).toBe(7);
   });
 });

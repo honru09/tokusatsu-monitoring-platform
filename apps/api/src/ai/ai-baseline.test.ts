@@ -27,7 +27,7 @@ describe("K01 Deployment & Usage Baseline", () => {
 
     expect(summary.runtimeSha).toBe("c98879d");
     expect(summary.limits.gatewayTotalRpmLimit).toBe(9);
-    expect(summary.limits.gatewayBackgroundRpmLimit).toBe(7);
+    expect(summary.limits.gatewayBackgroundRpmLimit).toBe(8);
     expect(summary.limits.globalMaxConcurrency).toBe(3);
     expect(summary.limits.backgroundMaxConcurrency).toBe(2);
     expect(summary.limits.backgroundCooldownMs).toBe(600_000);

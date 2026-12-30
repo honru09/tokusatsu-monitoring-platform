@@ -27,7 +27,10 @@ import { processMarketIntel } from "./market-intel.processor.js";
 import { processTitleTranslation } from "./title-translation.processor.js";
 import { processDetailTranslation } from "./detail-translation.processor.js";
 import { processAiOperations } from "./ai-operations.processor.js";
-import { processAiFiller } from "./ai-filler.processor.js";
+import {
+  processAiFiller,
+  resolveAiFillerWorkerConfig,
+} from "./ai-filler.processor.js";
 import { processChinaMarketComparison } from "./china-market/comparison.processor.js";
 import {
   configureAutomaticAiCoordination,
@@ -54,7 +57,7 @@ function positiveIntegerEnvironment(name: string, fallback: number) {
 
 // Background enrichment must leave request headroom for interactive translation
 // and assistant chat. Queue RPMs are sized to stay within the AI Gateway
-// token bucket's 7 RPM background budget (out of 9 RPM total).
+// token bucket's 8 RPM background budget (out of 9 RPM total, 10 RPM hard cap).
 const imageClassificationRpm = positiveIntegerEnvironment(
   "IMAGE_CLASSIFICATION_RPM",
   2,
@@ -67,14 +70,9 @@ const detailTranslationRpm = positiveIntegerEnvironment(
   "DETAIL_TRANSLATION_RPM",
   2,
 );
-const aiFillerRpm = Math.min(
-  positiveIntegerEnvironment("AI_FILLER_RPM", 9),
-  9,
-);
-const aiFillerConcurrency = Math.min(
-  positiveIntegerEnvironment("AI_FILLER_CONCURRENCY", 2),
-  2,
-);
+const aiFillerWorkerConfig = resolveAiFillerWorkerConfig();
+const aiFillerRpm = aiFillerWorkerConfig.rpm;
+const aiFillerConcurrency = aiFillerWorkerConfig.concurrency;
 // Keep comparison work serial so provider requests and database writes never
 // fan out unexpectedly. Deployments with a larger catalog may raise the start
 // rate deliberately, but the hard ceiling protects the marketplace and host

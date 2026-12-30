@@ -153,6 +153,10 @@ function clearProviderEnvironment() {
     "AI_COST_POLICY",
     "AI_PROVIDER_5XX_COOLDOWN_MS",
     "BACKGROUND_AI_MAX_CONCURRENCY",
+    "AI_IDLE_SLOT_BORROW_ENABLED",
+    "AI_IDLE_SLOT_BORROW_IDLE_MS",
+    "AI_IDLE_SLOT_BORROW_429_COOLDOWN_MS",
+    "AI_BACKGROUND_RPM_LIMIT",
     "AI_EGRESS_DISABLED",
     "AI_BACKGROUND_DISABLED",
     "AI_ADOPT_DISABLED",
@@ -1014,7 +1018,7 @@ describe("AiGatewayService", () => {
     expect(gateway.globalAdmission.effectiveLimits("normal", Date.now())).toMatchObject({
       rateMultiplier: 1,
       totalRpmLimit: 9,
-      backgroundRpmLimit: 7,
+      backgroundRpmLimit: 8,
       backgroundSlotPenalty: 0,
       backgroundMaxConcurrency: 2,
     });
@@ -1506,9 +1510,114 @@ describe("AI task timeout budgets", () => {
     expect(snap.telemetry.impressions).toBe(1);
     expect(snap.telemetry.clicks).toBe(1);
     expect(snap.telemetry.ctr).toBe(1);
-    expect(snap.baseline.limits.batchSizes.fillerBackfill).toBe(10);
-    expect(snap.baseline.limits.batchSizes.fillerDeepAnalysis).toBe(10);
-    expect(snap.baseline.limits.batchSizes.fillerDuplicateGroup).toBe(12);
+    expect(snap.baseline.limits.batchSizes.fillerBackfill).toBe(14);
+    expect(snap.baseline.limits.batchSizes.fillerDeepAnalysis).toBe(14);
+    expect(snap.baseline.limits.batchSizes.fillerDuplicateGroup).toBe(16);
     expect(snap.baseline.limits.backgroundModelTimeoutCeilingMs).toBe(180_000);
+  });
+
+  it("R9: resourceStatus() reports effectiveBgConcurrency, borrowedSlot, recentHourSettledRatePerDay, and true 15m 429 count independent of stale earlier-day 429s", async () => {
+    vi.useFakeTimers();
+    try {
+      const start = new Date("2026-12-30T12:00:00.000Z");
+      vi.setSystemTime(start);
+      configure(megaseekCase, "free");
+
+      const prisma = {
+        ...prismaMock(),
+        aiRun: {
+          ...prismaMock().aiRun,
+          aggregate: vi.fn().mockResolvedValue({
+            _sum: { quotaReservation: 20_000_000 },
+          }),
+          groupBy: vi
+            .fn()
+            .mockImplementation(async (args?: { by?: string[] }) => {
+              const by = args?.by ?? [];
+              if (by.includes("task")) {
+                return [
+                  {
+                    task: "classification",
+                    status: "succeeded",
+                    _sum: {
+                      quotaReservation: 20_000_000,
+                      inputTokens: 12_000_000,
+                      outputTokens: 8_000_000,
+                    },
+                    _count: { _all: 2000 },
+                  },
+                ];
+              }
+              if (by.includes("status")) {
+                return [
+                  {
+                    status: "succeeded",
+                    _sum: {
+                      quotaReservation: 2_600_000,
+                      inputTokens: 1_500_000,
+                      outputTokens: 1_100_000,
+                    },
+                    _count: { _all: 250 },
+                  },
+                ];
+              }
+              // Stale 5x RATE_LIMIT earlier today (hours ago)
+              return [{ errorCode: "RATE_LIMIT", _count: { _all: 5 } }];
+            }),
+          count: vi.fn().mockResolvedValue(0),
+          findFirst: vi.fn().mockResolvedValue(null),
+        },
+      };
+
+      const { gateway } = service(prisma as never);
+      // Advance 61s with no realtime and 0 recent-15m 429s -> borrows 3rd slot!
+      vi.advanceTimersByTime(61_000);
+      const status = await gateway.resourceStatus();
+      expect(status.provider).toBe("megaseek");
+      if (status.provider === "megaseek") {
+        expect(status.backgroundRpmLimit).toBe(8);
+        expect(status.backgroundMaxConcurrency).toBe(2);
+        expect(status.effectiveBgConcurrency).toBe(3);
+        expect(status.borrowedSlot).toBe(true);
+        expect(status.borrowBlockedReason).toBeNull();
+        expect(status.admission.limits.effectiveBgConcurrency).toBe(3);
+        expect(status.admission.limits.borrowedSlot).toBe(true);
+        // 2,600,000 settled in last 1h -> * 24 = 62,400,000/day
+        expect(status.recentHourSettledTokens).toBe(2_600_000);
+        expect(status.recentHourSettledRatePerDay).toBe(62_400_000);
+        // Stale earlier-day 429s remain in todayRateLimit429Requests=5, while 15m window is 0
+        expect(status.todayRateLimit429Requests).toBe(5);
+        expect(status.recent15mRateLimit429Requests).toBe(0);
+        expect(status.sprintGate.blockers).not.toContain("burst_429_rate_limit");
+      }
+
+      // If DB reports a recent RATE_LIMIT within 15m (e.g. from before restart), borrowing pauses!
+      prisma.aiRun.count.mockResolvedValue(2);
+      prisma.aiRun.findFirst.mockResolvedValue({
+        startedAt: new Date(Date.now() - 2 * 60_000),
+      });
+      const afterRecent429 = await gateway.resourceStatus();
+      if (afterRecent429.provider === "megaseek") {
+        expect(afterRecent429.recent15mRateLimit429Requests).toBe(2);
+        expect(afterRecent429.effectiveBgConcurrency).toBe(2);
+        expect(afterRecent429.borrowedSlot).toBe(false);
+        expect(afterRecent429.borrowBlockedReason).toBe("recent_rate_limit_429");
+        expect(afterRecent429.sprintGate.blockers).toContain("burst_429_rate_limit");
+      }
+
+      // Env rollback AI_IDLE_SLOT_BORROW_ENABLED=false + AI_BACKGROUND_RPM_LIMIT=7
+      process.env.AI_IDLE_SLOT_BORROW_ENABLED = "false";
+      process.env.AI_BACKGROUND_RPM_LIMIT = "7";
+      const rolledBack = await gateway.resourceStatus();
+      if (rolledBack.provider === "megaseek") {
+        expect(rolledBack.backgroundRpmLimit).toBe(7);
+        expect(rolledBack.admission.limits.backgroundRpmLimit).toBe(7);
+        expect(rolledBack.effectiveBgConcurrency).toBe(2);
+        expect(rolledBack.borrowedSlot).toBe(false);
+        expect(rolledBack.borrowBlockedReason).toBe("disabled");
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

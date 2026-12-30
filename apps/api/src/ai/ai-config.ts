@@ -131,17 +131,34 @@ export const MEGASEEK_DAILY_TOKEN_LIMIT = 100_000_000;
 export const MEGASEEK_HARD_RPM_LIMIT = 10;
 export const MEGASEEK_RPM_LIMIT = 9;
 export const MEGASEEK_IDLE_TOTAL_RPM_LIMIT = 9.5;
-export const MEGASEEK_BACKGROUND_RPM_LIMIT = 7;
+export const MEGASEEK_BACKGROUND_RPM_LIMIT = 8;
 export const MEGASEEK_DEGRADED_BACKGROUND_RPM_LIMIT = 3;
 export const MEGASEEK_IDLE_REALTIME_RESERVE = 1;
 export const MEGASEEK_REALTIME_IDLE_WINDOW_MS = 30_000;
 export const MEGASEEK_MAX_CONCURRENCY = 3;
 export const MEGASEEK_BACKGROUND_MAX_CONCURRENCY = 2;
+export const MEGASEEK_IDLE_SLOT_BORROW_IDLE_MS = 60_000;
+export const MEGASEEK_IDLE_SLOT_BORROW_429_COOLDOWN_MS = 15 * 60_000;
 export const MEGASEEK_DEGRADED_BACKGROUND_MAX_CONCURRENCY = 1;
 export const MEGASEEK_BACKGROUND_DEGRADE_RATIO = 0.8;
 export const MEGASEEK_BACKGROUND_STOP_RATIO = 0.95;
 export const MEGASEEK_MAX_OUTPUT_TOKENS = 16_384;
 export const MEGASEEK_MAX_CONTEXT_CHARS = 180_000;
+
+/**
+ * Resolves the configured MegaSeek background RPM cap (default 8, bounded to
+ * [1, MEGASEEK_RPM_LIMIT - 1] so realtime always retains >=1 RPM inside total 9
+ * and >=2 RPM below the provider's 10 RPM hard ceiling). Roll back via
+ * AI_BACKGROUND_RPM_LIMIT=7.
+ */
+export function megaseekBackgroundRpmLimit(
+  env: Record<string, string | undefined> = process.env,
+): number {
+  const ceiling = Math.max(1, MEGASEEK_RPM_LIMIT - 1);
+  const parsed = Number(env.AI_BACKGROUND_RPM_LIMIT);
+  if (!Number.isFinite(parsed)) return Math.min(MEGASEEK_BACKGROUND_RPM_LIMIT, ceiling);
+  return Math.max(1, Math.min(ceiling, Math.floor(parsed)));
+}
 
 // Zhipu gift resource package (zhipu-gift-20261009, kept for switchable fallback).
 // The code clamps operator settings to these ceilings; the package expiry can

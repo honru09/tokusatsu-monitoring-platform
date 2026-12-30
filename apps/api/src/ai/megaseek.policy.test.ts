@@ -29,7 +29,7 @@ describe("MegaSeek resource policy", () => {
       model: MEGASEEK_MODEL,
       rpmLimit: 9,
       idleTotalRpmLimit: 9.5,
-      backgroundRpmLimit: 7,
+      backgroundRpmLimit: 8,
       degradedBackgroundRpmLimit: 3,
       maxConcurrency: 3,
       backgroundDegradeThresholdRatio: 0.8,
@@ -49,6 +49,12 @@ describe("MegaSeek resource policy", () => {
 
     vi.stubEnv("MEGASEEK_DAILY_TOKEN_LIMIT", "50000000");
     expect(megaseekResourcePolicy().dailyTokenLimit).toBe(50_000_000);
+
+    // R9: AI_BACKGROUND_RPM_LIMIT defaults to 8, rolls back cleanly to 7, and never exceeds total-1 (8)
+    vi.stubEnv("AI_BACKGROUND_RPM_LIMIT", "7");
+    expect(megaseekResourcePolicy().backgroundRpmLimit).toBe(7);
+    vi.stubEnv("AI_BACKGROUND_RPM_LIMIT", "12");
+    expect(megaseekResourcePolicy().backgroundRpmLimit).toBe(8);
   });
 
   it("allows all standard and extended scopes by default and gates extended scopes on explicit opt-out", () => {
