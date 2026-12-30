@@ -72,6 +72,7 @@ import {
   useFloatingYield,
   useStickyHeaderYield,
 } from "../lib/floating-yield";
+import { sendRecommendationTelemetryEvents } from "../lib/telemetry";
 /** Market slice of the monitoring overview payload. The type used to
  * live with the retired home overview module; the payload itself still
  * feeds the todo system queue and the monitoring workspace. */
@@ -3333,6 +3334,7 @@ export default function Dashboard() {
   >(null);
   const purchasedItemIdsRef = useRef<ReadonlySet<string>>(new Set());
   const dislikedItemIdsRef = useRef<ReadonlySet<string>>(new Set());
+  const reportedCatalogImpressionsRef = useRef<Set<string>>(new Set());
   const [todoCount, setTodoCount] = useState(0);
   const [shellOverlayRoot, setShellOverlayRoot] = useState<HTMLElement | null>(
     null,
@@ -5980,6 +5982,16 @@ export default function Dashboard() {
       detailHistoryActiveRef.current = true;
     }
     setSelected(item);
+    if (activeManagerId) {
+      void sendRecommendationTelemetryEvents(API, activeManagerId, [
+        {
+          eventType: "click",
+          surface: "search_result",
+          board: catalogView,
+          itemId: item.id,
+        },
+      ]);
+    }
     // Open immediately, then hydrate the detail-only comparison evidence.
     // The list payload stays compact while the drawer can show three verified
     // same-product Xianyu offers without delaying the first paint.
@@ -6266,6 +6278,33 @@ export default function Dashboard() {
   useEffect(() => {
     dislikedItemIdsRef.current = dislikedItemIds;
   }, [dislikedItemIds]);
+  useEffect(() => {
+    if (!activeManagerId || workspace !== "catalog" || items.length === 0) {
+      return;
+    }
+    const batch: Array<{
+      eventType: "impression";
+      surface: "search_result";
+      board: string;
+      itemId: string;
+      rankPosition: number;
+    }> = [];
+    items.forEach((item, index) => {
+      const key = `${catalogView}:${item.id}`;
+      if (reportedCatalogImpressionsRef.current.has(key)) return;
+      reportedCatalogImpressionsRef.current.add(key);
+      batch.push({
+        eventType: "impression",
+        surface: "search_result",
+        board: catalogView,
+        itemId: item.id,
+        rankPosition: (page - 1) * PAGE_SIZE + index + 1,
+      });
+    });
+    if (batch.length > 0) {
+      void sendRecommendationTelemetryEvents(API, activeManagerId, batch);
+    }
+  }, [activeManagerId, catalogView, items, page, workspace]);
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const pageStart = total ? (page - 1) * PAGE_SIZE + 1 : 0;
   const pageEnd = Math.min(page * PAGE_SIZE, total);
@@ -8374,8 +8413,20 @@ export default function Dashboard() {
           translatedTitle={translations[`${ignoreItem.id}:title`]}
           onCancel={() => setIgnoreItem(null)}
           onConfirm={async () => {
-            await patchItem(ignoreItem.id, { ignored: true }, ignoreItem);
-            if (selected?.id === ignoreItem.id) closeItemDetail();
+            const rejectedId = ignoreItem.id;
+            await patchItem(rejectedId, { ignored: true }, ignoreItem);
+            if (activeManagerId) {
+              void sendRecommendationTelemetryEvents(API, activeManagerId, [
+                {
+                  eventType: "reject",
+                  surface: "search_result",
+                  board: catalogView,
+                  itemId: rejectedId,
+                  rejectReason: "ignored",
+                },
+              ]);
+            }
+            if (selected?.id === rejectedId) closeItemDetail();
             await syncChanges().catch(() => undefined);
           }}
         />

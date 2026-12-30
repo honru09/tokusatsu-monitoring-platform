@@ -324,6 +324,9 @@ export type RuntimeBaselineSummary = {
       fillerDeepAnalysis: number;
       fillerDuplicateGroup: number;
     };
+    backgroundModelTimeoutMs: number;
+    backgroundModelTimeoutCeilingMs: number;
+    gatewayDeadlineMs: number;
     extendedScopesEnabled: boolean;
     redisUrlConfigured: boolean;
   };
@@ -422,18 +425,29 @@ export function buildRuntimeBaselineSummary(
       batchSizes: {
         titleTranslation: intEnv(env, "TITLE_TRANSLATION_BATCH_SIZE", 60),
         detailTranslation: intEnv(env, "DETAIL_TRANSLATION_BATCH_SIZE", 8),
-        fillerBackfill: intEnv(env, "AI_FILLER_BACKFILL_BATCH_SIZE", 24),
+        fillerBackfill: intEnv(env, "AI_FILLER_BACKFILL_BATCH_SIZE", 6),
         fillerDeepAnalysis: intEnv(
           env,
           "AI_FILLER_DEEP_ANALYSIS_BATCH_SIZE",
-          24,
+          6,
         ),
         fillerDuplicateGroup: intEnv(
           env,
           "AI_FILLER_DUPLICATE_GROUP_BATCH_SIZE",
-          20,
+          8,
         ),
       },
+      backgroundModelTimeoutMs: intEnv(
+        env,
+        "AI_BACKGROUND_MODEL_TIMEOUT_MS",
+        90_000,
+      ),
+      backgroundModelTimeoutCeilingMs: intEnv(
+        env,
+        "AI_BACKGROUND_MODEL_TIMEOUT_CEILING_MS",
+        180_000,
+      ),
+      gatewayDeadlineMs: intEnv(env, "AI_GATEWAY_DEADLINE_MS", 240_000),
       extendedScopesEnabled: extendedAiScopesEnabled(),
       redisUrlConfigured: Boolean(env.REDIS_URL?.trim()),
     },
@@ -464,6 +478,8 @@ export type UsageFunnel24h = {
   failed: number;
   running: number;
   totalTokensSettled: number;
+  totalTokensUncertain: number;
+  successRate: number | null;
   byStatus: Record<string, number>;
   byTask: Record<
     string,
@@ -554,7 +570,7 @@ export async function buildUsageFunnel24h(
                 ignored: false,
                 purchaseRecord: null,
                 status: { in: ["active", "unknown"] },
-                titleZh: null,
+                OR: [{ titleZh: null }, { titleZh: "" }],
               },
             })
             .catch(() => 0)
@@ -563,18 +579,28 @@ export async function buildUsageFunnel24h(
 
   const byStatus: Record<string, number> = {};
   let totalTokensSettled = 0;
+  let totalTokensUncertain = 0;
   for (const row of statusRows) {
     const status = String(row.status ?? "unknown");
     const count = Number((row._count as { _all?: number } | undefined)?._all ?? 0);
     byStatus[status] = count;
+    const sum = row._sum as
+      | { inputTokens?: number | null; outputTokens?: number | null; quotaReservation?: number | null }
+      | undefined;
+    const inTok = Number(sum?.inputTokens ?? 0);
+    const outTok = Number(sum?.outputTokens ?? 0);
+    const reserved = Number(sum?.quotaReservation ?? 0);
     if (status === "succeeded") {
-      const sum = row._sum as
-        | { inputTokens?: number | null; outputTokens?: number | null; quotaReservation?: number | null }
-        | undefined;
-      const inTok = Number(sum?.inputTokens ?? 0);
-      const outTok = Number(sum?.outputTokens ?? 0);
-      totalTokensSettled +=
-        inTok + outTok > 0 ? inTok + outTok : Number(sum?.quotaReservation ?? 0);
+      totalTokensSettled += inTok + outTok > 0 ? inTok + outTok : reserved;
+    } else if (status === "failed") {
+      const measured = inTok + outTok;
+      if (measured > 0) {
+        const settledPart = Math.min(reserved, measured);
+        totalTokensSettled += settledPart;
+        totalTokensUncertain += Math.max(0, reserved - settledPart);
+      } else {
+        totalTokensUncertain += reserved;
+      }
     }
   }
 
@@ -606,6 +632,11 @@ export async function buildUsageFunnel24h(
   const failed = byStatus.failed ?? 0;
   const running = byStatus.running ?? 0;
   const attempted = cached + succeeded + failed + running;
+  const upstreamAttempts = succeeded + failed;
+  const successRate =
+    upstreamAttempts > 0
+      ? Number((succeeded / upstreamAttempts).toFixed(4))
+      : null;
   const providerInCooldown = providerStates.some(
     (state) => Boolean(state.cooldownUntil && state.cooldownUntil > now),
   );
@@ -646,6 +677,8 @@ export async function buildUsageFunnel24h(
     failed,
     running,
     totalTokensSettled,
+    totalTokensUncertain,
+    successRate,
     byStatus,
     byTask,
     byErrorCode,

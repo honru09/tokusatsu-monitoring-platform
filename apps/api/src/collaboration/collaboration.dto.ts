@@ -1,4 +1,4 @@
-import { Type } from "class-transformer";
+import { Transform, Type } from "class-transformer";
 import {
   ArrayMaxSize,
   IsArray,
@@ -391,7 +391,11 @@ export class RecommendationTelemetryEventItemDto {
   rejectReason?: string | null;
 
   @IsOptional()
-  @Type(() => Number)
+  @Transform(({ value }) =>
+    value === null || value === undefined || value === ""
+      ? undefined
+      : Number(value),
+  )
   @IsInt()
   @Min(0)
   reviewDurationMs?: number | null;
@@ -402,7 +406,11 @@ export class RecommendationTelemetryEventItemDto {
   searchExperimentId?: string | null;
 
   @IsOptional()
-  @Type(() => Number)
+  @Transform(({ value }) =>
+    value === null || value === undefined || value === ""
+      ? undefined
+      : Number(value),
+  )
   @IsInt()
   @Min(1)
   rankPosition?: number | null;

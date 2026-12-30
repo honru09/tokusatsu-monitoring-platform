@@ -142,5 +142,26 @@ describe("DecisionCardsWorkspace (K13 UI contract)", () => {
         failingFetch as unknown as typeof fetch,
       ),
     ).resolves.toBeUndefined();
+
+    // R7: chunks >50 events to stay within API @ArrayMaxSize(50) limit
+    const chunkFetch = vi.fn(async () => new Response(JSON.stringify({ recorded: 50 }), { status: 201 }));
+    const sixtyEvents = Array.from({ length: 65 }, (_, idx) => ({
+      eventType: "impression" as const,
+      surface: "decision_card" as const,
+      board: "japan_value" as const,
+      itemId: `jp-${idx}`,
+      rankPosition: idx + 1,
+    }));
+    await sendDecisionTelemetryEvents(
+      "/backend",
+      "wang",
+      sixtyEvents,
+      chunkFetch as unknown as typeof fetch,
+    );
+    expect(chunkFetch).toHaveBeenCalledTimes(2);
+    const firstChunk = JSON.parse(String((chunkFetch.mock.calls[0] as unknown as [string, RequestInit])[1].body));
+    const secondChunk = JSON.parse(String((chunkFetch.mock.calls[1] as unknown as [string, RequestInit])[1].body));
+    expect(firstChunk.events).toHaveLength(50);
+    expect(secondChunk.events).toHaveLength(15);
   });
 });

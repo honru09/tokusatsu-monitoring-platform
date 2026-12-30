@@ -1304,20 +1304,33 @@ describe("AI task timeout budgets", () => {
         aggregate: vi.fn().mockResolvedValue({
           _sum: { quotaReservation: 1_500_000 },
         }),
-        groupBy: vi.fn().mockResolvedValue([
-          {
-            task: "classification",
-            status: "succeeded",
-            _sum: { quotaReservation: 350_000, inputTokens: 200_000, outputTokens: 150_000 },
-            _count: { _all: 20 },
-          },
-          {
-            task: "classification",
-            status: "failed",
-            _sum: { quotaReservation: 1_150_000, inputTokens: 0, outputTokens: 0 },
-            _count: { _all: 30 },
-          },
-        ]),
+        groupBy: vi
+          .fn()
+          .mockResolvedValueOnce([
+            {
+              task: "classification",
+              status: "succeeded",
+              _sum: { quotaReservation: 350_000, inputTokens: 200_000, outputTokens: 150_000 },
+              _count: { _all: 20 },
+            },
+            {
+              task: "classification",
+              status: "failed",
+              _sum: { quotaReservation: 1_150_000, inputTokens: 0, outputTokens: 0 },
+              _count: { _all: 30 },
+            },
+          ])
+          .mockResolvedValueOnce([
+            {
+              status: "succeeded",
+              _sum: { quotaReservation: 150_000, inputTokens: 90_000, outputTokens: 60_000 },
+              _count: { _all: 10 },
+            },
+          ])
+          .mockResolvedValueOnce([
+            { errorCode: "TIMEOUT", _count: { _all: 25 } },
+            { errorCode: "RATE_LIMIT", _count: { _all: 5 } },
+          ]),
       },
     };
     const { gateway } = service(prisma as never);
@@ -1325,8 +1338,175 @@ describe("AI task timeout budgets", () => {
     expect(status.todaySettledTokens).toBe(350_000);
     expect(status.todayUncertainTokens).toBe(1_150_000);
     expect(status.todayReservedTokens).toBe(0);
+    expect(status.todayUpstreamAttempts).toBe(50);
+    expect(status.todaySucceededRequests).toBe(20);
+    expect(status.todayFailedRequests).toBe(30);
+    expect(status.todayTimeoutRequests).toBe(25);
+    expect(status.todayRateLimit429Requests).toBe(5);
+    expect(status.todaySuccessRate).toBe(0.4);
+    expect(status.todayTimeoutRate).toBe(0.5);
+    expect(status.todayRateLimit429Rate).toBe(0.1);
+    expect(status.recentHourSettledTokens).toBe(150_000);
+    expect(typeof status.todaySettledTokensPerHour).toBe("number");
+    expect(typeof status.projectedSettledDailyTokens).toBe("number");
+    expect(status.uncertainToSettledRatio).toBeCloseTo(1_150_000 / 350_000, 3);
+    const dashboards = status.dashboards as {
+      utilizationAndStability: { verifiedDailyTokens: number };
+    };
+    expect(dashboards.utilizationAndStability.verifiedDailyTokens).toBe(350_000);
     const ledger = status.ledger as { settledTokens: number; uncertainTokens: number };
     expect(ledger.settledTokens).toBe(350_000);
     expect(ledger.uncertainTokens).toBe(1_150_000);
+  });
+
+  it("R7: raises background timeout ceiling to 180s (env-configurable up to 240s)", () => {
+    process.env.AI_BACKGROUND_MODEL_TIMEOUT_MS = "165000";
+    delete process.env.AI_BACKGROUND_MODEL_TIMEOUT_CEILING_MS;
+    expect(modelTimeoutForTask("classification")).toBe(165_000);
+    expect(modelTimeoutForTask("bulk_filter")).toBe(165_000);
+
+    process.env.AI_BACKGROUND_MODEL_TIMEOUT_MS = "220000";
+    expect(modelTimeoutForTask("classification")).toBe(180_000);
+
+    process.env.AI_BACKGROUND_MODEL_TIMEOUT_CEILING_MS = "210000";
+    expect(modelTimeoutForTask("classification")).toBe(210_000);
+    delete process.env.AI_BACKGROUND_MODEL_TIMEOUT_CEILING_MS;
+  });
+
+  it("R7: passes bounded uncertainTokens to quotaLedger on TIMEOUT and reconciles aged uncertain holds cleanly", async () => {
+    configure(megaseekCase, "free");
+    const longAsciiJson = JSON.stringify({
+      items: Array.from({ length: 6 }, (_, i) => ({
+        itemId: `item-${i}`,
+        titleRaw: "仮面ライダー CSM ファイズギア",
+        descriptionRaw: "status ok ".repeat(60),
+      })),
+    });
+    const fetchTimeout = vi.fn(async () => {
+      const err = new Error("aborted");
+      err.name = "AbortError";
+      throw err;
+    });
+    vi.stubGlobal("fetch", fetchTimeout);
+    const { gateway, prisma } = service();
+    await expect(
+      gateway.executeJson({
+        task: "classification",
+        priority: "background",
+        dataClass: "public_market",
+        costPolicy: "free_only",
+        maxTokens: 7_168,
+        messages: [{ role: "user", content: longAsciiJson }],
+        responseSchema: TEST_RESPONSE_SCHEMA,
+      }),
+    ).rejects.toThrow();
+
+    const failedUpdate = prisma.aiRun.update.mock.calls.find(
+      ([arg]) => arg.data?.status === "failed",
+    )?.[0];
+    const boundedHold = Number(failedUpdate?.data.quotaReservation ?? 0);
+    // In-memory quotaLedger must match the bounded hold, NOT the raw UTF-8 pre-reservation.
+    expect(gateway.quotaLedger.snapshot().uncertainTokens).toBe(boundedHold);
+    expect(boundedHold).toBeLessThan(8_000);
+
+    // Reconcile aged uncertain runs: TIMEOUT settles 35% + releases 65%; PROCESS_INTERRUPTED (<2s) releases to 0.
+    const updates: Array<{ id: string; data: Record<string, unknown> }> = [];
+    const reconcilePrisma = {
+      ...prismaMock(),
+      aiRun: {
+        ...prismaMock().aiRun,
+        findMany: vi.fn().mockResolvedValue([
+          { id: "aged-timeout", errorCode: "TIMEOUT", latencyMs: 90_000, quotaReservation: 10_000 },
+          { id: "aged-interrupt", errorCode: "PROCESS_INTERRUPTED", latencyMs: 500, quotaReservation: 20_000 },
+        ]),
+        update: vi.fn(async (args: { where: { id: string }; data: Record<string, unknown> }) => {
+          updates.push({ id: args.where.id, data: args.data });
+          return {};
+        }),
+      },
+    };
+    const { gateway: gwReconcile } = service(reconcilePrisma as never);
+    const rec = await gwReconcile.reconcileAgedUncertainRuns(
+      new Date("2026-12-30T12:00:00.000Z"),
+      { force: true },
+    );
+    expect(rec).toEqual({
+      reconciledCount: 2,
+      releasedTokens: 26_500,
+      settledEstimatedTokens: 3_500,
+    });
+    expect(updates).toEqual([
+      {
+        id: "aged-timeout",
+        data: { quotaReservation: 3_500, inputTokens: 3_500, outputTokens: 0 },
+      },
+      {
+        id: "aged-interrupt",
+        data: { quotaReservation: 0 },
+      },
+    ]);
+
+    // Authoritative DB sync shrinks in-memory uncertainTokens when DB holds were reconciled
+    gwReconcile.quotaLedger.syncFromDatabase({
+      utcDay: "2026-12-30",
+      settledTokens: 10_000,
+      uncertainTokens: 50_000,
+    });
+    expect(
+      gwReconcile.quotaLedger.snapshot({ now: new Date("2026-12-30T12:00:00.000Z") }).uncertainTokens,
+    ).toBe(50_000);
+    gwReconcile.quotaLedger.syncFromDatabase({
+      utcDay: "2026-12-30",
+      settledTokens: 13_500,
+      uncertainTokens: 0,
+      authoritativeUncertain: true,
+    });
+    expect(
+      gwReconcile.quotaLedger.snapshot({ now: new Date("2026-12-30T12:00:00.000Z") }).uncertainTokens,
+    ).toBe(0);
+  });
+
+  it("R7: baselineStatus() exposes real 7d recommendation telemetry baseline alongside 24h funnel", async () => {
+    configure(megaseekCase, "free");
+    const prisma = {
+      ...prismaMock(),
+      recommendationTelemetryEvent: {
+        findMany: vi.fn().mockResolvedValue([
+          {
+            eventType: "impression",
+            surface: "search_result",
+            board: "all",
+            itemId: "item-1",
+            physicalUnitGroupId: null,
+            accountId: "wang",
+            rejectReason: null,
+            reviewDurationMs: null,
+            searchExperimentId: null,
+            rankPosition: 1,
+            createdAt: new Date("2026-12-30T09:00:00Z"),
+          },
+          {
+            eventType: "click",
+            surface: "search_result",
+            board: "all",
+            itemId: "item-1",
+            physicalUnitGroupId: null,
+            accountId: "wang",
+            rejectReason: null,
+            reviewDurationMs: null,
+            searchExperimentId: null,
+            rankPosition: 1,
+            createdAt: new Date("2026-12-30T09:01:00Z"),
+          },
+        ]),
+      },
+    };
+    const { gateway } = service(prisma as never);
+    const snap = await gateway.baselineStatus(new Date("2026-12-30T10:00:00Z"));
+    expect(snap.telemetry.impressions).toBe(1);
+    expect(snap.telemetry.clicks).toBe(1);
+    expect(snap.telemetry.ctr).toBe(1);
+    expect(snap.baseline.limits.batchSizes.fillerBackfill).toBe(6);
+    expect(snap.baseline.limits.backgroundModelTimeoutCeilingMs).toBe(180_000);
   });
 });

@@ -1,5 +1,6 @@
-import { ConflictException } from "@nestjs/common";
+import { ConflictException, ValidationPipe } from "@nestjs/common";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { RecordTelemetryEventsDto } from "./collaboration.dto.js";
 import { DecisionCardService } from "./decision-card.service.js";
 import { NegotiationScriptService } from "./negotiation-script.service.js";
 
@@ -408,5 +409,37 @@ describe("K13 DecisionCardService", () => {
         ctr: 0,
       }),
     ]);
+  });
+
+  it("R7: RecordTelemetryEventsDto ValidationPipe preserves null rankPosition/reviewDurationMs as undefined instead of coercing to 0", async () => {
+    const pipe = new ValidationPipe({ whitelist: true, transform: true });
+    const transformed = (await pipe.transform(
+      {
+        accountId: "wang",
+        events: [
+          {
+            eventType: "impression",
+            surface: "search_result",
+            itemId: "item-1",
+            rankPosition: null,
+            reviewDurationMs: null,
+          },
+          {
+            eventType: "review_complete",
+            surface: "decision_card",
+            itemId: "item-1",
+            rankPosition: 3,
+            reviewDurationMs: 2500,
+          },
+        ],
+      },
+      { type: "body", metatype: RecordTelemetryEventsDto },
+    )) as RecordTelemetryEventsDto;
+
+    expect(transformed.events).toHaveLength(2);
+    expect(transformed.events[0]?.rankPosition).toBeUndefined();
+    expect(transformed.events[0]?.reviewDurationMs).toBeUndefined();
+    expect(transformed.events[1]?.rankPosition).toBe(3);
+    expect(transformed.events[1]?.reviewDurationMs).toBe(2500);
   });
 });
