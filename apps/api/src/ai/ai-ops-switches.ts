@@ -16,6 +16,7 @@ import {
   MEGASEEK_IDLE_SLOT_BORROW_429_PROBE_MIN_SPACING_MS,
   MEGASEEK_IDLE_SLOT_BORROW_429_SHORT_COOLDOWN_MS,
   MEGASEEK_IDLE_SLOT_BORROW_IDLE_MS,
+  MEGASEEK_IDLE_SLOT_BORROW_STARTUP_WARMUP_MS,
   MEGASEEK_MAX_CONCURRENCY,
   megaseekBackgroundRpmLimit,
 } from "./ai-config.js";
@@ -48,6 +49,7 @@ export type AiOpsSwitches = {
   backgroundRpmLimit: number;
   idleSlotBorrowEnabled: boolean;
   idleSlotBorrowIdleMs: number;
+  idleSlotBorrowStartupWarmupMs: number;
   idleSlotBorrow429CooldownMs: number;
   stepped429RecoveryEnabled: boolean;
   idleSlotBorrow429ShortCooldownMs: number;
@@ -168,6 +170,17 @@ export function readAiOpsSwitches(
     5_000,
     600_000,
   );
+  // R15 fast cold-boot warmup: when zero realtime traffic has been seen since
+  // process start, allow slot 3 borrowing after 10s (rollback to 60000 via
+  // AI_IDLE_SLOT_BORROW_STARTUP_WARMUP_MS=60000). Real realtime traffic always
+  // enforces the full idleSlotBorrowIdleMs (60s) protection window.
+  const idleSlotBorrowStartupWarmupMs = parseBoundedInt(
+    env,
+    "AI_IDLE_SLOT_BORROW_STARTUP_WARMUP_MS",
+    Math.min(MEGASEEK_IDLE_SLOT_BORROW_STARTUP_WARMUP_MS, idleSlotBorrowIdleMs),
+    0,
+    idleSlotBorrowIdleMs,
+  );
   const idleSlotBorrow429CooldownMs = parseBoundedInt(
     env,
     "AI_IDLE_SLOT_BORROW_429_COOLDOWN_MS",
@@ -244,6 +257,7 @@ export function readAiOpsSwitches(
     backgroundRpmLimit,
     idleSlotBorrowEnabled,
     idleSlotBorrowIdleMs,
+    idleSlotBorrowStartupWarmupMs,
     idleSlotBorrow429CooldownMs,
     stepped429RecoveryEnabled,
     idleSlotBorrow429ShortCooldownMs,

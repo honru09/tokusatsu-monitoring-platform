@@ -1,4 +1,4 @@
-import { Injectable, Logger } from "@nestjs/common";
+import { Injectable, Logger, OnModuleInit } from "@nestjs/common";
 import {
   CategoryIp,
   ConditionGrade,
@@ -70,8 +70,8 @@ export const FILLER_WORKLOAD_ORDER: readonly FillerWorkloadKind[] = [
 export const DEFAULT_FILLER_ROTATION_WEIGHTS: Readonly<
   Record<FillerWorkloadKind, number>
 > = {
-  backfill: 4,
-  deep_analysis: 2,
+  backfill: 3,
+  deep_analysis: 3,
   duplicate_detection: 2,
   market_content: 1,
 };
@@ -157,16 +157,16 @@ export const DEFAULT_FILLER_PREFETCH_TTL_MS = 180_000;
 export const DEFAULT_FILLER_PREFETCH_QUEUE_DEPTH = 3;
 export const DEFAULT_FILLER_PEER_STATS_CACHE_TTL_MS = 120_000;
 export const DEFAULT_FILLER_BACKFILL_BATCH_SIZE = 14;
-export const DEFAULT_FILLER_DEEP_ANALYSIS_BATCH_SIZE = 12;
+export const DEFAULT_FILLER_DEEP_ANALYSIS_BATCH_SIZE = 16;
 export const DEFAULT_FILLER_DUPLICATE_GROUP_BATCH_SIZE = 12;
 export const DEFAULT_FILLER_SHORT_BATCH_MAX = 14;
 export const DEFAULT_FILLER_MEDIUM_BATCH_MAX = 12;
 export const DEFAULT_FILLER_LONG_BATCH_MAX = 8;
-export const DEFAULT_FILLER_DEEP_SHORT_BATCH_MAX = 12;
-export const DEFAULT_FILLER_DEEP_MEDIUM_BATCH_MAX = 10;
-export const DEFAULT_FILLER_DEEP_LONG_BATCH_MAX = 6;
+export const DEFAULT_FILLER_DEEP_SHORT_BATCH_MAX = 16;
+export const DEFAULT_FILLER_DEEP_MEDIUM_BATCH_MAX = 12;
+export const DEFAULT_FILLER_DEEP_LONG_BATCH_MAX = 8;
 export const DEFAULT_FILLER_HIGH_RISK_BATCH_MAX = 10;
-export const DEFAULT_FILLER_DEEP_HIGH_RISK_BATCH_MAX = 8;
+export const DEFAULT_FILLER_DEEP_HIGH_RISK_BATCH_MAX = 10;
 export const DEFAULT_FILLER_OUTPUT_TOKEN_BUDGET = MEGASEEK_MAX_OUTPUT_TOKENS;
 export const DEFAULT_FILLER_BATCH_OUTPUT_WEIGHT_BUDGET = 12_800;
 export const DEFAULT_FILLER_DESC_MAX_CHARS = 900;
@@ -177,10 +177,16 @@ export const DEFAULT_FILLER_TIMEOUT_HEAVY_MS = 180_000;
 export const DEFAULT_FILLER_TIMEOUT_DUP_MS = 150_000;
 export const DEFAULT_FILLER_LONG_TAIL_PRE_SPLIT_TARGET_MS = 95_000;
 export const DEFAULT_FILLER_LONG_TAIL_SLOW_THRESHOLD_MS = 110_000;
-export const DEFAULT_FILLER_BACKFILL_PRE_SPLIT_TARGET_MS = 72_000;
-export const DEFAULT_FILLER_BACKFILL_PREDICTED_OUTPUT_TOKEN_TARGET = 6_200;
+export const DEFAULT_FILLER_BACKFILL_PRE_SPLIT_TARGET_MS = 82_000;
+export const DEFAULT_FILLER_BACKFILL_PREDICTED_OUTPUT_TOKEN_TARGET = 7_800;
 export const DEFAULT_FILLER_DISPATCH_QUEUE_BUFFER = 1;
 export const DEFAULT_FILLER_DISPATCH_MAX_EST_QUEUE_WAIT_MS = 60_000;
+export const DEFAULT_FILLER_DEFER_ALIGN_WAIT_MS = 5_000;
+export const DEFAULT_FILLER_DEFER_ALIGN_MAX_WAITERS = 2;
+export const DEFAULT_FILLER_SUSTAINED_MIN_RATE_PER_DAY = 55_000_000;
+export const DEFAULT_FILLER_SUSTAINED_MIN_UTIL_RATIO = 0.78;
+export const DEFAULT_FILLER_SUSTAINED_MIN_TOK_PER_REQ = 13_000;
+export const DEFAULT_FILLER_SUSTAINED_DEGRADE_DURATION_MS = 30 * 60_000;
 export const DEFAULT_FILLER_EMPTY_RETRY_DELAY_MS = 300;
 export type FillerOutputRichness = "balanced" | "compact";
 export const DEFAULT_FILLER_OUTPUT_RICHNESS: FillerOutputRichness = "balanced";
@@ -460,7 +466,257 @@ export type FillerConfig = {
   backfillPreSplitTargetMs: number;
   backfillPredictedOutputTokenTarget: number;
   prefetchAdvanceEnabled: boolean;
+  // R15 fast startup warmup prefetch, slot-release defer alignment & 60m sustained guard
+  startupWarmupPrefetchEnabled: boolean;
+  deferAlignEnabled: boolean;
+  deferAlignWaitMs: number;
+  deferAlignMaxWaiters: number;
+  sustainedGuardEnabled: boolean;
+  sustainedMinRatePerDay: number;
+  sustainedMinUtilRatio: number;
+  sustainedMinTokPerReq: number;
+  sustainedDegradeDurationMs: number;
 };
+
+export type SustainedGuardDegradeReason =
+  | "rate_below_threshold"
+  | "util_below_threshold"
+  | "tok_req_below_threshold";
+
+export type SustainedGuardDecision = {
+  enabled: boolean;
+  status:
+    | "disabled"
+    | "insufficient_window"
+    | "healthy"
+    | "watching"
+    | "degraded_boosting"
+    | "degraded_blocked_by_safety";
+  alert: boolean;
+  boostActive: boolean;
+  reasons: SustainedGuardDegradeReason[];
+  belowThresholdSeconds: number;
+  degradeDurationTargetSeconds: number;
+  blockedReason: string | null;
+  backfillPreSplitTargetBoostMs: number;
+  backfillOutputTargetBoostTokens: number;
+  deepShortCapBoostItems: number;
+  appliedActions: string[];
+  thresholds: {
+    minRatePerDay: number;
+    minUtilRatio: number;
+    minTokPerReq: number;
+    degradeDurationMs: number;
+  };
+  observed: {
+    ratePerDay: number | null;
+    utilRatio60m: number | null;
+    avgTokPerReq60m: number | null;
+    windowActualSeconds: number;
+    splitRate60m: number | null;
+    successRate: number | null;
+    recent429Count: number;
+  };
+};
+
+/**
+ * R15: Pure evaluator for the 60-minute sustained throughput guard.
+ * Monitors true 60m rate / util / tok/req and, ONLY when sustained below
+ * threshold for `degradeDurationMs` (default 30m) AND all safety invariants
+ * hold (normal quota, 0 recent 429s, splitRate < 0.08, successRate >= 0.99),
+ * authorizes bounded adaptive nudges (gentle backfill pre-split relaxation +
+ * deep short batch +2) while emitting an alert field for operators.
+ */
+export function evaluateSustainedThroughputGuard(params: {
+  enabled: boolean;
+  nowMs: number;
+  sustainedBelowSinceMs: number | null;
+  quotaState: GatewayQuotaState;
+  windowActualSeconds: number;
+  ratePerDay: number | null;
+  utilRatio60m: number | null;
+  avgTokPerReq60m: number | null;
+  splitRate60m: number | null;
+  successRate: number | null;
+  recent429Count: number;
+  hasPendingWork: boolean;
+  minRatePerDay: number;
+  minUtilRatio: number;
+  minTokPerReq: number;
+  degradeDurationMs: number;
+}): {
+  decision: SustainedGuardDecision;
+  nextSustainedBelowSinceMs: number | null;
+} {
+  const degradeDurationMs = Math.max(60_000, Math.floor(params.degradeDurationMs));
+  const thresholds = {
+    minRatePerDay: Math.max(1_000_000, Math.floor(params.minRatePerDay)),
+    minUtilRatio: Math.max(0.1, Math.min(0.98, params.minUtilRatio)),
+    minTokPerReq: Math.max(2_000, Math.floor(params.minTokPerReq)),
+    degradeDurationMs,
+  };
+  const observed = {
+    ratePerDay: params.ratePerDay,
+    utilRatio60m: params.utilRatio60m,
+    avgTokPerReq60m: params.avgTokPerReq60m,
+    windowActualSeconds: Number(Math.max(0, params.windowActualSeconds).toFixed(1)),
+    splitRate60m: params.splitRate60m,
+    successRate: params.successRate,
+    recent429Count: Math.max(0, Math.floor(params.recent429Count)),
+  };
+  const makeBase = (
+    overrides: Partial<SustainedGuardDecision>,
+  ): SustainedGuardDecision => ({
+    enabled: params.enabled,
+    status: "healthy",
+    alert: false,
+    boostActive: false,
+    reasons: [],
+    belowThresholdSeconds: 0,
+    degradeDurationTargetSeconds: Math.round(degradeDurationMs / 1_000),
+    blockedReason: null,
+    backfillPreSplitTargetBoostMs: 0,
+    backfillOutputTargetBoostTokens: 0,
+    deepShortCapBoostItems: 0,
+    appliedActions: [],
+    thresholds,
+    observed,
+    ...overrides,
+  });
+
+  if (!params.enabled) {
+    return {
+      decision: makeBase({ status: "disabled" }),
+      nextSustainedBelowSinceMs: null,
+    };
+  }
+  if (!params.hasPendingWork) {
+    return {
+      decision: makeBase({
+        status: "healthy",
+        blockedReason: "no_pending_work",
+      }),
+      nextSustainedBelowSinceMs: null,
+    };
+  }
+  // Require at least 5 minutes of actual data so deploy cold start never false-alarms.
+  if (params.windowActualSeconds < 300 && params.ratePerDay === null) {
+    return {
+      decision: makeBase({ status: "insufficient_window" }),
+      nextSustainedBelowSinceMs: params.sustainedBelowSinceMs,
+    };
+  }
+
+  const reasons: SustainedGuardDegradeReason[] = [];
+  if (
+    typeof params.ratePerDay === "number" &&
+    Number.isFinite(params.ratePerDay) &&
+    params.ratePerDay < thresholds.minRatePerDay
+  ) {
+    reasons.push("rate_below_threshold");
+  }
+  if (
+    params.windowActualSeconds >= 300 &&
+    typeof params.utilRatio60m === "number" &&
+    Number.isFinite(params.utilRatio60m) &&
+    params.utilRatio60m < thresholds.minUtilRatio
+  ) {
+    reasons.push("util_below_threshold");
+  }
+  if (
+    typeof params.avgTokPerReq60m === "number" &&
+    Number.isFinite(params.avgTokPerReq60m) &&
+    params.avgTokPerReq60m < thresholds.minTokPerReq
+  ) {
+    reasons.push("tok_req_below_threshold");
+  }
+
+  if (reasons.length === 0) {
+    return {
+      decision: makeBase({ status: "healthy" }),
+      nextSustainedBelowSinceMs: null,
+    };
+  }
+
+  const sinceMs = params.sustainedBelowSinceMs ?? params.nowMs;
+  const elapsedMs = Math.max(0, params.nowMs - sinceMs);
+  const belowThresholdSeconds = Math.round(elapsedMs / 1_000);
+  if (elapsedMs < degradeDurationMs) {
+    return {
+      decision: makeBase({
+        status: "watching",
+        reasons,
+        belowThresholdSeconds,
+      }),
+      nextSustainedBelowSinceMs: sinceMs,
+    };
+  }
+
+  // Sustained >= degradeDurationMs: verify strict safety guardrails before boosting.
+  let blockedReason: string | null = null;
+  if (params.quotaState !== "normal") {
+    blockedReason = `quota_${params.quotaState}`;
+  } else if (observed.recent429Count > 0) {
+    blockedReason = "recent_429_active";
+  } else if (
+    typeof params.successRate === "number" &&
+    params.successRate < 0.99
+  ) {
+    blockedReason = "success_rate_below_0_99";
+  } else if (
+    typeof params.splitRate60m === "number" &&
+    params.splitRate60m >= 0.08
+  ) {
+    blockedReason = "split_rate_elevated";
+  }
+
+  if (blockedReason) {
+    return {
+      decision: makeBase({
+        status: "degraded_blocked_by_safety",
+        alert: true,
+        boostActive: false,
+        reasons,
+        belowThresholdSeconds,
+        blockedReason,
+      }),
+      nextSustainedBelowSinceMs: sinceMs,
+    };
+  }
+
+  const appliedActions: string[] = [];
+  let backfillPreSplitTargetBoostMs = 0;
+  let backfillOutputTargetBoostTokens = 0;
+  let deepShortCapBoostItems = 0;
+  if (
+    reasons.includes("tok_req_below_threshold") ||
+    reasons.includes("rate_below_threshold")
+  ) {
+    backfillPreSplitTargetBoostMs = 8_000;
+    backfillOutputTargetBoostTokens = 800;
+    appliedActions.push("relax_backfill_presplit_+8s_+800out");
+    deepShortCapBoostItems = 2;
+    appliedActions.push("raise_deep_short_cap_+2");
+  } else if (reasons.includes("util_below_threshold")) {
+    deepShortCapBoostItems = 2;
+    appliedActions.push("raise_deep_short_cap_+2");
+  }
+
+  return {
+    decision: makeBase({
+      status: "degraded_boosting",
+      alert: true,
+      boostActive: true,
+      reasons,
+      belowThresholdSeconds,
+      backfillPreSplitTargetBoostMs,
+      backfillOutputTargetBoostTokens,
+      deepShortCapBoostItems,
+      appliedActions,
+    }),
+    nextSustainedBelowSinceMs: sinceMs,
+  };
+}
 
 export type FillerDispatchGateReason =
   | "ok"
@@ -901,37 +1157,41 @@ export function estimateEnrichmentOutputWeight(
   mode: "backfill" | "deep_analysis" = "backfill",
 ): number {
   const isDeep = mode === "deep_analysis";
+  // R15: Calibrated deep_analysis weights against production telemetry
+  // (12-item deep batches finished in ~30.7s with ~4.2k output tokens vs
+  // 16,384 cap), allowing deep short=16 / medium=12 / long=8 safely while
+  // preserving conservative backfill weights (14 / 12 / 8).
   const base =
     richness === "compact"
       ? bucket === "short"
         ? isDeep
-          ? 760
+          ? 640
           : 680
         : bucket === "medium"
           ? isDeep
-            ? 940
+            ? 820
             : 840
           : bucket === "long"
             ? isDeep
-              ? 1_450
+              ? 1_220
               : 1_250
             : isDeep
-              ? 2_400
+              ? 2_000
               : 2_000
       : bucket === "short"
         ? isDeep
-          ? 960
+          ? 760
           : 880
         : bucket === "medium"
           ? isDeep
-            ? 1_150
+            ? 980
             : 1_020
           : bucket === "long"
             ? isDeep
-              ? 1_850
+              ? 1_480
               : 1_540
             : isDeep
-              ? 3_200
+              ? 2_600
               : 2_600;
   const riskMultiplier =
     riskTier === "high" ? (richness === "compact" ? 1.2 : 1.25) : 1;
@@ -939,10 +1199,10 @@ export function estimateEnrichmentOutputWeight(
 }
 
 /**
- * R12: Reverse-derives the maximum safe item count per (mode, sizeBucket, riskTier)
+ * R12/R15: Reverse-derives the maximum safe item count per (mode, sizeBucket, riskTier)
  * from the MegaSeek 16,384 output token ceiling (shared by DeepSeek reasoning +
  * structured JSON output). Calibrated separately for backfill vs deep_analysis so
- * short batches no longer overshoot 16,384 and trigger truncation/empty splits.
+ * short batches stay cleanly below 16,384 without artificial under-packing on deep.
  */
 export function deriveEnrichmentBucketCapFromOutputBudget(params: {
   mode: "backfill" | "deep_analysis";
@@ -964,7 +1224,7 @@ export function deriveEnrichmentBucketCapFromOutputBudget(params: {
     ),
   );
   const safetyHeadroom = Math.ceil(budget * 0.1);
-  const baseReasoningOverhead = params.mode === "deep_analysis" ? 3_200 : 2_400;
+  const baseReasoningOverhead = 2_400;
   const usableOutputBudget = Math.max(
     2_048,
     budget - safetyHeadroom - baseReasoningOverhead,
@@ -1505,6 +1765,57 @@ export function fillerConfigFromEnv(
       env,
       "AI_FILLER_PREFETCH_ADVANCE_ENABLED",
       true,
+    ),
+    startupWarmupPrefetchEnabled: envFlag(
+      env,
+      "AI_FILLER_STARTUP_WARMUP_PREFETCH_ENABLED",
+      true,
+    ),
+    deferAlignEnabled: envFlag(env, "AI_FILLER_DEFER_ALIGN_ENABLED", true),
+    deferAlignWaitMs: envPositiveInt(
+      env,
+      "AI_FILLER_DEFER_ALIGN_WAIT_MS",
+      DEFAULT_FILLER_DEFER_ALIGN_WAIT_MS,
+      250,
+      15_000,
+    ),
+    deferAlignMaxWaiters: envPositiveInt(
+      env,
+      "AI_FILLER_DEFER_ALIGN_MAX_WAITERS",
+      DEFAULT_FILLER_DEFER_ALIGN_MAX_WAITERS,
+      1,
+      4,
+    ),
+    sustainedGuardEnabled: envFlag(
+      env,
+      "AI_FILLER_SUSTAINED_GUARD_ENABLED",
+      true,
+    ),
+    sustainedMinRatePerDay: envPositiveInt(
+      env,
+      "AI_FILLER_SUSTAINED_MIN_RATE_PER_DAY",
+      DEFAULT_FILLER_SUSTAINED_MIN_RATE_PER_DAY,
+      5_000_000,
+      95_000_000,
+    ),
+    sustainedMinUtilRatio: (() => {
+      const parsed = Number(env.AI_FILLER_SUSTAINED_MIN_UTIL_RATIO);
+      if (!Number.isFinite(parsed)) return DEFAULT_FILLER_SUSTAINED_MIN_UTIL_RATIO;
+      return Math.max(0.1, Math.min(0.98, parsed));
+    })(),
+    sustainedMinTokPerReq: envPositiveInt(
+      env,
+      "AI_FILLER_SUSTAINED_MIN_TOK_PER_REQ",
+      DEFAULT_FILLER_SUSTAINED_MIN_TOK_PER_REQ,
+      2_000,
+      40_000,
+    ),
+    sustainedDegradeDurationMs: envPositiveInt(
+      env,
+      "AI_FILLER_SUSTAINED_DEGRADE_DURATION_MS",
+      DEFAULT_FILLER_SUSTAINED_DEGRADE_DURATION_MS,
+      60_000,
+      3 * 60 * 60_000,
     ),
   };
 }
@@ -2683,8 +2994,12 @@ type PrefetchedDuplicateSnapshot = {
 };
 
 @Injectable()
-export class AiFillerService {
+export class AiFillerService implements OnModuleInit {
   private readonly logger = new Logger(AiFillerService.name);
+  private readonly processStartedAtMs = Date.now();
+  private firstDispatchAtMs = 0;
+  private startupPrefetchTriggered = false;
+  private startupPrefetchReadyAtMs = 0;
   private autoRotationCursor = 0;
   private readonly lastRunAtByKind: Partial<Record<FillerWorkloadKind, number>> =
     {};
@@ -2818,6 +3133,23 @@ export class AiFillerService {
     atMs: number;
     reason: FillerDispatchGateReason;
   }> = [];
+  // R15: Event-driven slot-release listeners + defer-align telemetry + 60m sustained guard state
+  private readonly slotReleaseListeners = new Set<() => void>();
+  private activeDeferAlignWaiters = 0;
+  private readonly deferAlignEvents: Array<{
+    atMs: number;
+    aligned: boolean;
+    waitMs: number;
+  }> = [];
+  private sustainedBelowSinceMs: number | null = null;
+  private lastDbSustained60m: {
+    updatedAtMs: number;
+    windowActualSeconds: number;
+    settledTokens: number;
+    requests: number;
+    avgTokensPerRequest: number | null;
+    settledRatePerDay: number | null;
+  } | null = null;
   private lastBatchCompletedAtMs = 0;
   private lastBatchSlotReleasedAtMs = 0;
   private totalDuplicateSkips = 0;
@@ -2827,6 +3159,39 @@ export class AiFillerService {
     private readonly gateway: AiGatewayService,
     private readonly productAi: ProductAiService,
   ) {}
+
+  onModuleInit(): void {
+    if (process.env.NODE_ENV?.trim().toLowerCase() === "test") return;
+    const cfg = this.config();
+    const opsSwitches = readAiOpsSwitches();
+    if (
+      !cfg.enabled ||
+      !cfg.prefetchEnabled ||
+      !cfg.startupWarmupPrefetchEnabled ||
+      opsSwitches.egressDisabled ||
+      opsSwitches.backgroundDisabled
+    ) {
+      return;
+    }
+    this.startupPrefetchTriggered = true;
+    const now = new Date();
+    // R15: Pre-warm all 3 main prefetch queues asynchronously on API boot so
+    // the very first worker cycle after deploy hits warm cache (~0ms DB fetch).
+    if (cfg.switches.backfill) {
+      this.triggerEnrichmentPrefetch("backfill", cfg, cfg.maxBatchesPerCycle, now);
+    }
+    if (cfg.switches.deep_analysis) {
+      this.triggerEnrichmentPrefetch(
+        "deep_analysis",
+        cfg,
+        cfg.maxBatchesPerCycle,
+        now,
+      );
+    }
+    if (cfg.switches.duplicate_detection) {
+      this.triggerDuplicatePrefetch(cfg, cfg.maxBatchesPerCycle, now);
+    }
+  }
 
   private liveAdmissionState(
     quotaState: GatewayQuotaState,
@@ -2850,6 +3215,9 @@ export class AiFillerService {
       admission.setBackgroundMaxConcurrency?.(opsSwitches.backgroundMaxConcurrency);
       admission.setBackgroundRpmLimit?.(opsSwitches.backgroundRpmLimit);
       admission.setIdleSlotBorrowEnabled?.(opsSwitches.idleSlotBorrowEnabled);
+      admission.setIdleSlotBorrowStartupWarmupMs?.(
+        opsSwitches.idleSlotBorrowStartupWarmupMs,
+      );
       admission.setStepped429RecoveryPolicy?.({
         enabled: opsSwitches.stepped429RecoveryEnabled,
         shortCooldownMs: opsSwitches.idleSlotBorrow429ShortCooldownMs,
@@ -2944,6 +3312,76 @@ export class AiFillerService {
     }
   }
 
+  private recordDeferAlignEvent(
+    atMs: number,
+    aligned: boolean,
+    waitMs: number,
+  ): void {
+    this.deferAlignEvents.push({
+      atMs,
+      aligned,
+      waitMs: Math.max(0, Math.round(waitMs)),
+    });
+    const cutoff = atMs - FILLER_LONG_TIMING_WINDOW_MS;
+    while (
+      this.deferAlignEvents.length > 0 &&
+      this.deferAlignEvents[0]!.atMs < cutoff
+    ) {
+      this.deferAlignEvents.shift();
+    }
+    if (this.deferAlignEvents.length > MAX_FILLER_TIMING_EVENTS) {
+      this.deferAlignEvents.splice(
+        0,
+        this.deferAlignEvents.length - MAX_FILLER_TIMING_EVENTS,
+      );
+    }
+  }
+
+  /**
+   * R15: Event-driven wait for ANY filler dispatch slot or global admission
+   * lease release so deferred cycles wake in <1ms instead of waiting up to
+   * 6s for the next BullMQ repeatable tick.
+   */
+  private waitForSlotRelease(maxWaitMs: number): Promise<boolean> {
+    const boundedMs = Math.max(10, Math.floor(maxWaitMs));
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let unsubAdmission: (() => void) | undefined;
+      const listener = () => finish(true);
+      const finish = (released: boolean) => {
+        if (settled) return;
+        settled = true;
+        if (timer) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        this.slotReleaseListeners.delete(listener);
+        unsubAdmission?.();
+        unsubAdmission = undefined;
+        resolve(released);
+      };
+      this.slotReleaseListeners.add(listener);
+      if (typeof this.gateway.globalAdmission?.onLeaseReleased === "function") {
+        unsubAdmission = this.gateway.globalAdmission.onLeaseReleased(listener);
+      }
+      timer = setTimeout(() => finish(false), boundedMs);
+      timer.unref?.();
+    });
+  }
+
+  private notifySlotReleased(): void {
+    if (this.slotReleaseListeners.size === 0) return;
+    const listeners = [...this.slotReleaseListeners];
+    for (const listener of listeners) {
+      try {
+        listener();
+      } catch {
+        // Ignore listener errors so slot release never stalls.
+      }
+    }
+  }
+
   private acquireFillerDispatchSlot(
     maxConcurrent: number | (() => number),
     shouldContinue?: () => boolean,
@@ -2960,6 +3398,7 @@ export class AiFillerService {
     if (shouldContinue && !shouldContinue()) return Promise.resolve(null);
     if (this.activeDispatchCount < resolveCap()) {
       this.activeDispatchCount += 1;
+      if (this.firstDispatchAtMs === 0) this.firstDispatchAtMs = Date.now();
       return Promise.resolve(this.createDispatchRelease());
     }
     if (
@@ -2988,6 +3427,7 @@ export class AiFillerService {
         }
         if (this.activeDispatchCount < resolveCap()) {
           this.activeDispatchCount += 1;
+          if (this.firstDispatchAtMs === 0) this.firstDispatchAtMs = Date.now();
           cleanupAndResolve(this.createDispatchRelease());
           return;
         }
@@ -3016,7 +3456,7 @@ export class AiFillerService {
       released = true;
       this.lastBatchSlotReleasedAtMs = Date.now();
       this.activeDispatchCount = Math.max(0, this.activeDispatchCount - 1);
-      // Wake waiters cleanly (tryWake checks live cap & re-queues if full)
+      // Wake queued batch waiters cleanly (tryWake checks live cap & re-queues if full)
       const count = this.dispatchWaiters.length;
       for (let i = 0; i < count; i += 1) {
         const next = this.dispatchWaiters.shift();
@@ -3025,6 +3465,8 @@ export class AiFillerService {
         next();
         if (this.activeDispatchCount > before) break;
       }
+      // R15: Notify any event-aligned deferred callers immediately on slot release
+      this.notifySlotReleased();
     };
   }
 
@@ -4295,8 +4737,54 @@ export class AiFillerService {
     };
 
     const prefetchAttempts60m = prefetchHits60m + prefetchMisses60m;
+    const windowSeconds = Math.round(FILLER_LONG_TIMING_WINDOW_MS / 1_000);
+    const earliestTimingAtMs =
+      this.timingEvents.length > 0 ? this.timingEvents[0]!.atMs : nowMs;
+    const windowOriginMs = Math.min(this.processStartedAtMs, earliestTimingAtMs);
+    const windowActualMs = Math.max(
+      1_000,
+      Math.min(FILLER_LONG_TIMING_WINDOW_MS, Math.max(0, nowMs - windowOriginMs)),
+    );
+    const windowActualSeconds = Number((windowActualMs / 1_000).toFixed(1));
+    const isFullWindow = windowActualMs >= FILLER_LONG_TIMING_WINDOW_MS - 1_000;
+    const inMemorySettledRatePerDay60m =
+      settledTokens60m > 0
+        ? Math.round((settledTokens60m / windowActualMs) * 86_400_000)
+        : null;
+    const currentQuotaState: GatewayQuotaState =
+      typeof this.gateway.tokenBucketSnapshot === "function"
+        ? this.gateway.tokenBucketSnapshot(nowMs).quotaState
+        : "normal";
+    const slotUtil60m =
+      typeof this.gateway.globalAdmission?.slotUtilizationSnapshot ===
+      "function"
+        ? this.gateway.globalAdmission.slotUtilizationSnapshot(
+            nowMs,
+            currentQuotaState,
+            FILLER_LONG_TIMING_WINDOW_MS,
+          )
+        : null;
+    const dbSustained60m =
+      this.lastDbSustained60m &&
+      nowMs - this.lastDbSustained60m.updatedAtMs <= 10 * 60_000
+        ? {
+            windowActualSeconds: this.lastDbSustained60m.windowActualSeconds,
+            settledTokens: this.lastDbSustained60m.settledTokens,
+            requests: this.lastDbSustained60m.requests,
+            avgTokensPerRequest: this.lastDbSustained60m.avgTokensPerRequest,
+            settledRatePerDay: this.lastDbSustained60m.settledRatePerDay,
+            crossRestartBacked: true as const,
+          }
+        : null;
+
     return {
-      windowSeconds: Math.round(FILLER_LONG_TIMING_WINDOW_MS / 1_000),
+      windowSeconds,
+      windowActualSeconds,
+      isFullWindow,
+      utilizationRatio60m: slotUtil60m?.utilizationRatio ?? null,
+      avgConcurrency60m: slotUtil60m?.avgConcurrency ?? null,
+      inMemorySettledRatePerDay60m,
+      dbSustained60m,
       requests60m,
       splits60m,
       preSplits60m,
@@ -4337,6 +4825,54 @@ export class AiFillerService {
     };
   }
 
+  private evaluateLiveSustainedGuard(params: {
+    cfg: FillerConfig;
+    nowMs: number;
+    quotaState: GatewayQuotaState;
+    hasPendingWork: boolean;
+    longWindow60m?: ReturnType<AiFillerService["buildLongWindow60m"]>;
+  }): SustainedGuardDecision {
+    const longWindow = params.longWindow60m ?? this.buildLongWindow60m(params.nowMs);
+    const recent429Count =
+      typeof this.gateway.globalAdmission?.recentRateLimitCount === "function"
+        ? this.gateway.globalAdmission.recentRateLimitCount(params.nowMs)
+        : 0;
+    const runStats = this.buildTodayRunStats(new Date(params.nowMs));
+    const preferredRatePerDay =
+      longWindow.dbSustained60m?.settledRatePerDay ??
+      (longWindow.windowActualSeconds >= 300
+        ? longWindow.inMemorySettledRatePerDay60m
+        : null);
+    const preferredAvgTokReq =
+      longWindow.avgTokensPerRequest60m ??
+      longWindow.dbSustained60m?.avgTokensPerRequest ??
+      null;
+    const preferredWindowActualSeconds = Math.max(
+      longWindow.windowActualSeconds,
+      longWindow.dbSustained60m?.windowActualSeconds ?? 0,
+    );
+    const evaluated = evaluateSustainedThroughputGuard({
+      enabled: params.cfg.sustainedGuardEnabled,
+      nowMs: params.nowMs,
+      sustainedBelowSinceMs: this.sustainedBelowSinceMs,
+      quotaState: params.quotaState,
+      windowActualSeconds: preferredWindowActualSeconds,
+      ratePerDay: preferredRatePerDay,
+      utilRatio60m: longWindow.utilizationRatio60m,
+      avgTokPerReq60m: preferredAvgTokReq,
+      splitRate60m: longWindow.splitRate60m,
+      successRate: runStats.todayRunStatsSummary.successRate,
+      recent429Count,
+      hasPendingWork: params.hasPendingWork,
+      minRatePerDay: params.cfg.sustainedMinRatePerDay,
+      minUtilRatio: params.cfg.sustainedMinUtilRatio,
+      minTokPerReq: params.cfg.sustainedMinTokPerReq,
+      degradeDurationMs: params.cfg.sustainedDegradeDurationMs,
+    });
+    this.sustainedBelowSinceMs = evaluated.nextSustainedBelowSinceMs;
+    return evaluated.decision;
+  }
+
   private buildDispatchGateSnapshot(
     cfg: FillerConfig,
     nowMs: number,
@@ -4351,6 +4887,12 @@ export class AiFillerService {
     ) {
       this.dispatchGateEvents.shift();
     }
+    while (
+      this.deferAlignEvents.length > 0 &&
+      this.deferAlignEvents[0]!.atMs < cutoff60m
+    ) {
+      this.deferAlignEvents.shift();
+    }
     let deferredCount15m = 0;
     const deferredByReason15m: Partial<Record<FillerDispatchGateReason, number>> =
       {};
@@ -4359,6 +4901,18 @@ export class AiFillerService {
         deferredCount15m += 1;
         deferredByReason15m[ev.reason] =
           (deferredByReason15m[ev.reason] ?? 0) + 1;
+      }
+    }
+    let deferAlignedHits15m = 0;
+    let deferAlignedTimeouts15m = 0;
+    let deferAlignWaitSum15m = 0;
+    let deferAlignTotal15m = 0;
+    for (const ev of this.deferAlignEvents) {
+      if (ev.atMs >= cutoff15m) {
+        deferAlignTotal15m += 1;
+        deferAlignWaitSum15m += ev.waitMs;
+        if (ev.aligned) deferAlignedHits15m += 1;
+        else deferAlignedTimeouts15m += 1;
       }
     }
     const decision = this.evaluateLiveDispatchGate(
@@ -4374,6 +4928,16 @@ export class AiFillerService {
       deferredCount15m,
       deferredCount60m: this.dispatchGateEvents.length,
       deferredByReason15m,
+      deferAlignEnabled: cfg.deferAlignEnabled,
+      deferAlignWaitMs: cfg.deferAlignWaitMs,
+      deferAlignMaxWaiters: cfg.deferAlignMaxWaiters,
+      activeDeferAlignWaiters: this.activeDeferAlignWaiters,
+      deferAlignedHits15m,
+      deferAlignedTimeouts15m,
+      avgDeferAlignWaitMs15m:
+        deferAlignTotal15m > 0
+          ? Math.round(deferAlignWaitSum15m / deferAlignTotal15m)
+          : null,
       prefetchAdvanceEnabled: cfg.prefetchAdvanceEnabled,
       prefetchQueueDepthTarget: cfg.prefetchQueueDepth,
       prefetchQueueDepths: {
@@ -4843,6 +5407,7 @@ export class AiFillerService {
     }
 
     let recentWindowSettledTokens = 0;
+    let recentWindowRequests = 0;
     for (const row of recentTaskRuns as Array<{
       task: string;
       status?: string | null;
@@ -4851,18 +5416,22 @@ export class AiFillerService {
         inputTokens?: number | null;
         outputTokens?: number | null;
       };
+      _count?: { _all?: number };
     }>) {
       if (!FILLER_AI_TASK_SET.has(row.task)) continue;
       const reserved = Number(row._sum?.quotaReservation ?? 0);
       const measured =
         Number(row._sum?.inputTokens ?? 0) + Number(row._sum?.outputTokens ?? 0);
+      const reqCount = Number(row._count?._all ?? 0);
       const status = row.status ?? "succeeded";
       if (status === "failed") {
         if (measured > 0) {
           recentWindowSettledTokens += Math.min(reserved, measured);
+          recentWindowRequests += reqCount;
         }
       } else if (status !== "running" && status !== "cached") {
         recentWindowSettledTokens += reserved;
+        recentWindowRequests += reqCount;
       }
     }
     const effectiveRecentWindowMs = Math.max(
@@ -4875,6 +5444,17 @@ export class AiFillerService {
             (recentWindowSettledTokens / effectiveRecentWindowMs) * 86_400_000,
           )
         : null;
+    this.lastDbSustained60m = {
+      updatedAtMs: now.getTime(),
+      windowActualSeconds: Number((effectiveRecentWindowMs / 1_000).toFixed(1)),
+      settledTokens: recentWindowSettledTokens,
+      requests: recentWindowRequests,
+      avgTokensPerRequest:
+        recentWindowRequests > 0
+          ? Math.round(recentWindowSettledTokens / recentWindowRequests)
+          : null,
+      settledRatePerDay,
+    };
 
     const totalMarketTargets = MARKET_CONTENT_SEGMENTS.length * 2;
     const processedMarketTargets = Math.min(
@@ -4947,6 +5527,9 @@ export class AiFillerService {
       );
       this.gateway.globalAdmission.setIdleSlotBorrowEnabled(
         opsSwitches.idleSlotBorrowEnabled,
+      );
+      this.gateway.globalAdmission.setIdleSlotBorrowStartupWarmupMs?.(
+        opsSwitches.idleSlotBorrowStartupWarmupMs,
       );
       if (
         typeof this.gateway.globalAdmission.setStepped429RecoveryPolicy ===
@@ -5026,6 +5609,34 @@ export class AiFillerService {
       effectiveBgConcurrency,
     );
     const zeroIdleReasons15m = slotUtilization15m?.zeroIdleReasons ?? null;
+    const hasPendingWork =
+      backfillRemaining + deepAnalysisRemaining + duplicateRemaining > 0;
+    const sustainedGuard = this.evaluateLiveSustainedGuard({
+      cfg,
+      nowMs,
+      quotaState: currentQuotaStateForGate,
+      hasPendingWork,
+      longWindow60m,
+    });
+    const fillerWarmupMs =
+      this.firstDispatchAtMs > 0
+        ? Math.max(0, this.firstDispatchAtMs - this.processStartedAtMs)
+        : Math.max(0, nowMs - this.processStartedAtMs);
+    const warmup = {
+      processStartedAt: new Date(this.processStartedAtMs).toISOString(),
+      firstDispatchAt:
+        this.firstDispatchAtMs > 0
+          ? new Date(this.firstDispatchAtMs).toISOString()
+          : null,
+      warmupDurationSeconds: Number((fillerWarmupMs / 1_000).toFixed(2)),
+      admissionWarmupSeconds: slotUtilization15m?.startupWarmupSeconds ?? null,
+      startupPrefetchEnabled: cfg.startupWarmupPrefetchEnabled,
+      startupPrefetchTriggered: this.startupPrefetchTriggered,
+      startupPrefetchReadyAt:
+        this.startupPrefetchReadyAtMs > 0
+          ? new Date(this.startupPrefetchReadyAtMs).toISOString()
+          : null,
+    };
 
     return {
       enabled: cfg.enabled,
@@ -5044,6 +5655,8 @@ export class AiFillerService {
         preSplitTargetMs: cfg.backfillPreSplitTargetMs,
         predictedOutputTokenTarget: cfg.backfillPredictedOutputTokenTarget,
       },
+      warmup,
+      sustainedGuard,
       dispatchGate,
       queueWaitByKind15m: cycleTiming15m.queueWaitByKind15m,
       zeroIdleReasons15m,
@@ -5357,21 +5970,53 @@ export class AiFillerService {
     const currentNow = () => (useSyntheticNow ? effectiveNow : new Date());
     const cycleNowMs = currentNow().getTime();
 
-    // R14: Cycle-entry dispatch gate aligned with live effectiveBgConcurrency +
-    // external occupancy + queue-wait budget so concurrent worker cycles never
-    // pile up stale batches into a 90s gateway queue wait timeout.
-    const entryDispatchGate = this.evaluateLiveDispatchGate(
+    // R14/R15: Cycle-entry dispatch gate aligned with live effectiveBgConcurrency +
+    // external occupancy + queue-wait budget. When slot_queue_full hits and
+    // deferAlignEnabled is on, wait event-driven on slot release (default <=5s)
+    // before deferring so freed slots fill in <1ms instead of waiting up to 6s.
+    let entryDispatchGate = this.evaluateLiveDispatchGate(
       cfg,
       quotaState,
       baseEffectiveBatchConcurrency,
       cycleNowMs,
     );
+    if (
+      !entryDispatchGate.allowed &&
+      entryDispatchGate.reason === "slot_queue_full" &&
+      cfg.deferAlignEnabled &&
+      !useSyntheticNow &&
+      this.activeDeferAlignWaiters < cfg.deferAlignMaxWaiters
+    ) {
+      const alignStartMs = Date.now();
+      this.activeDeferAlignWaiters += 1;
+      try {
+        await this.waitForSlotRelease(cfg.deferAlignWaitMs);
+      } finally {
+        this.activeDeferAlignWaiters = Math.max(
+          0,
+          this.activeDeferAlignWaiters - 1,
+        );
+      }
+      const alignEndMs = Date.now();
+      entryDispatchGate = this.evaluateLiveDispatchGate(
+        cfg,
+        quotaState,
+        baseEffectiveBatchConcurrency,
+        alignEndMs,
+      );
+      this.recordDeferAlignEvent(
+        alignEndMs,
+        entryDispatchGate.allowed,
+        alignEndMs - alignStartMs,
+      );
+    }
     if (!entryDispatchGate.allowed) {
-      this.recordDispatchGateDeferred(entryDispatchGate.reason, cycleNowMs);
+      const deferNowMs = currentNow().getTime();
+      this.recordDispatchGateDeferred(entryDispatchGate.reason, deferNowMs);
       this.gateway.globalAdmission?.recordIdleHint?.(
         "dispatch_gate_deferred",
-        cycleNowMs,
-        cycleNowMs + 1_000,
+        deferNowMs,
+        deferNowMs + 1_000,
       );
       // R14: no prefetch warming on deferral — saturated slots mean DB scans
       // would only build stale queues; next admitted cycle prefetches.
@@ -5384,9 +6029,53 @@ export class AiFillerService {
         splits: 0,
         requests: 0,
         interrupted: false,
-        details: { dispatchGate: entryDispatchGate },
+        details: {
+          dispatchGate: {
+            ...entryDispatchGate,
+            suggestedRetryMs: cfg.deferAlignEnabled
+              ? Math.min(2_000, cfg.deferAlignWaitMs)
+              : 6_000,
+          },
+        },
       };
     }
+
+    // R15: Evaluate 60m sustained throughput guard. Only when sustained below
+    // threshold >=30m AND all safety checks pass (normal quota, 0 recent 429s,
+    // splitRate < 0.08, successRate >= 0.99), apply bounded pre-split & deep
+    // batch boost without touching RPM ceilings or egress guards.
+    const sustainedGuard = this.evaluateLiveSustainedGuard({
+      cfg,
+      nowMs: currentNow().getTime(),
+      quotaState,
+      hasPendingWork: true,
+    });
+    const effectiveCfg: FillerConfig = sustainedGuard.boostActive
+      ? {
+          ...cfg,
+          backfillPreSplitTargetMs: Math.min(
+            Math.max(cfg.backfillPreSplitTargetMs, cfg.longTailPreSplitTargetMs - 3_000),
+            cfg.backfillPreSplitTargetMs +
+              sustainedGuard.backfillPreSplitTargetBoostMs,
+          ),
+          backfillPredictedOutputTokenTarget: Math.min(
+            8_800,
+            cfg.backfillPredictedOutputTokenTarget +
+              sustainedGuard.backfillOutputTargetBoostTokens,
+          ),
+          deepShortBatchMax: Math.min(
+            18,
+            cfg.deepShortBatchMax + sustainedGuard.deepShortCapBoostItems,
+          ),
+          deepAnalysisBatchSize: Math.min(
+            18,
+            Math.max(
+              cfg.deepAnalysisBatchSize,
+              cfg.deepShortBatchMax + sustainedGuard.deepShortCapBoostItems,
+            ),
+          ),
+        }
+      : cfg;
 
     const effectiveBatchConcurrency = Math.max(
       1,
@@ -5422,7 +6111,7 @@ export class AiFillerService {
       try {
         const result = await this.runWorkload(
           kind,
-          cfg,
+          effectiveCfg,
           quotaState,
           primaryExecutedKind ? remainingBatchBudget : maxBatches,
           effectiveBatchConcurrency,
@@ -6393,6 +7082,9 @@ export class AiFillerService {
             promptPayloads,
             reservedIds,
           });
+          if (this.startupPrefetchTriggered && this.startupPrefetchReadyAtMs === 0) {
+            this.startupPrefetchReadyAtMs = completedAt.getTime();
+          }
           // R14: Chain-refill up to prefetchQueueDepth so concurrent cycles &
           // multi-kind pipelines stay warm instead of stalling at depth 1.
           if (
@@ -6539,6 +7231,9 @@ export class AiFillerService {
             candidates,
             reservedIds,
           });
+          if (this.startupPrefetchTriggered && this.startupPrefetchReadyAtMs === 0) {
+            this.startupPrefetchReadyAtMs = completedAt.getTime();
+          }
           if (
             cfg.prefetchAdvanceEnabled &&
             queue.length < cfg.prefetchQueueDepth &&
@@ -7222,6 +7917,27 @@ export class AiFillerService {
               batchShouldContinue,
               dispatchSlotOptions,
             );
+            if (
+              !activeReleaseDispatch &&
+              cfg.dispatchGateEnabled &&
+              cfg.deferAlignEnabled &&
+              batchShouldContinue()
+            ) {
+              const alignWaitStart = Date.now();
+              await this.waitForSlotRelease(cfg.deferAlignWaitMs);
+              if (batchShouldContinue()) {
+                activeReleaseDispatch = await this.acquireFillerDispatchSlot(
+                  resolveLiveDispatchCap,
+                  batchShouldContinue,
+                  dispatchSlotOptions,
+                );
+              }
+              this.recordDeferAlignEvent(
+                Date.now(),
+                Boolean(activeReleaseDispatch),
+                Date.now() - alignWaitStart,
+              );
+            }
             if (!activeReleaseDispatch) {
               if (cfg.dispatchGateEnabled) {
                 this.recordDispatchGateDeferred(
@@ -7229,7 +7945,9 @@ export class AiFillerService {
                   currentNow().getTime(),
                 );
               }
-              interrupted = true;
+              if (dispatchedTopLevelBatches === 0) {
+                interrupted = true;
+              }
               return;
             }
             const dispatchAcquiredAtMs = Date.now();
@@ -8382,6 +9100,27 @@ export class AiFillerService {
               dupShouldContinue,
               dupDispatchSlotOptions,
             );
+            if (
+              !activeReleaseDispatch &&
+              cfg.dispatchGateEnabled &&
+              cfg.deferAlignEnabled &&
+              dupShouldContinue()
+            ) {
+              const alignWaitStart = Date.now();
+              await this.waitForSlotRelease(cfg.deferAlignWaitMs);
+              if (dupShouldContinue()) {
+                activeReleaseDispatch = await this.acquireFillerDispatchSlot(
+                  resolveLiveDupDispatchCap,
+                  dupShouldContinue,
+                  dupDispatchSlotOptions,
+                );
+              }
+              this.recordDeferAlignEvent(
+                Date.now(),
+                Boolean(activeReleaseDispatch),
+                Date.now() - alignWaitStart,
+              );
+            }
             if (!activeReleaseDispatch) {
               if (cfg.dispatchGateEnabled) {
                 this.recordDispatchGateDeferred(
@@ -8389,7 +9128,9 @@ export class AiFillerService {
                   currentNow().getTime(),
                 );
               }
-              interrupted = true;
+              if (dispatchedTopLevelBatches === 0) {
+                interrupted = true;
+              }
               break;
             }
             const dispatchAcquiredAtMs = Date.now();

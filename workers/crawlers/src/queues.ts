@@ -1415,6 +1415,55 @@ export async function enqueueJimotyBootstrap(
 export async function scheduleJobs() {
   const paidAutomationEnabled = automaticPaidAiEnabled();
   const backgroundAiEnabled = automaticBackgroundAiEnabled();
+  const fillerEnabled =
+    backgroundAiEnabled &&
+    process.env.AI_FILLER_ENABLED?.trim().toLowerCase() !== "false";
+  const fillerStartupImmediate =
+    process.env.AI_FILLER_STARTUP_IMMEDIATE_ENABLED?.trim().toLowerCase() !==
+    "false";
+  // R15 fast startup warmup: resume & schedule ai-filler FIRST (before slow
+  // status-coverage and seller-backfill scans) and enqueue an immediate
+  // one-shot startup job so first dispatch after deploy drops from ~53s to <10s.
+  if (backgroundAiEnabled) {
+    await aiFillerQueue.resume();
+  }
+  for (const repeat of await aiFillerQueue.getRepeatableJobs()) {
+    if (
+      repeat.name === "run-ai-filler" ||
+      repeat.id?.startsWith("repeat-ai-filler")
+    )
+      await aiFillerQueue.removeRepeatableByKey(repeat.key);
+  }
+  if (fillerEnabled) {
+    await aiFillerQueue.add(
+      "run-ai-filler",
+      {},
+      {
+        jobId: "repeat-ai-filler",
+        repeat: {
+          every: Math.max(
+            5_000,
+            Number(process.env.AI_FILLER_INTERVAL_MS ?? 6_000),
+          ),
+        },
+        removeOnComplete: 100,
+        removeOnFail: 100,
+      },
+    );
+    if (fillerStartupImmediate) {
+      await aiFillerQueue
+        .add(
+          "run-ai-filler",
+          {},
+          {
+            jobId: `startup-ai-filler-${Math.floor(Date.now() / 15_000)}`,
+            removeOnComplete: 50,
+            removeOnFail: 50,
+          },
+        )
+        .catch(() => undefined);
+    }
+  }
   await compactPendingStatusJobs();
   await ensureStatusRefreshCoverage();
   await scheduleChinaComparisonJobs();
@@ -1449,35 +1498,7 @@ export async function scheduleJobs() {
     await Promise.all([
       titleTranslationQueue.resume(),
       detailTranslationQueue.resume(),
-      aiFillerQueue.resume(),
     ]);
-  }
-  for (const repeat of await aiFillerQueue.getRepeatableJobs()) {
-    if (
-      repeat.name === "run-ai-filler" ||
-      repeat.id?.startsWith("repeat-ai-filler")
-    )
-      await aiFillerQueue.removeRepeatableByKey(repeat.key);
-  }
-  if (
-    backgroundAiEnabled &&
-    process.env.AI_FILLER_ENABLED?.trim().toLowerCase() !== "false"
-  ) {
-    await aiFillerQueue.add(
-      "run-ai-filler",
-      {},
-      {
-        jobId: "repeat-ai-filler",
-        repeat: {
-          every: Math.max(
-            5_000,
-            Number(process.env.AI_FILLER_INTERVAL_MS ?? 6_000),
-          ),
-        },
-        removeOnComplete: 100,
-        removeOnFail: 100,
-      },
-    );
   }
   for (const repeat of await titleTranslationQueue.getRepeatableJobs()) {
     if (

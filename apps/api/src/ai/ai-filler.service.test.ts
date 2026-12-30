@@ -28,6 +28,7 @@ import {
   estimateBatchLlmDurationMs,
   estimateEnrichmentOutputWeight,
   evaluateFillerDispatchGate,
+  evaluateSustainedThroughputGuard,
   fillerConfigFromEnv,
   marketBriefDbPeriodStart,
   mergeDeepAnalysisDetailsZh,
@@ -764,10 +765,11 @@ describe("AiFillerService", () => {
       acc[kind] = (acc[kind] ?? 0) + 1;
       return acc;
     }, {});
-    // Exact weighted fair share over 9 cycles: backfill=4, deep_analysis=2, duplicate_detection=2, market_content=1
+    // Exact weighted fair share over 9 cycles (R15 default 3:3:2:1):
+    // backfill=3, deep_analysis=3, duplicate_detection=2, market_content=1
     expect(counts).toEqual({
-      backfill: 4,
-      deep_analysis: 2,
+      backfill: 3,
+      deep_analysis: 3,
       duplicate_detection: 2,
       market_content: 1,
     });
@@ -827,7 +829,7 @@ describe("AiFillerService", () => {
     expect(defaults).toMatchObject({
       enabled: true,
       backfillBatchSize: 14,
-      deepAnalysisBatchSize: 12,
+      deepAnalysisBatchSize: 16,
       duplicateGroupBatchSize: 12,
       adaptiveHealthyFloor: 10,
       adaptiveDegradedFloor: 4,
@@ -839,8 +841,8 @@ describe("AiFillerService", () => {
       failureCooldownMs: DEFAULT_FILLER_FAILURE_COOLDOWN_MS,
       marketRetryCooldownMs: 900_000,
       rotationWeights: {
-        backfill: 4,
-        deep_analysis: 2,
+        backfill: 3,
+        deep_analysis: 3,
         duplicate_detection: 2,
         market_content: 1,
       },
@@ -2485,7 +2487,7 @@ describe("AiFillerService", () => {
   it("R9: defaults to 14/12/16 batch sizes, healthyFloor=10, maxBatches=6, batchConcurrency=3; shrinks on output truncation, auto-falls back to legacy 10/10/12 when <95%, and reports borrowedSlot/effectiveBgConcurrency", async () => {
     const defaults = fillerConfigFromEnv({});
     expect(defaults.backfillBatchSize).toBe(14);
-    expect(defaults.deepAnalysisBatchSize).toBe(12);
+    expect(defaults.deepAnalysisBatchSize).toBe(16);
     expect(defaults.duplicateGroupBatchSize).toBe(12);
     expect(defaults.adaptiveHealthyFloor).toBe(10);
     expect(defaults.maxBatchesPerCycle).toBe(6);
@@ -2644,11 +2646,11 @@ describe("AiFillerService", () => {
       shortBatchMax: 14,
       mediumBatchMax: 12,
       longBatchMax: 8,
-      deepShortBatchMax: 12,
-      deepMediumBatchMax: 10,
-      deepLongBatchMax: 6,
+      deepShortBatchMax: 16,
+      deepMediumBatchMax: 12,
+      deepLongBatchMax: 8,
       highRiskBatchMax: 10,
-      deepHighRiskBatchMax: 8,
+      deepHighRiskBatchMax: 10,
       batchOutputWeightBudget: 12_800,
       descMaxChars: 900,
       dupMaxItemsPerBatch: 48,
@@ -3004,7 +3006,7 @@ describe("AiFillerService", () => {
     expect(estimateEnrichmentOutputWeight("short", "normal", "balanced")).toBe(880);
     expect(
       estimateEnrichmentOutputWeight("short", "normal", "balanced", "deep_analysis"),
-    ).toBe(960);
+    ).toBe(760);
 
     expect(
       classifySplitCause({ code: "INVALID_JSON", reason: "[TRUNCATED_JSON] cut" }),
@@ -3345,10 +3347,9 @@ describe("AiFillerService", () => {
       riskTier: "normal",
     });
     expect(bfShort.maxItems).toBe(14);
-    expect(deepShort.maxItems).toBe(12);
+    expect(deepShort.maxItems).toBe(16);
     expect(bfMed.maxItems).toBe(12);
-    expect(deepMed.maxItems).toBe(10);
-    expect(deepShort.maxItems).toBeLessThan(bfShort.maxItems);
+    expect(deepMed.maxItems).toBe(12);
 
     const cfgDefaults = fillerConfigFromEnv({});
     expect(
@@ -3356,31 +3357,31 @@ describe("AiFillerService", () => {
         mode: "deep_analysis",
         sizeBucket: "short",
         riskTier: "normal",
-        effectiveBatchSize: 12,
-        configuredBatchSize: 12,
+        effectiveBatchSize: 16,
+        configuredBatchSize: 16,
+        cfg: cfgDefaults,
+      }),
+    ).toBe(16);
+    expect(
+      bucketMaxItemsForEnrichment({
+        mode: "deep_analysis",
+        sizeBucket: "medium",
+        riskTier: "normal",
+        effectiveBatchSize: 16,
+        configuredBatchSize: 16,
         cfg: cfgDefaults,
       }),
     ).toBe(12);
     expect(
       bucketMaxItemsForEnrichment({
         mode: "deep_analysis",
-        sizeBucket: "medium",
-        riskTier: "normal",
-        effectiveBatchSize: 12,
-        configuredBatchSize: 12,
-        cfg: cfgDefaults,
-      }),
-    ).toBe(10);
-    expect(
-      bucketMaxItemsForEnrichment({
-        mode: "deep_analysis",
         sizeBucket: "long",
         riskTier: "normal",
-        effectiveBatchSize: 12,
-        configuredBatchSize: 12,
+        effectiveBatchSize: 16,
+        configuredBatchSize: 16,
         cfg: cfgDefaults,
       }),
-    ).toBe(6);
+    ).toBe(8);
 
     // 2. Public peer market context + price history summarizer (strictly public data)
     const peerCtx = selectNarrowPeerMarketContext(
@@ -3639,9 +3640,9 @@ describe("AiFillerService", () => {
     expect(Math.max(...deepBatchLengths)).toBeLessThanOrEqual(12);
 
     const st = await service.fillerStatus(t2);
-    // Transient empty retry must NOT shrink backfill short cap (stays 14)
+    // Transient empty retry must NOT shrink backfill short cap (stays 14; deep short 16)
     expect(st.cycleTiming15m.adaptiveBucketCaps.backfill.short).toBe(14);
-    expect(st.cycleTiming15m.adaptiveBucketCaps.deep_analysis.short).toBe(12);
+    expect(st.cycleTiming15m.adaptiveBucketCaps.deep_analysis.short).toBe(16);
     expect(st.cycleTiming15m.sameSliceRetries15m).toBe(1);
     expect(st.cycleTiming15m.splits15m).toBe(0);
     expect(st.cycleTiming15m.splitRate15m).toBe(0);
@@ -3668,6 +3669,8 @@ describe("AiFillerService", () => {
     vi.stubEnv("AI_FILLER_PREFETCH_ENABLED", "false");
     vi.stubEnv("AI_FILLER_MAX_BATCHES_PER_CYCLE", "2");
     vi.stubEnv("AI_FILLER_BATCH_CONCURRENCY", "1");
+    vi.stubEnv("AI_FILLER_DEEP_ANALYSIS_BATCH_SIZE", "12");
+    vi.stubEnv("AI_FILLER_DEEP_SHORT_BATCH_MAX", "12");
     const prismaTrunc = createPrismaMock();
     prismaTrunc.item.findMany
       .mockResolvedValueOnce(
@@ -4363,8 +4366,8 @@ describe("AiFillerService", () => {
     });
     expect(status.backfillTailGovernor).toMatchObject({
       enabled: true,
-      preSplitTargetMs: 72_000,
-      predictedOutputTokenTarget: 6_200,
+      preSplitTargetMs: 82_000,
+      predictedOutputTokenTarget: 7_800,
     });
 
     // K19 env rollback check
@@ -4379,6 +4382,394 @@ describe("AiFillerService", () => {
       backfillTailGovernorEnabled: false,
       prefetchAdvanceEnabled: false,
       prefetchQueueDepth: 2,
+    });
+  });
+
+  it("R15: relaxes backfill pre-split to 82s/7800, aligns deferred cycles event-driven on slot release, warms prefetch on startup, exposes true 60m windowActualSeconds + dbSustained60m + warmup, and enforces sustained 60m guard with safety bounds & env rollback", async () => {
+    // 1. Backfill pre-split relaxation: 10-item short batch (~6,500 out tok, ~70s)
+    //    no longer pre-splits under 82s/7800, whereas 14-item heavy batch (~8,820 out tok) still pre-splits cleanly!
+    const defaults = fillerConfigFromEnv({});
+    expect(defaults).toMatchObject({
+      backfillPreSplitTargetMs: 82_000,
+      backfillPredictedOutputTokenTarget: 7_800,
+      deepAnalysisBatchSize: 16,
+      deepShortBatchMax: 16,
+      deepMediumBatchMax: 12,
+      deepLongBatchMax: 8,
+      deepHighRiskBatchMax: 10,
+      startupWarmupPrefetchEnabled: true,
+      deferAlignEnabled: true,
+      deferAlignWaitMs: 5_000,
+      deferAlignMaxWaiters: 2,
+      sustainedGuardEnabled: true,
+      sustainedMinRatePerDay: 55_000_000,
+      sustainedMinUtilRatio: 0.78,
+      sustainedMinTokPerReq: 13_000,
+      sustainedDegradeDurationMs: 1_800_000,
+      rotationWeights: {
+        backfill: 3,
+        deep_analysis: 3,
+        duplicate_detection: 2,
+        market_content: 1,
+      },
+    });
+
+    const out10 = estimateBatchExpectedOutputTokens({
+      kind: "backfill",
+      sizeBucket: "short",
+      riskTier: "normal",
+      itemCount: 10,
+      estimatedOutputTokens: 16_384,
+      backfillTailCalibrated: true,
+    });
+    const dur10 = estimateBatchLlmDurationMs({
+      kind: "backfill",
+      sizeBucket: "short",
+      riskTier: "normal",
+      itemCount: 10,
+      totalInputChars: 12_000,
+      estimatedOutputTokens: 16_384,
+      backfillTailCalibrated: true,
+    });
+    expect(
+      planProactiveLongTailChunks(
+        Array.from({ length: 10 }, (_, i) => i),
+        {
+          enabled: true,
+          estimatedDurationMs: dur10,
+          targetMs: defaults.backfillPreSplitTargetMs,
+          predictedOutputTokens: out10,
+          outputTokenTarget: defaults.backfillPredictedOutputTokenTarget,
+          minChunkSize: 4,
+          maxChunks: 3,
+        },
+      ),
+    ).toMatchObject({ preSplit: false, preSplitReason: "none" });
+
+    const out14 = estimateBatchExpectedOutputTokens({
+      kind: "backfill",
+      sizeBucket: "short",
+      riskTier: "normal",
+      itemCount: 14,
+      estimatedOutputTokens: 16_384,
+      backfillTailCalibrated: true,
+    });
+    const dur14 = estimateBatchLlmDurationMs({
+      kind: "backfill",
+      sizeBucket: "short",
+      riskTier: "normal",
+      itemCount: 14,
+      totalInputChars: 18_000,
+      estimatedOutputTokens: 16_384,
+      backfillTailCalibrated: true,
+    });
+    expect(
+      planProactiveLongTailChunks(
+        Array.from({ length: 14 }, (_, i) => i),
+        {
+          enabled: true,
+          estimatedDurationMs: dur14,
+          targetMs: defaults.backfillPreSplitTargetMs,
+          predictedOutputTokens: out14,
+          outputTokenTarget: defaults.backfillPredictedOutputTokenTarget,
+          minChunkSize: 4,
+          maxChunks: 3,
+        },
+      ),
+    ).toMatchObject({ preSplit: true });
+
+    // 2. Sustained 60m throughput guard: watching -> degraded_boosting after 30m -> blocked on 429/split/quota -> healthy recovery
+    const tBase = Date.UTC(2026, 11, 31, 3, 0, 0);
+    const watch = evaluateSustainedThroughputGuard({
+      enabled: true,
+      nowMs: tBase,
+      sustainedBelowSinceMs: null,
+      quotaState: "normal",
+      windowActualSeconds: 1_800,
+      ratePerDay: 48_000_000,
+      utilRatio60m: 0.72,
+      avgTokPerReq60m: 12_200,
+      splitRate60m: 0.02,
+      successRate: 0.998,
+      recent429Count: 0,
+      hasPendingWork: true,
+      minRatePerDay: 55_000_000,
+      minUtilRatio: 0.78,
+      minTokPerReq: 13_000,
+      degradeDurationMs: 1_800_000,
+    });
+    expect(watch.decision.status).toBe("watching");
+    expect(watch.decision.alert).toBe(false);
+    expect(watch.decision.boostActive).toBe(false);
+    expect(watch.nextSustainedBelowSinceMs).toBe(tBase);
+
+    const boost = evaluateSustainedThroughputGuard({
+      enabled: true,
+      nowMs: tBase + 1_800_000,
+      sustainedBelowSinceMs: watch.nextSustainedBelowSinceMs,
+      quotaState: "normal",
+      windowActualSeconds: 3_600,
+      ratePerDay: 50_000_000,
+      utilRatio60m: 0.74,
+      avgTokPerReq60m: 12_400,
+      splitRate60m: 0.02,
+      successRate: 0.999,
+      recent429Count: 0,
+      hasPendingWork: true,
+      minRatePerDay: 55_000_000,
+      minUtilRatio: 0.78,
+      minTokPerReq: 13_000,
+      degradeDurationMs: 1_800_000,
+    });
+    expect(boost.decision).toMatchObject({
+      status: "degraded_boosting",
+      alert: true,
+      boostActive: true,
+      backfillPreSplitTargetBoostMs: 8_000,
+      backfillOutputTargetBoostTokens: 800,
+      deepShortCapBoostItems: 2,
+    });
+
+    // Safety guardrail: recent 429 blocks adaptive boost while keeping alert=true
+    const blockedBy429 = evaluateSustainedThroughputGuard({
+      enabled: true,
+      nowMs: tBase + 1_860_000,
+      sustainedBelowSinceMs: boost.nextSustainedBelowSinceMs,
+      quotaState: "normal",
+      windowActualSeconds: 3_600,
+      ratePerDay: 45_000_000,
+      utilRatio60m: 0.65,
+      avgTokPerReq60m: 12_000,
+      splitRate60m: 0.02,
+      successRate: 0.999,
+      recent429Count: 1,
+      hasPendingWork: true,
+      minRatePerDay: 55_000_000,
+      minUtilRatio: 0.78,
+      minTokPerReq: 13_000,
+      degradeDurationMs: 1_800_000,
+    });
+    expect(blockedBy429.decision).toMatchObject({
+      status: "degraded_blocked_by_safety",
+      alert: true,
+      boostActive: false,
+      blockedReason: "recent_429_active",
+    });
+
+    // Disabled rollback
+    const disabledGuard = evaluateSustainedThroughputGuard({
+      enabled: false,
+      nowMs: tBase + 1_860_000,
+      sustainedBelowSinceMs: tBase,
+      quotaState: "normal",
+      windowActualSeconds: 3_600,
+      ratePerDay: 30_000_000,
+      utilRatio60m: 0.5,
+      avgTokPerReq60m: 10_000,
+      splitRate60m: 0,
+      successRate: 1,
+      recent429Count: 0,
+      hasPendingWork: true,
+      minRatePerDay: 55_000_000,
+      minUtilRatio: 0.78,
+      minTokPerReq: 13_000,
+      degradeDurationMs: 1_800_000,
+    });
+    expect(disabledGuard.decision.status).toBe("disabled");
+    expect(disabledGuard.decision.alert).toBe(false);
+
+    // 3. Deferred <-> slot release event-driven alignment:
+    //    Hold 1 active slot + 1 queued waiter so slot_queue_full triggers, then release
+    //    the slot 40ms later and verify the waiting cycle wakes immediately & runs!
+    vi.stubEnv("AI_FILLER_BATCH_CONCURRENCY", "1");
+    vi.stubEnv("AI_FILLER_MAX_BATCHES_PER_CYCLE", "1");
+    vi.stubEnv("AI_FILLER_DISPATCH_GATE_ENABLED", "true");
+    vi.stubEnv("AI_FILLER_DISPATCH_QUEUE_BUFFER", "0");
+    vi.stubEnv("AI_FILLER_DEFER_ALIGN_ENABLED", "true");
+    vi.stubEnv("AI_FILLER_DEFER_ALIGN_WAIT_MS", "2000");
+    vi.stubEnv("AI_FILLER_PREFETCH_ENABLED", "false");
+
+    const prisma = createPrismaMock();
+    prisma.item.count.mockResolvedValue(100);
+    prisma.aiRun.groupBy.mockResolvedValue([
+      {
+        task: "bulk_filter",
+        status: "succeeded",
+        _sum: { quotaReservation: 2_800_000, inputTokens: 1_800_000, outputTokens: 1_000_000 },
+        _count: { _all: 180 },
+      },
+    ]);
+    let seq = 0;
+    prisma.item.findMany.mockImplementation(async (args?: { select?: Record<string, unknown> }) => {
+      if (args?.select && !("titleZh" in args.select)) return [];
+      return [makePublicItem({ id: `r15-align-${++seq}`, descriptionRaw: "美品" })];
+    });
+
+    const releaseListeners = new Set<() => void>();
+    const mockAdmission = {
+      setBackgroundMaxConcurrency: vi.fn(),
+      setBackgroundRpmLimit: vi.fn(),
+      setIdleSlotBorrowEnabled: vi.fn(),
+      setIdleSlotBorrowStartupWarmupMs: vi.fn(),
+      setStepped429RecoveryPolicy: vi.fn(),
+      onLeaseReleased: vi.fn((fn: () => void) => {
+        releaseListeners.add(fn);
+        return () => releaseListeners.delete(fn);
+      }),
+      recentRateLimitCount: vi.fn().mockReturnValue(0),
+      effectiveLimits: vi.fn().mockReturnValue({
+        hardRpmLimit: 10,
+        totalRpmLimit: 9,
+        backgroundRpmLimit: 8,
+        maxConcurrency: 3,
+        backgroundMaxConcurrency: 2,
+        effectiveBgConcurrency: 1,
+        borrowedSlot: false,
+        idleSlotBorrowEnabled: true,
+        borrowBlockedReason: null,
+        backgroundSlotPenalty: 0,
+        rateMultiplier: 1,
+        recoveryRampRatio: 1,
+      }),
+      localDiagnostics: vi.fn().mockReturnValue({
+        activeCount: 0,
+        cooldownActive: false,
+        slotUtilization15m: { avgServiceSeconds: 30, startupWarmupSeconds: 4.5 },
+      }),
+      slotUtilizationSnapshot: vi.fn().mockReturnValue({
+        windowSeconds: 3600,
+        effectiveWindowSeconds: 360,
+        windowActualSeconds: 360,
+        isFullWindow: false,
+        startupWarmupSeconds: 4.5,
+        utilizationRatio: 0.86,
+        avgConcurrency: 2.58,
+        avgServiceSeconds: 30,
+        zeroIdleReasons: {
+          totalIdleIntervals: 1,
+          totalIdleSeconds: 4.5,
+          byReason: {
+            startup_warmup: { count: 1, seconds: 4.5 },
+            cooldown_429: { count: 0, seconds: 0 },
+            quota_stopped: { count: 0, seconds: 0 },
+            rpm_or_pacing_wait: { count: 0, seconds: 0 },
+            prefetch_miss_or_db_fetch: { count: 0, seconds: 0 },
+            persist_or_dispatch_gap: { count: 0, seconds: 0 },
+            no_pending_work: { count: 0, seconds: 0 },
+            worker_poll_or_unscheduled: { count: 0, seconds: 0 },
+          },
+        },
+      }),
+      recordIdleHint: vi.fn(),
+    };
+
+    const gateway = {
+      resourceStatus: vi.fn().mockResolvedValue({
+        configured: true,
+        available: true,
+        quotaState: "normal",
+      }),
+      tokenBucketSnapshot: vi.fn().mockReturnValue({ quotaState: "normal" }),
+      globalAdmission: mockAdmission,
+      executeJson: vi.fn(),
+    };
+
+    let releaseFirstLlm!: () => void;
+    let resolveFirstStarted!: () => void;
+    const firstStarted = new Promise<void>((r) => {
+      resolveFirstStarted = r;
+    });
+    let callCount = 0;
+    const productAi = {
+      execute: vi.fn(async (_op: string, req: { messages: Array<{ content: string }> }) => {
+        callCount += 1;
+        const parsed = JSON.parse(req.messages[1]!.content) as {
+          items: Array<{ itemId: string }>;
+        };
+        if (callCount === 1) {
+          resolveFirstStarted();
+          await new Promise<void>((resolve) => {
+            releaseFirstLlm = resolve;
+          });
+        }
+        return {
+          model: "deepseek-v4.1-flash",
+          usage: { inputTokens: 9_000, outputTokens: 5_000, totalTokens: 14_000 },
+          data: { items: parsed.items.map((x) => makeEnrichment(x.itemId)) },
+        };
+      }),
+    };
+
+    const service = new AiFillerService(
+      prisma as never,
+      gateway as never,
+      productAi as never,
+    );
+
+    // Start Cycle 1 (occupies the only slot)
+    const p1 = service.runFillerCycle({ kind: "deep_analysis" });
+    await firstStarted;
+
+    // Start Cycle 2 while slot is full -> aligns on slot release instead of bouncing immediately!
+    const p2Start = Date.now();
+    const p2 = service.runFillerCycle({ kind: "deep_analysis" });
+    setTimeout(() => releaseFirstLlm(), 35);
+
+    const [r1, r2] = await Promise.all([p1, p2]);
+    const p2Elapsed = Date.now() - p2Start;
+    expect(r1.processed).toBe(1);
+    expect(r2.processed).toBe(1);
+    expect(r2.skipped).toBeUndefined();
+    expect(p2Elapsed).toBeLessThan(1_000);
+
+    // 4. Verify true 60m observability + warmup + sustainedGuard + deferAlignedHits15m in fillerStatus()
+    const status = await service.fillerStatus(new Date());
+    expect(status.warmup.warmupDurationSeconds).toBeGreaterThanOrEqual(0);
+    expect(status.warmup.firstDispatchAt).not.toBeNull();
+    expect(status.warmup.admissionWarmupSeconds).toBe(4.5);
+    expect(status.dispatchGate.deferAlignEnabled).toBe(true);
+    expect(status.dispatchGate.deferAlignedHits15m).toBeGreaterThanOrEqual(1);
+    expect(status.longWindow60m.windowActualSeconds).toBeGreaterThan(0);
+    expect(status.longWindow60m.isFullWindow).toBe(false);
+    expect(status.longWindow60m.utilizationRatio60m).toBe(0.86);
+    expect(status.longWindow60m.dbSustained60m).toMatchObject({
+      settledTokens: 2_800_000,
+      requests: 180,
+      crossRestartBacked: true,
+    });
+    expect(status.sustainedGuard.enabled).toBe(true);
+
+    // 5. Env rollback verification for every R15 switch
+    const rolledBack = fillerConfigFromEnv({
+      AI_FILLER_BACKFILL_PRE_SPLIT_TARGET_MS: "72000",
+      AI_FILLER_BACKFILL_PREDICTED_OUTPUT_TOKEN_TARGET: "6200",
+      AI_FILLER_DEEP_ANALYSIS_BATCH_SIZE: "12",
+      AI_FILLER_DEEP_SHORT_BATCH_MAX: "12",
+      AI_FILLER_DEEP_MEDIUM_BATCH_MAX: "10",
+      AI_FILLER_DEEP_LONG_BATCH_MAX: "6",
+      AI_FILLER_DEEP_HIGH_RISK_BATCH_MAX: "8",
+      AI_FILLER_ROTATION_WEIGHTS: "backfill:4,deep_analysis:2,duplicate_detection:2,market_content:1",
+      AI_FILLER_STARTUP_WARMUP_PREFETCH_ENABLED: "false",
+      AI_FILLER_DEFER_ALIGN_ENABLED: "false",
+      AI_FILLER_SUSTAINED_GUARD_ENABLED: "false",
+    });
+    expect(rolledBack).toMatchObject({
+      backfillPreSplitTargetMs: 72_000,
+      backfillPredictedOutputTokenTarget: 6_200,
+      deepAnalysisBatchSize: 12,
+      deepShortBatchMax: 12,
+      deepMediumBatchMax: 10,
+      deepLongBatchMax: 6,
+      deepHighRiskBatchMax: 8,
+      startupWarmupPrefetchEnabled: false,
+      deferAlignEnabled: false,
+      sustainedGuardEnabled: false,
+      rotationWeights: {
+        backfill: 4,
+        deep_analysis: 2,
+        duplicate_detection: 2,
+        market_content: 1,
+      },
     });
   });
 });
