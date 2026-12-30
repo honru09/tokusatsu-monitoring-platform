@@ -140,6 +140,24 @@ export const FILLER_CLASSIFIER_TYPES = {
   duplicate_detection: "ai_duplicate_detection",
 } as const;
 
+export const FILLER_FAILURE_CLASSIFIER_TYPES = {
+  backfill: "ai_backfill_attempt_failed",
+  deep_analysis: "ai_deep_analysis_attempt_failed",
+  duplicate_detection: "ai_duplicate_attempt_failed",
+} as const;
+
+export const DEFAULT_FILLER_FAILURE_COOLDOWN_MS = 6 * 60 * 60_000;
+
+const MARKET_HARD_STOP_CODES = new Set([
+  "AI_GATEWAY_NOT_CONFIGURED",
+  "AI_GATEWAY_DATA_POLICY_BLOCKED",
+  "AI_GATEWAY_ALL_PROVIDERS_COOLDOWN",
+  "AI_GATEWAY_CAPACITY_COOLDOWN",
+  "AI_ADMISSION_REDIS_UNAVAILABLE",
+  "AI_SCOPE_DISABLED",
+  "AI_BACKGROUND_QUOTA_DEGRADED",
+]);
+
 const DEEP_ANALYSIS_DETAIL_PATHS = new Set([
   "ai.selling_points",
   "ai.jianlou_rationale",
@@ -156,6 +174,7 @@ export type FillerConfig = {
   marketSegmentsPerCycle: number;
   batchCharBudget: number;
   maxBatchesPerCycle: number;
+  failureCooldownMs: number;
   rotationWeights: Record<FillerWorkloadKind, number>;
 };
 
@@ -200,44 +219,51 @@ export function fillerConfigFromEnv(
     backfillBatchSize: envPositiveInt(
       env,
       "AI_FILLER_BACKFILL_BATCH_SIZE",
-      36,
+      48,
       1,
       80,
     ),
     deepAnalysisBatchSize: envPositiveInt(
       env,
       "AI_FILLER_DEEP_ANALYSIS_BATCH_SIZE",
-      40,
+      52,
       1,
       80,
     ),
     duplicateGroupBatchSize: envPositiveInt(
       env,
       "AI_FILLER_DUPLICATE_GROUP_BATCH_SIZE",
-      30,
+      40,
       1,
       60,
     ),
     marketSegmentsPerCycle: envPositiveInt(
       env,
       "AI_FILLER_MARKET_SEGMENTS_PER_CYCLE",
-      4,
+      6,
       1,
       16,
     ),
     batchCharBudget: envPositiveInt(
       env,
       "AI_FILLER_BATCH_CHAR_BUDGET",
-      130_000,
+      150_000,
       8_000,
-      160_000,
+      165_000,
     ),
     maxBatchesPerCycle: envPositiveInt(
       env,
       "AI_FILLER_MAX_BATCHES_PER_CYCLE",
-      2,
+      4,
       1,
       12,
+    ),
+    failureCooldownMs: envPositiveInt(
+      env,
+      "AI_FILLER_FAILURE_COOLDOWN_MS",
+      DEFAULT_FILLER_FAILURE_COOLDOWN_MS,
+      60_000,
+      24 * 60 * 60_000,
     ),
     rotationWeights: parseRotationWeightsEnv(env.AI_FILLER_ROTATION_WEIGHTS),
   };
@@ -363,10 +389,10 @@ type BatchEnrichmentEntry = {
   manufacturer: Manufacturer;
   conditionGrade: ConditionGrade;
   quantityEst: number | null;
-  sellingPointsZh: string;
-  jianlouRationaleZh: string;
-  priceComparisonZh: string;
-  conditionSummaryZh: string;
+  sellingPointsZh: string | null;
+  jianlouRationaleZh: string | null;
+  priceComparisonZh: string | null;
+  conditionSummaryZh: string | null;
   confidence: number;
 };
 
@@ -544,28 +570,36 @@ export function mergeDeepAnalysisDetailsZh(
       });
     }
   }
-  const deepRows = [
-    {
+  const deepRows: Array<{ path: string; labelZh?: string; valueZh: string }> =
+    [];
+  if (entry.sellingPointsZh) {
+    deepRows.push({
       path: "ai.selling_points",
       labelZh: "核心卖点",
       valueZh: entry.sellingPointsZh,
-    },
-    {
+    });
+  }
+  if (entry.jianlouRationaleZh) {
+    deepRows.push({
       path: "ai.jianlou_rationale",
       labelZh: "捡漏理由",
       valueZh: entry.jianlouRationaleZh,
-    },
-    {
+    });
+  }
+  if (entry.priceComparisonZh) {
+    deepRows.push({
       path: "ai.price_comparison",
       labelZh: "同类比价",
       valueZh: entry.priceComparisonZh,
-    },
-    {
+    });
+  }
+  if (entry.conditionSummaryZh) {
+    deepRows.push({
       path: "ai.condition_summary",
       labelZh: "成色简评",
       valueZh: entry.conditionSummaryZh,
-    },
-  ];
+    });
+  }
   return [...deepRows, ...preserved];
 }
 
@@ -613,18 +647,116 @@ export type FillerRunResult = {
   details?: Record<string, unknown>;
 };
 
+export type FillerCategoryRunStats = {
+  processed: number;
+  failed: number;
+  splits: number;
+  requests: number;
+  successRate: number | null;
+};
+
+type FillerCategoryRunCounters = {
+  processed: number;
+  failed: number;
+  splits: number;
+  requests: number;
+};
+
+function createEmptyRunCounters(): Record<
+  FillerWorkloadKind,
+  FillerCategoryRunCounters
+> {
+  return {
+    backfill: { processed: 0, failed: 0, splits: 0, requests: 0 },
+    deep_analysis: { processed: 0, failed: 0, splits: 0, requests: 0 },
+    duplicate_detection: { processed: 0, failed: 0, splits: 0, requests: 0 },
+    market_content: { processed: 0, failed: 0, splits: 0, requests: 0 },
+  };
+}
+
+function toCategoryRunStats(
+  counters: FillerCategoryRunCounters,
+): FillerCategoryRunStats {
+  const attempts = counters.processed + counters.failed;
+  return {
+    processed: counters.processed,
+    failed: counters.failed,
+    splits: counters.splits,
+    requests: counters.requests,
+    successRate:
+      attempts > 0 ? Number((counters.processed / attempts).toFixed(4)) : null,
+  };
+}
+
 @Injectable()
 export class AiFillerService {
   private readonly logger = new Logger(AiFillerService.name);
   private autoRotationCursor = 0;
   private readonly lastRunAtByKind: Partial<Record<FillerWorkloadKind, number>> =
     {};
+  private statsUtcDay = "";
+  private todayRunCounters: Record<
+    FillerWorkloadKind,
+    FillerCategoryRunCounters
+  > = createEmptyRunCounters();
+  private readonly failedMarketTargetCooldowns = new Map<string, number>();
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly gateway: AiGatewayService,
     private readonly productAi: ProductAiService,
   ) {}
+
+  private ensureStatsDay(now: Date) {
+    const dayKey = now.toISOString().slice(0, 10);
+    if (this.statsUtcDay !== dayKey) {
+      this.statsUtcDay = dayKey;
+      this.todayRunCounters = createEmptyRunCounters();
+    }
+  }
+
+  private recordCategoryRunStats(
+    kind: FillerWorkloadKind,
+    delta: Pick<FillerRunResult, "processed" | "failed" | "splits" | "requests">,
+    now: Date,
+  ) {
+    this.ensureStatsDay(now);
+    const target = this.todayRunCounters[kind];
+    target.processed += Math.max(0, delta.processed);
+    target.failed += Math.max(0, delta.failed);
+    target.splits += Math.max(0, delta.splits);
+    target.requests += Math.max(0, delta.requests);
+  }
+
+  private buildTodayRunStats(now: Date) {
+    this.ensureStatsDay(now);
+    const byCategory: Record<FillerWorkloadKind, FillerCategoryRunStats> = {
+      backfill: toCategoryRunStats(this.todayRunCounters.backfill),
+      deep_analysis: toCategoryRunStats(this.todayRunCounters.deep_analysis),
+      duplicate_detection: toCategoryRunStats(
+        this.todayRunCounters.duplicate_detection,
+      ),
+      market_content: toCategoryRunStats(this.todayRunCounters.market_content),
+    };
+    const totalCounters: FillerCategoryRunCounters = {
+      processed: 0,
+      failed: 0,
+      splits: 0,
+      requests: 0,
+    };
+    for (const kind of FILLER_WORKLOAD_ORDER) {
+      const c = this.todayRunCounters[kind];
+      totalCounters.processed += c.processed;
+      totalCounters.failed += c.failed;
+      totalCounters.splits += c.splits;
+      totalCounters.requests += c.requests;
+    }
+    return {
+      todayRunStatsByCategory: byCategory,
+      todayRunStatsSummary: toCategoryRunStats(totalCounters),
+      todayRunStatsNote: "in_memory_utc_day_resets_on_restart" as const,
+    };
+  }
 
   private nextAutoCandidates(cfg: FillerConfig): FillerWorkloadKind[] {
     const ring = buildWeightedRotationRing(cfg.rotationWeights, cfg.switches);
@@ -775,6 +907,8 @@ export class AiFillerService {
       0,
     );
 
+    const runStats = this.buildTodayRunStats(now);
+
     return {
       enabled: cfg.enabled,
       switches: cfg.switches,
@@ -806,6 +940,7 @@ export class AiFillerService {
       },
       todayTokensByCategory,
       todayFillerTokens,
+      ...runStats,
     };
   }
 
@@ -1057,9 +1192,27 @@ export class AiFillerService {
           quotaState,
           maxBatches,
           options.shouldContinue,
+          effectiveNow,
         );
-        if (result.processed > 0 || result.requests > 0 || requestedKind !== "auto") {
-          if (result.processed > 0 || result.requests > 0) {
+        if (
+          result.processed > 0 ||
+          result.failed > 0 ||
+          result.splits > 0 ||
+          result.requests > 0
+        ) {
+          this.recordCategoryRunStats(kind, result, effectiveNow);
+        }
+        if (
+          result.processed > 0 ||
+          result.requests > 0 ||
+          result.failed > 0 ||
+          requestedKind !== "auto"
+        ) {
+          if (
+            result.processed > 0 ||
+            result.requests > 0 ||
+            result.failed > 0
+          ) {
             this.lastRunAtByKind[kind] = effectiveNow.getTime();
           }
           return {
@@ -1108,6 +1261,7 @@ export class AiFillerService {
     quotaState: GatewayQuotaState,
     maxBatches: number,
     shouldContinue?: () => boolean,
+    now = new Date(),
   ): Promise<FillerRunResult> {
     if (kind === "backfill") {
       return this.runBackfillOrDeepAnalysis(
@@ -1116,6 +1270,7 @@ export class AiFillerService {
         quotaState,
         maxBatches,
         shouldContinue,
+        now,
       );
     }
     if (kind === "deep_analysis") {
@@ -1125,6 +1280,7 @@ export class AiFillerService {
         quotaState,
         maxBatches,
         shouldContinue,
+        now,
       );
     }
     if (kind === "duplicate_detection") {
@@ -1133,9 +1289,38 @@ export class AiFillerService {
         quotaState,
         maxBatches,
         shouldContinue,
+        now,
       );
     }
-    return this.runMarketContent(cfg, quotaState, shouldContinue);
+    return this.runMarketContent(cfg, quotaState, shouldContinue, now);
+  }
+
+  private async recordFailedAttemptMarker(
+    itemId: string,
+    classifierType: string,
+    reason: string,
+    now: Date,
+  ) {
+    try {
+      await this.prisma.itemClassification.create({
+        data: {
+          itemId,
+          classifierType,
+          modelVersion: "filler_attempt_failed_v1",
+          result: {
+            failedAt: now.toISOString(),
+            reason: reason.slice(0, 300),
+          } as Prisma.InputJsonValue,
+          confidence: 0,
+          conflict: false,
+          createdAt: now,
+        },
+      });
+    } catch (error) {
+      this.logger.warn(
+        `Failed to write filler cooldown marker (${classifierType}) for item ${itemId}: ${String(error).slice(0, 200)}`,
+      );
+    }
   }
 
   private async peerStatsByBucket(
@@ -1180,10 +1365,13 @@ export class AiFillerService {
     quotaState: GatewayQuotaState,
     maxBatches: number,
     shouldContinue?: () => boolean,
+    now = new Date(),
   ): Promise<FillerRunResult> {
     const batchSize =
       mode === "backfill" ? cfg.backfillBatchSize : cfg.deepAnalysisBatchSize;
     const takeLimit = batchSize * maxBatches;
+    const failureClassifierType = FILLER_FAILURE_CLASSIFIER_TYPES[mode];
+    const cooldownCutoff = new Date(now.getTime() - cfg.failureCooldownMs);
     const where: Prisma.ItemWhereInput =
       mode === "backfill"
         ? {
@@ -1191,11 +1379,27 @@ export class AiFillerService {
             classifications: {
               none: { classifierType: FILLER_CLASSIFIER_TYPES.backfill },
             },
+            NOT: {
+              classifications: {
+                some: {
+                  classifierType: failureClassifierType,
+                  createdAt: { gte: cooldownCutoff },
+                },
+              },
+            },
           }
         : {
             ...publicFillerItemWhere(),
             classifications: {
               none: { classifierType: FILLER_CLASSIFIER_TYPES.deep_analysis },
+            },
+            NOT: {
+              classifications: {
+                some: {
+                  classifierType: failureClassifierType,
+                  createdAt: { gte: cooldownCutoff },
+                },
+              },
             },
           };
 
@@ -1305,7 +1509,7 @@ export class AiFillerService {
     const unifiedPlan = planUnifiedBatches(
       promptPayloads.map((entry) => ({
         id: entry.item.id,
-        text: `${entry.item.titleRaw}\n${entry.item.descriptionRaw ?? ""}`,
+        text: `${entry.item.titleRaw}\n${entry.prunedDescription?.text ?? ""}`,
         payload: entry,
         priorityHint: "background",
         sourceKey: entry.item.source.key,
@@ -1342,6 +1546,7 @@ export class AiFillerService {
           }));
 
     const recorder = new BatchTelemetryRecorder();
+    const persistedIds = new Set<string>();
     let processed = 0;
     let failed = 0;
     let splits = 0;
@@ -1354,10 +1559,15 @@ export class AiFillerService {
         break;
       }
       const startedAt = Date.now();
+      const droppedInBatch = new Map<string, string>();
       const outcome = await executeSplittableBatch(
         batch.entries,
         async (slice) => {
-          const expectedIds = slice.map((entry) => entry.item.id);
+          const pendingSlice = slice.filter(
+            (entry) => !persistedIds.has(entry.item.id),
+          );
+          if (pendingSlice.length === 0) return [];
+          const expectedIds = pendingSlice.map((entry) => entry.item.id);
           const operation =
             mode === "backfill" ? "automatic_classification" : "procurement_filter";
           const execution = await this.productAi.execute<{
@@ -1378,7 +1588,7 @@ export class AiFillerService {
                 role: "user",
                 content: JSON.stringify({
                   mode,
-                  items: slice.map((entry) => entry.payload),
+                  items: pendingSlice.map((entry) => entry.payload),
                 }),
               },
             ],
@@ -1390,11 +1600,14 @@ export class AiFillerService {
           const byId = new Map(
             rawItems.map((entry) => [entry.itemId, entry]),
           );
-          const now = new Date();
           const persisted: BatchEnrichmentEntry[] = [];
-          for (const { item } of slice) {
+          for (const { item } of pendingSlice) {
+            if (persistedIds.has(item.id)) continue;
             const enriched = byId.get(item.id);
-            if (!enriched) continue;
+            if (!enriched) {
+              droppedInBatch.set(item.id, "missing_or_dropped_by_salvage");
+              continue;
+            }
             await this.persistItemEnrichment(
               item,
               enriched,
@@ -1402,12 +1615,15 @@ export class AiFillerService {
               mode,
               now,
             );
+            persistedIds.add(item.id);
+            droppedInBatch.delete(item.id);
             persisted.push(enriched);
           }
           return persisted;
         },
         {
           minBatchSize: 1,
+          allowPartialResults: true,
           shouldContinue,
           onSplit: (slice) =>
             this.logger.warn(
@@ -1416,8 +1632,30 @@ export class AiFillerService {
         },
       );
 
+      for (const failedEntry of outcome.failedItems) {
+        const failedItemId = failedEntry.item.item.id;
+        if (!persistedIds.has(failedItemId)) {
+          droppedInBatch.set(
+            failedItemId,
+            failedEntry.error instanceof Error
+              ? failedEntry.error.message
+              : String(failedEntry.error),
+          );
+        }
+      }
+      for (const [failedItemId, reason] of droppedInBatch.entries()) {
+        if (persistedIds.has(failedItemId)) continue;
+        await this.recordFailedAttemptMarker(
+          failedItemId,
+          failureClassifierType,
+          reason,
+          now,
+        );
+      }
+
+      const batchFailedCount = droppedInBatch.size;
       processed += outcome.results.length;
-      failed += outcome.failedItems.length;
+      failed += batchFailedCount;
       splits += outcome.splits;
       requests += outcome.requests;
       recorder.record({
@@ -1430,7 +1668,7 @@ export class AiFillerService {
         plannedItems: batch.entries.length,
         sentItems: batch.entries.length,
         passedItems: outcome.results.length,
-        failedItems: outcome.failedItems.length,
+        failedItems: batchFailedCount,
         retriedBadItems: 0,
         cacheHits: 0,
         truncatedItems: batch.entries.filter(
@@ -1669,12 +1907,23 @@ export class AiFillerService {
     quotaState: GatewayQuotaState,
     maxBatches: number,
     shouldContinue?: () => boolean,
+    now = new Date(),
   ): Promise<FillerRunResult> {
+    const cooldownCutoff = new Date(now.getTime() - cfg.failureCooldownMs);
     const candidates = (await this.prisma.item.findMany({
       where: {
         ...publicFillerItemWhere(),
         classifications: {
           none: { classifierType: FILLER_CLASSIFIER_TYPES.duplicate_detection },
+        },
+        NOT: {
+          classifications: {
+            some: {
+              classifierType:
+                FILLER_FAILURE_CLASSIFIER_TYPES.duplicate_detection,
+              createdAt: { gte: cooldownCutoff },
+            },
+          },
         },
       },
       select: {
@@ -1692,8 +1941,8 @@ export class AiFillerService {
       },
       orderBy: [{ detectedAt: "desc" }, { id: "asc" }],
       take: Math.min(
-        600,
-        Math.max(300, cfg.duplicateGroupBatchSize * maxBatches * 10),
+        1_200,
+        Math.max(400, cfg.duplicateGroupBatchSize * maxBatches * 10),
       ),
     })) as DuplicateCandidateItem[];
 
@@ -1769,6 +2018,7 @@ export class AiFillerService {
     let requests = 0;
     let interrupted = false;
 
+    const persistedGroupIds = new Set<string>();
     for (const batch of groupBatches) {
       if (shouldContinue && !shouldContinue()) {
         interrupted = true;
@@ -1777,7 +2027,11 @@ export class AiFillerService {
       const outcome = await executeSplittableBatch(
         batch,
         async (slice) => {
-          const expectedGroupIds = slice.map((group) => group.groupId);
+          const pendingGroups = slice.filter(
+            (group) => !persistedGroupIds.has(group.groupId),
+          );
+          if (pendingGroups.length === 0) return [];
+          const expectedGroupIds = pendingGroups.map((group) => group.groupId);
           type DuplicateVerdict = {
             groupId: string;
             sameProduct: boolean;
@@ -1805,7 +2059,7 @@ export class AiFillerService {
               {
                 role: "user",
                 content: JSON.stringify({
-                  groups: slice.map((group) => ({
+                  groups: pendingGroups.map((group) => ({
                     groupId: group.groupId,
                     titleSimilarity: group.maxSimilarity,
                     items: group.items.map((item) => ({
@@ -1831,7 +2085,8 @@ export class AiFillerService {
           const byGroupId = new Map(
             parsedGroups.map((entry) => [entry.groupId, entry]),
           );
-          for (const group of slice) {
+          for (const group of pendingGroups) {
+            if (persistedGroupIds.has(group.groupId)) continue;
             const verdict = byGroupId.get(group.groupId);
             if (!verdict) continue;
             const validIds = new Set(group.items.map((item) => item.id));
@@ -1913,13 +2168,28 @@ export class AiFillerService {
               });
               duplicatesFlagged += dupIds.length;
             }
+            persistedGroupIds.add(group.groupId);
             processedItems += group.items.length;
           }
           return parsedGroups;
         },
-        { minBatchSize: 1, shouldContinue },
+        { minBatchSize: 1, allowPartialResults: true, shouldContinue },
       );
 
+      for (const failedGroup of outcome.failedItems) {
+        const reason =
+          failedGroup.error instanceof Error
+            ? failedGroup.error.message
+            : String(failedGroup.error);
+        for (const member of failedGroup.item.items) {
+          await this.recordFailedAttemptMarker(
+            member.id,
+            FILLER_FAILURE_CLASSIFIER_TYPES.duplicate_detection,
+            reason,
+            now,
+          );
+        }
+      }
       failed += outcome.failedItems.length;
       splits += outcome.splits;
       requests += outcome.requests;
@@ -1949,8 +2219,13 @@ export class AiFillerService {
     cfg: FillerConfig,
     quotaState: GatewayQuotaState,
     shouldContinue?: () => boolean,
+    now = new Date(),
   ): Promise<FillerRunResult> {
-    const now = new Date();
+    const nowMs = now.getTime();
+    for (const [key, until] of this.failedMarketTargetCooldowns.entries()) {
+      if (until <= nowMs) this.failedMarketTargetCooldowns.delete(key);
+    }
+
     const dayStart = utcDayStart(now);
     const weekStart = utcWeekStart(now);
     const targets: Array<{
@@ -1979,15 +2254,31 @@ export class AiFillerService {
     }
 
     let generated = 0;
+    let failed = 0;
     let requests = 0;
+    let targetsSkippedCooldown = 0;
     let interrupted = false;
+    let attempts = 0;
+    const maxAttempts = Math.min(
+      targets.length,
+      Math.max(cfg.marketSegmentsPerCycle + 4, cfg.marketSegmentsPerCycle * 2),
+    );
 
     for (const target of targets) {
-      if (generated >= cfg.marketSegmentsPerCycle) break;
+      if (generated >= cfg.marketSegmentsPerCycle || attempts >= maxAttempts) {
+        break;
+      }
       if (shouldContinue && !shouldContinue()) {
         interrupted = true;
         break;
       }
+      const cooldownKey = `${target.period}:${target.periodStart.toISOString()}`;
+      const cooledUntil = this.failedMarketTargetCooldowns.get(cooldownKey);
+      if (cooledUntil !== undefined && cooledUntil > nowMs) {
+        targetsSkippedCooldown += 1;
+        continue;
+      }
+
       const existing = await this.prisma.aiBrief.findUnique({
         where: {
           period_periodStart: {
@@ -2039,90 +2330,121 @@ export class AiFillerService {
         }),
       );
 
+      attempts += 1;
       requests += 1;
-      const execution = await this.gateway.executeJson<Record<string, unknown>>({
-        task: "market_analysis",
-        dataClass: "public_market",
-        costPolicy: "free_only",
-        priority: "background",
-        maxTokens: MEGASEEK_MAX_OUTPUT_TOKENS,
-        responseSchema: MARKET_CONTENT_BRIEF_SCHEMA,
-        messages: [
-          {
-            role: "system",
-            content:
-              '你是日本特摄中古行情研究员。只依据输入的公开在售商品统计与样本，生成简体中文价格指南或周报素材（仅落库供内部审核，不自动发布）。严格引用输入中的真实日元价格区间与样本数，严禁编造未出现的成交价或销量。只输出严格 JSON：{"kind":"price_guide|weekly_report","segmentKey":"...","titleZh":"...","summaryZh":"...","priceGuide":[{"subCategoryZh":"...","priceBandJpy":"...","jianlouThresholdJpy":"...","notesZh":"..."}],"weeklyHighlightsZh":["..."],"risksZh":["..."],"suggestedKeywords":["..."],"confidence":0到1}。',
-          },
-          {
-            role: "user",
-            content: JSON.stringify({
-              kind: target.kind,
-              segmentKey: target.segment.key,
-              segmentLabelZh: target.segment.labelZh,
-              periodStart: target.periodStart.toISOString(),
-              sampleCount: sampleItems.length,
-              overallPriceStatsJpy: priceStats,
-              toyTypeBreakdown,
-              representativeListings: sampleItems.slice(0, 80).map((item) => ({
-                title: item.titleZh || item.titleRaw,
-                titleRaw: item.titleRaw,
-                priceJpy: item.priceCurrent,
-                shippingFeeJpy: item.shippingFee,
-                quantityEst: item.quantityEst,
-                condition: item.conditionGrade,
-                toyType: item.categoryToyType,
-                listingType: item.listingType,
-                platform: item.source.displayName,
-              })),
-            }),
-          },
-        ],
-      });
+      try {
+        const execution = await this.gateway.executeJson<
+          Record<string, unknown>
+        >({
+          task: "market_analysis",
+          dataClass: "public_market",
+          costPolicy: "free_only",
+          priority: "background",
+          maxTokens: MEGASEEK_MAX_OUTPUT_TOKENS,
+          responseSchema: MARKET_CONTENT_BRIEF_SCHEMA,
+          messages: [
+            {
+              role: "system",
+              content:
+                '你是日本特摄中古行情研究员。只依据输入的公开在售商品统计与样本，生成简体中文价格指南或周报素材（仅落库供内部审核，不自动发布）。严格引用输入中的真实日元价格区间与样本数，严禁编造未出现的成交价或销量。只输出严格 JSON：{"kind":"price_guide|weekly_report","segmentKey":"...","titleZh":"...","summaryZh":"...","priceGuide":[{"subCategoryZh":"...","priceBandJpy":"...","jianlouThresholdJpy":"...","notesZh":"..."}],"weeklyHighlightsZh":["..."],"risksZh":["..."],"suggestedKeywords":["..."],"confidence":0到1}。',
+            },
+            {
+              role: "user",
+              content: JSON.stringify({
+                kind: target.kind,
+                segmentKey: target.segment.key,
+                segmentLabelZh: target.segment.labelZh,
+                periodStart: target.periodStart.toISOString(),
+                sampleCount: sampleItems.length,
+                overallPriceStatsJpy: priceStats,
+                toyTypeBreakdown,
+                representativeListings: sampleItems.slice(0, 80).map((item) => ({
+                  title: item.titleZh || item.titleRaw,
+                  titleRaw: item.titleRaw,
+                  priceJpy: item.priceCurrent,
+                  shippingFeeJpy: item.shippingFee,
+                  quantityEst: item.quantityEst,
+                  condition: item.conditionGrade,
+                  toyType: item.categoryToyType,
+                  listingType: item.listingType,
+                  platform: item.source.displayName,
+                })),
+              }),
+            },
+          ],
+        });
 
-      await this.prisma.aiBrief.upsert({
-        where: {
-          period_periodStart: {
+        const normalizedResult = {
+          ...execution.data,
+          kind: target.kind,
+          segmentKey:
+            typeof execution.data.segmentKey === "string" &&
+            execution.data.segmentKey.trim() &&
+            execution.data.segmentKey !== "unknown"
+              ? execution.data.segmentKey
+              : target.segment.key,
+          published: false,
+          generatedBy: "ai_filler",
+          sampleCount: sampleItems.length,
+          overallPriceStatsJpy: priceStats,
+        };
+
+        await this.prisma.aiBrief.upsert({
+          where: {
+            period_periodStart: {
+              period: target.period,
+              periodStart: target.periodStart,
+            },
+          },
+          update: {
+            periodEnd: target.periodEnd,
+            model: execution.model,
+            result: normalizedResult as Prisma.InputJsonValue,
+          },
+          create: {
             period: target.period,
             periodStart: target.periodStart,
+            periodEnd: target.periodEnd,
+            model: execution.model,
+            result: normalizedResult as Prisma.InputJsonValue,
           },
-        },
-        update: {
-          periodEnd: target.periodEnd,
-          model: execution.model,
-          result: {
-            ...execution.data,
-            published: false,
-            generatedBy: "ai_filler",
-            sampleCount: sampleItems.length,
-            overallPriceStatsJpy: priceStats,
-          } as Prisma.InputJsonValue,
-        },
-        create: {
-          period: target.period,
-          periodStart: target.periodStart,
-          periodEnd: target.periodEnd,
-          model: execution.model,
-          result: {
-            ...execution.data,
-            published: false,
-            generatedBy: "ai_filler",
-            sampleCount: sampleItems.length,
-            overallPriceStatsJpy: priceStats,
-          } as Prisma.InputJsonValue,
-        },
-      });
-      generated += 1;
+        });
+        this.failedMarketTargetCooldowns.delete(cooldownKey);
+        generated += 1;
+      } catch (error) {
+        const code = extractGatewayErrorCode(error);
+        if (code === "AI_BACKGROUND_QUOTA_STOPPED") {
+          throw error;
+        }
+        if (code && MARKET_HARD_STOP_CODES.has(code)) {
+          interrupted = true;
+          break;
+        }
+        failed += 1;
+        this.failedMarketTargetCooldowns.set(
+          cooldownKey,
+          target.periodEnd.getTime(),
+        );
+        this.logger.warn(
+          `Market content target ${target.period} (${target.periodStart.toISOString()}) failed; cooling down for period: ${error instanceof Error ? error.message.slice(0, 200) : String(error).slice(0, 200)}`,
+        );
+        continue;
+      }
     }
 
     return {
       kind: "market_content",
       quotaState,
       processed: generated,
-      failed: 0,
+      failed,
       splits: 0,
       requests,
       interrupted,
-      details: { briefsGenerated: generated },
+      details: {
+        briefsGenerated: generated,
+        targetsFailed: failed,
+        targetsSkippedCooldown,
+      },
     };
   }
 }

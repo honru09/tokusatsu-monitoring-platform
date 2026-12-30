@@ -653,146 +653,142 @@ const ADVANCED_CLASSIFICATION_SCHEMA = strictSchema(
   }),
 );
 
+const DEFAULT_SALVAGE_CONFIDENCE = 0.5;
+
+function salvageOptionalText(value: unknown, maximum: number): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  return trimmed.length > maximum ? trimmed.slice(0, maximum) : trimmed;
+}
+
+function salvageEnum<T extends string>(
+  value: unknown,
+  allowedValues: readonly T[],
+  fallback: T,
+): T {
+  if (typeof value === "string") {
+    const normalized = value.trim().toLowerCase();
+    if ((allowedValues as readonly string[]).includes(normalized)) {
+      return normalized as T;
+    }
+  }
+  return fallback;
+}
+
+function salvageNullableInt(
+  value: unknown,
+  minimum: number,
+  maximum: number,
+): number | null {
+  if (value === null || value === undefined || value === "") return null;
+  const parsed =
+    typeof value === "number"
+      ? value
+      : typeof value === "string" && value.trim()
+        ? Number(value.trim())
+        : Number.NaN;
+  if (!Number.isFinite(parsed)) return null;
+  const rounded = Math.round(parsed);
+  if (rounded < minimum || rounded > maximum) return null;
+  return rounded;
+}
+
+function salvageConfidence(
+  value: unknown,
+  fallback = DEFAULT_SALVAGE_CONFIDENCE,
+): number {
+  const parsed =
+    typeof value === "number"
+      ? value
+      : typeof value === "string" && value.trim()
+        ? Number(value.trim())
+        : Number.NaN;
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.max(0, Math.min(1, parsed));
+}
+
+function salvageStringList(
+  value: unknown,
+  maxItems: number,
+  itemMaximum: number,
+): string[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const entry of value) {
+    if (out.length >= maxItems) break;
+    const text = salvageOptionalText(entry, itemMaximum);
+    if (!text || seen.has(text)) continue;
+    seen.add(text);
+    out.push(text);
+  }
+  return out;
+}
+
+/**
+ * Per-item lenient salvage validator for batch item enrichment:
+ * - Drops an individual row ONLY when `itemId` is missing/unexpected/duplicate
+ *   or `titleZh` is missing/empty.
+ * - Downgrades invalid enum values to `"unknown"`.
+ * - Coerces missing/invalid optional or deep-analysis text fields to `null`.
+ * - Defaults missing/invalid `confidence` to `0.5` and clamps to `[0, 1]`.
+ * - Fails the response only when top-level `items` is missing/non-array or zero
+ *   usable items survive salvage.
+ */
 export function batchItemEnrichmentSchema(expectedIds: readonly string[]) {
   const allowed = expectedIdSet(expectedIds);
-  return strictSchema("internal.batch-item-enrichment", (record, issues) => {
-    const items = required(
-      record,
-      "items",
-      "items",
-      issues,
-      arrayValue(
-        (entry, path, entryIssues) => {
-          const row = recordValue(entry, path, entryIssues);
-          if (!row) return undefined;
-          const itemId = required(
-            row,
-            "itemId",
-            `${path}.itemId`,
-            entryIssues,
-            textValue(200),
-          );
-          if (itemId && !allowed.has(itemId))
-            issue(entryIssues, `${path}.itemId`, "not_allowed");
-          return {
-            itemId,
-            titleZh: required(
-              row,
-              "titleZh",
-              `${path}.titleZh`,
-              entryIssues,
-              textValue(1_000),
-            ),
-            descriptionZh: required(
-              row,
-              "descriptionZh",
-              `${path}.descriptionZh`,
-              entryIssues,
-              nullable(textValue(12_000, true)),
-            ),
-            conditionZh: required(
-              row,
-              "conditionZh",
-              `${path}.conditionZh`,
-              entryIssues,
-              nullable(textValue(1_000, true)),
-            ),
-            shippingZh: required(
-              row,
-              "shippingZh",
-              `${path}.shippingZh`,
-              entryIssues,
-              nullable(textValue(1_000, true)),
-            ),
-            normalizedTitle: required(
-              row,
-              "normalizedTitle",
-              `${path}.normalizedTitle`,
-              entryIssues,
-              nullable(textValue(500)),
-            ),
-            categoryIp: required(
-              row,
-              "categoryIp",
-              `${path}.categoryIp`,
-              entryIssues,
-              allowedValue(categoryIps),
-            ),
-            categoryToyType: required(
-              row,
-              "categoryToyType",
-              `${path}.categoryToyType`,
-              entryIssues,
-              allowedValue(toyTypes),
-            ),
-            manufacturer: required(
-              row,
-              "manufacturer",
-              `${path}.manufacturer`,
-              entryIssues,
-              allowedValue(manufacturers),
-            ),
-            conditionGrade: required(
-              row,
-              "conditionGrade",
-              `${path}.conditionGrade`,
-              entryIssues,
-              allowedValue(conditionGrades),
-            ),
-            quantityEst: required(
-              row,
-              "quantityEst",
-              `${path}.quantityEst`,
-              entryIssues,
-              integerValue(1, 500, true),
-            ),
-            sellingPointsZh: required(
-              row,
-              "sellingPointsZh",
-              `${path}.sellingPointsZh`,
-              entryIssues,
-              textValue(1_500),
-            ),
-            jianlouRationaleZh: required(
-              row,
-              "jianlouRationaleZh",
-              `${path}.jianlouRationaleZh`,
-              entryIssues,
-              textValue(1_500),
-            ),
-            priceComparisonZh: required(
-              row,
-              "priceComparisonZh",
-              `${path}.priceComparisonZh`,
-              entryIssues,
-              textValue(1_500),
-            ),
-            conditionSummaryZh: required(
-              row,
-              "conditionSummaryZh",
-              `${path}.conditionSummaryZh`,
-              entryIssues,
-              textValue(1_000),
-            ),
-            confidence: required(
-              row,
-              "confidence",
-              `${path}.confidence`,
-              entryIssues,
-              numberValue(0, 1),
-            ),
-          };
-        },
-        { minimum: allowed.size, maximum: allowed.size },
-      ),
-    );
-    if (Array.isArray(items)) {
-      const ids = items.map((entry) => entry.itemId);
-      if (new Set(ids).size !== ids.length) issue(issues, "items", "duplicate");
-      for (const id of allowed)
-        if (!ids.includes(id)) issue(issues, `items[${id}]`, "missing");
+  return recordResponseSchema("internal.batch-item-enrichment", 1, (value) => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      return { success: false, issues: [{ path: "$", code: "type" }] };
     }
-    return { items };
+    const record = value as Record<string, unknown>;
+    if (!Object.prototype.hasOwnProperty.call(record, "items")) {
+      return { success: false, issues: [{ path: "items", code: "required" }] };
+    }
+    if (!Array.isArray(record.items)) {
+      return { success: false, issues: [{ path: "items", code: "type" }] };
+    }
+    const seenIds = new Set<string>();
+    const salvaged: Array<Record<string, unknown>> = [];
+    for (const entry of record.items) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const row = entry as Record<string, unknown>;
+      const itemId = salvageOptionalText(row.itemId, 200);
+      if (!itemId || !allowed.has(itemId) || seenIds.has(itemId)) continue;
+      const titleZh = salvageOptionalText(row.titleZh, 1_000);
+      if (!titleZh) continue;
+      seenIds.add(itemId);
+      salvaged.push({
+        itemId,
+        titleZh,
+        descriptionZh: salvageOptionalText(row.descriptionZh, 12_000),
+        conditionZh: salvageOptionalText(row.conditionZh, 1_000),
+        shippingZh: salvageOptionalText(row.shippingZh, 1_000),
+        normalizedTitle: salvageOptionalText(row.normalizedTitle, 500),
+        categoryIp: salvageEnum(row.categoryIp, categoryIps, "unknown"),
+        categoryToyType: salvageEnum(row.categoryToyType, toyTypes, "unknown"),
+        manufacturer: salvageEnum(row.manufacturer, manufacturers, "unknown"),
+        conditionGrade: salvageEnum(
+          row.conditionGrade,
+          conditionGrades,
+          "unknown",
+        ),
+        quantityEst: salvageNullableInt(row.quantityEst, 1, 500),
+        sellingPointsZh: salvageOptionalText(row.sellingPointsZh, 1_500),
+        jianlouRationaleZh: salvageOptionalText(row.jianlouRationaleZh, 1_500),
+        priceComparisonZh: salvageOptionalText(row.priceComparisonZh, 1_500),
+        conditionSummaryZh: salvageOptionalText(row.conditionSummaryZh, 1_000),
+        confidence: salvageConfidence(row.confidence),
+      });
+    }
+    if (salvaged.length === 0) {
+      return {
+        success: false,
+        issues: [{ path: "items", code: "empty_after_salvage" }],
+      };
+    }
+    return { success: true, value: { items: salvaged } };
   });
 }
 
@@ -880,104 +876,82 @@ export function batchDuplicateDetectionSchema(expectedGroupIds: readonly string[
   );
 }
 
-export const MARKET_CONTENT_BRIEF_SCHEMA = strictSchema(
+/**
+ * Lenient salvage validator for market content briefs:
+ * requires core `titleZh` and `summaryZh`, while salvaging `kind`, `segmentKey`,
+ * `priceGuide`, highlight/risk/keyword arrays (deduplicated), and `confidence`.
+ */
+export const MARKET_CONTENT_BRIEF_SCHEMA = recordResponseSchema(
   "internal.market-content-brief",
-  (record, issues) => ({
-    kind: required(
-      record,
-      "kind",
-      "kind",
-      issues,
-      allowedValue(["price_guide", "weekly_report"] as const),
-    ),
-    segmentKey: required(
-      record,
-      "segmentKey",
-      "segmentKey",
-      issues,
-      textValue(120),
-    ),
-    titleZh: required(record, "titleZh", "titleZh", issues, textValue(400)),
-    summaryZh: required(
-      record,
-      "summaryZh",
-      "summaryZh",
-      issues,
-      textValue(3_000),
-    ),
-    priceGuide: required(
-      record,
-      "priceGuide",
-      "priceGuide",
-      issues,
-      arrayValue(
-        (entry, path, entryIssues) => {
-          const row = recordValue(entry, path, entryIssues);
-          return row
-            ? {
-                subCategoryZh: required(
-                  row,
-                  "subCategoryZh",
-                  `${path}.subCategoryZh`,
-                  entryIssues,
-                  textValue(200),
-                ),
-                priceBandJpy: required(
-                  row,
-                  "priceBandJpy",
-                  `${path}.priceBandJpy`,
-                  entryIssues,
-                  textValue(200),
-                ),
-                jianlouThresholdJpy: required(
-                  row,
-                  "jianlouThresholdJpy",
-                  `${path}.jianlouThresholdJpy`,
-                  entryIssues,
-                  textValue(200),
-                ),
-                notesZh: required(
-                  row,
-                  "notesZh",
-                  `${path}.notesZh`,
-                  entryIssues,
-                  textValue(800),
-                ),
-              }
-            : undefined;
-        },
-        { minimum: 1, maximum: 20 },
-      ),
-    ),
-    weeklyHighlightsZh: required(
-      record,
-      "weeklyHighlightsZh",
-      "weeklyHighlightsZh",
-      issues,
-      strings(1, 15, 600),
-    ),
-    risksZh: required(
-      record,
-      "risksZh",
-      "risksZh",
-      issues,
-      strings(1, 15, 600),
-    ),
-    suggestedKeywords: required(
-      record,
-      "suggestedKeywords",
-      "suggestedKeywords",
-      issues,
-      strings(1, 20, 120),
-    ),
-    confidence: required(
-      record,
-      "confidence",
-      "confidence",
-      issues,
-      numberValue(0, 1),
-    ),
-  }),
+  1,
+  (value) => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      return { success: false, issues: [{ path: "$", code: "type" }] };
+    }
+    const record = value as Record<string, unknown>;
+    const issues: ResponseSchemaIssue[] = [];
+    const titleZh = salvageOptionalText(record.titleZh, 400);
+    if (!titleZh) issues.push({ path: "titleZh", code: "required" });
+    const summaryZh = salvageOptionalText(record.summaryZh, 3_000);
+    if (!summaryZh) issues.push({ path: "summaryZh", code: "required" });
+    if (issues.length > 0) return { success: false, issues };
+
+    const kind =
+      record.kind === "weekly_report" || record.kind === "price_guide"
+        ? record.kind
+        : "price_guide";
+    const segmentKey = salvageOptionalText(record.segmentKey, 120) ?? "unknown";
+    const priceGuide: Array<{
+      subCategoryZh: string;
+      priceBandJpy: string;
+      jianlouThresholdJpy: string;
+      notesZh: string;
+    }> = [];
+    if (Array.isArray(record.priceGuide)) {
+      for (const entry of record.priceGuide) {
+        if (priceGuide.length >= 20) break;
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+        const row = entry as Record<string, unknown>;
+        const subCategoryZh = salvageOptionalText(row.subCategoryZh, 200);
+        const priceBandJpy = salvageOptionalText(row.priceBandJpy, 200);
+        const jianlouThresholdJpy = salvageOptionalText(
+          row.jianlouThresholdJpy,
+          200,
+        );
+        const notesZh = salvageOptionalText(row.notesZh, 800);
+        if (!subCategoryZh && !priceBandJpy && !notesZh) continue;
+        priceGuide.push({
+          subCategoryZh: subCategoryZh ?? "未分类",
+          priceBandJpy: priceBandJpy ?? "待补充",
+          jianlouThresholdJpy: jianlouThresholdJpy ?? "待补充",
+          notesZh: notesZh ?? "",
+        });
+      }
+    }
+
+    return {
+      success: true,
+      value: {
+        kind,
+        segmentKey,
+        titleZh: titleZh!,
+        summaryZh: summaryZh!,
+        priceGuide,
+        weeklyHighlightsZh: salvageStringList(
+          record.weeklyHighlightsZh,
+          15,
+          600,
+        ),
+        risksZh: salvageStringList(record.risksZh, 15, 600),
+        suggestedKeywords: salvageStringList(
+          record.suggestedKeywords,
+          20,
+          120,
+        ),
+        confidence: salvageConfidence(record.confidence),
+      },
+    };
+  },
 );
 
 const STATIC_SCHEMAS = {

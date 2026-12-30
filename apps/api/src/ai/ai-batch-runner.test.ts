@@ -115,6 +115,24 @@ describe("executeSplittableBatch", () => {
     expect(result.interrupted).toBe(true);
     expect(executeSlice).toHaveBeenCalledTimes(2);
   });
+
+  it("accepts partial persisted results without throwing length mismatch or splitting when allowPartialResults is true", async () => {
+    const executeSlice = vi.fn(async (slice: readonly string[]) =>
+      slice.filter((item) => item !== "dropped").map((item) => `ok:${item}`),
+    );
+
+    const result = await executeSplittableBatch(
+      ["a", "dropped", "b"],
+      executeSlice,
+      { allowPartialResults: true },
+    );
+
+    expect(result.results).toEqual(["ok:a", "ok:b"]);
+    expect(result.failedItems).toEqual([]);
+    expect(result.splits).toBe(0);
+    expect(result.requests).toBe(1);
+    expect(executeSlice).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("executePartialFailureBatch (K08)", () => {

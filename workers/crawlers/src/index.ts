@@ -68,7 +68,7 @@ const detailTranslationRpm = positiveIntegerEnvironment(
   2,
 );
 const aiFillerRpm = Math.min(
-  positiveIntegerEnvironment("AI_FILLER_RPM", 8),
+  positiveIntegerEnvironment("AI_FILLER_RPM", 9),
   9,
 );
 const aiFillerConcurrency = Math.min(
