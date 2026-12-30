@@ -24,8 +24,10 @@ import {
   classifySplitCause,
   computeLatencyPercentiles,
   deriveEnrichmentBucketCapFromOutputBudget,
+  estimateBatchExpectedOutputTokens,
   estimateBatchLlmDurationMs,
   estimateEnrichmentOutputWeight,
+  evaluateFillerDispatchGate,
   fillerConfigFromEnv,
   marketBriefDbPeriodStart,
   mergeDeepAnalysisDetailsZh,
@@ -1970,6 +1972,7 @@ describe("AiFillerService", () => {
   it("R7: adaptively shrinks batch size after TIMEOUT split, sizes maxTokens proportionally, and recovers after clean batches", async () => {
     vi.stubEnv("AI_FILLER_BACKFILL_BATCH_SIZE", "12");
     vi.stubEnv("AI_FILLER_MAX_BATCHES_PER_CYCLE", "1");
+    vi.stubEnv("AI_FILLER_BACKFILL_TAIL_GOVERNOR_ENABLED", "false");
     const prisma = createPrismaMock();
     const batch1Items = Array.from({ length: 12 }, (_, i) =>
       makePublicItem({ id: `t1-${i}` }),
@@ -2257,6 +2260,7 @@ describe("AiFillerService", () => {
     vi.stubEnv("AI_FILLER_ADAPTIVE_DEGRADED_FLOOR", "4");
     vi.stubEnv("AI_FILLER_MAX_BATCHES_PER_CYCLE", "1");
     vi.stubEnv("AI_FILLER_BATCH_CONCURRENCY", "1");
+    vi.stubEnv("AI_FILLER_BACKFILL_TAIL_GOVERNOR_ENABLED", "false");
 
     let itemSeq = 0;
     const makeBatch = (count: number) =>
@@ -2398,6 +2402,7 @@ describe("AiFillerService", () => {
     vi.stubEnv("AI_FILLER_ADAPTIVE_DEGRADED_FLOOR", "4");
     vi.stubEnv("AI_FILLER_MAX_BATCHES_PER_CYCLE", "1");
     vi.stubEnv("AI_FILLER_BATCH_CONCURRENCY", "1");
+    vi.stubEnv("AI_FILLER_BACKFILL_TAIL_GOVERNOR_ENABLED", "false");
 
     let itemSeq = 0;
     const prisma = createPrismaMock();
@@ -2489,6 +2494,7 @@ describe("AiFillerService", () => {
     vi.stubEnv("AI_FILLER_MAX_BATCHES_PER_CYCLE", "1");
     vi.stubEnv("AI_FILLER_BATCH_CONCURRENCY", "1");
     vi.stubEnv("AI_FILLER_TRUNCATION_HALF_BATCH_DIRECT", "false");
+    vi.stubEnv("AI_FILLER_BACKFILL_TAIL_GOVERNOR_ENABLED", "false");
 
     let seq = 0;
     const prisma = createPrismaMock();
@@ -2629,7 +2635,8 @@ describe("AiFillerService", () => {
     expect(defaults).toMatchObject({
       prefetchEnabled: true,
       prefetchTtlMs: 180_000,
-      prefetchQueueDepth: 2,
+      prefetchQueueDepth: 3,
+      prefetchAdvanceEnabled: true,
       pipelineMultiKind: true,
       sizeBucketingEnabled: true,
       outputBudgetSizingEnabled: true,
@@ -2729,6 +2736,7 @@ describe("AiFillerService", () => {
     vi.stubEnv("AI_FILLER_MAX_BATCHES_PER_CYCLE", "6");
     vi.stubEnv("AI_FILLER_BATCH_CONCURRENCY", "3");
     vi.stubEnv("AI_FILLER_PREFETCH_ENABLED", "false");
+    vi.stubEnv("AI_FILLER_BACKFILL_TAIL_GOVERNOR_ENABLED", "false");
 
     const shortItems = Array.from({ length: 14 }, (_, idx) =>
       makePublicItem({
@@ -3027,6 +3035,7 @@ describe("AiFillerService", () => {
     vi.stubEnv("AI_FILLER_MAX_BATCHES_PER_CYCLE", "3");
     vi.stubEnv("AI_FILLER_BATCH_CONCURRENCY", "1");
     vi.stubEnv("AI_FILLER_PREFETCH_ENABLED", "false");
+    vi.stubEnv("AI_FILLER_BACKFILL_TAIL_GOVERNOR_ENABLED", "false");
 
     const shortPool = Array.from({ length: 16 }, (_, i) =>
       makePublicItem({ id: `r11-s-${i + 1}`, descriptionRaw: "美品です。" }),
@@ -3453,6 +3462,7 @@ describe("AiFillerService", () => {
     vi.stubEnv("AI_FILLER_EMPTY_RETRY_DELAY_MS", "0");
     vi.stubEnv("AI_FILLER_PREFETCH_ENABLED", "true");
     vi.stubEnv("AI_FILLER_PREFETCH_QUEUE_DEPTH", "2");
+    vi.stubEnv("AI_FILLER_BACKFILL_TAIL_GOVERNOR_ENABLED", "false");
 
     let itemSeq = 0;
     const prisma = createPrismaMock() as ReturnType<typeof createPrismaMock> & {
@@ -3985,5 +3995,390 @@ describe("AiFillerService", () => {
     expect(status.longTailLatency15m.upstreamLlmMs.p95).toBe(122_000);
     expect(status.longTailLatency15m.upstreamLlmMs.over120sCount).toBe(2);
     expect(status.cycleTiming15m.avgTokensPerRequest15m).toBe(10_800);
+  });
+
+  it("R14: aligns dispatch gate with live slots & queue wait budget, releases dispatch slot before DB persist, governs backfill long-tail via output-token pre-split, advances prefetch depth to 3, and exposes 60m tok/req + splitRate + queueWaitByKind15m + zeroIdleReasons15m", async () => {
+    // 1. Pure dispatch gate evaluator: live effectiveBg alignment, external occupancy,
+    //    queue wait budget cap, cooldown deferral, and K19 env rollback.
+    expect(
+      evaluateFillerDispatchGate({
+        enabled: true,
+        cooldownActive: false,
+        liveEffectiveBg: 3,
+        activeDispatchCount: 3,
+        externalActive: 0,
+        queuedWaiters: 0,
+        queueBuffer: 1,
+        avgServiceMs: 55_000,
+        maxEstQueueWaitMs: 60_000,
+      }),
+    ).toMatchObject({
+      allowed: true,
+      reason: "ok",
+      maxInFlightAndQueued: 4,
+      estimatedQueueWaitMs: 18_333,
+    });
+
+    // When inFlight + queued hits effBg + buffer (3 + 1 = 4) -> slot_queue_full
+    expect(
+      evaluateFillerDispatchGate({
+        enabled: true,
+        cooldownActive: false,
+        liveEffectiveBg: 3,
+        activeDispatchCount: 3,
+        externalActive: 0,
+        queuedWaiters: 1,
+        queueBuffer: 1,
+        avgServiceMs: 55_000,
+        maxEstQueueWaitMs: 60_000,
+      }),
+    ).toMatchObject({
+      allowed: false,
+      reason: "slot_queue_full",
+    });
+
+    // When live effBg drops to 2 (e.g. startup warmup or realtime active) and 1 external + 2 filler -> slot_queue_full
+    expect(
+      evaluateFillerDispatchGate({
+        enabled: true,
+        cooldownActive: false,
+        liveEffectiveBg: 2,
+        activeDispatchCount: 2,
+        externalActive: 1,
+        queuedWaiters: 0,
+        queueBuffer: 1,
+        avgServiceMs: 55_000,
+        maxEstQueueWaitMs: 60_000,
+      }),
+    ).toMatchObject({
+      allowed: false,
+      reason: "slot_queue_full",
+      maxInFlightAndQueued: 3,
+      currentInFlight: 3,
+    });
+
+    // When estimated wait exceeds queue wait budget (e.g. slow 130s avg on 2 slots -> 65s > 60s)
+    expect(
+      evaluateFillerDispatchGate({
+        enabled: true,
+        cooldownActive: false,
+        liveEffectiveBg: 2,
+        activeDispatchCount: 2,
+        externalActive: 0,
+        queuedWaiters: 0,
+        queueBuffer: 1,
+        avgServiceMs: 130_000,
+        maxEstQueueWaitMs: 60_000,
+      }),
+    ).toMatchObject({
+      allowed: false,
+      reason: "queue_wait_budget_exceeded",
+      estimatedQueueWaitMs: 65_000,
+    });
+
+    // K19 rollback: enabled=false always allows
+    expect(
+      evaluateFillerDispatchGate({
+        enabled: false,
+        cooldownActive: true,
+        liveEffectiveBg: 2,
+        activeDispatchCount: 3,
+        externalActive: 0,
+        queuedWaiters: 4,
+        queueBuffer: 1,
+        avgServiceMs: 130_000,
+        maxEstQueueWaitMs: 60_000,
+      }),
+    ).toMatchObject({ allowed: true, reason: "disabled" });
+
+    // 2. Backfill long-tail predicted output tokens & pre-split planner (default ON)
+    const bf14Out = estimateBatchExpectedOutputTokens({
+      kind: "backfill",
+      sizeBucket: "short",
+      riskTier: "normal",
+      itemCount: 14,
+      estimatedOutputTokens: 16_384,
+      backfillTailCalibrated: true,
+    });
+    expect(bf14Out).toBeGreaterThan(6_200);
+    const bf14Dur = estimateBatchLlmDurationMs({
+      kind: "backfill",
+      sizeBucket: "short",
+      riskTier: "normal",
+      itemCount: 14,
+      totalInputChars: 14_000,
+      estimatedOutputTokens: 16_384,
+      backfillTailCalibrated: true,
+    });
+    expect(bf14Dur).toBeGreaterThan(72_000);
+    const bf14Plan = planProactiveLongTailChunks(
+      Array.from({ length: 14 }, (_, i) => i),
+      {
+        enabled: true,
+        estimatedDurationMs: bf14Dur,
+        targetMs: 72_000,
+        predictedOutputTokens: bf14Out,
+        outputTokenTarget: 6_200,
+        minChunkSize: 4,
+      },
+    );
+    expect(bf14Plan.preSplit).toBe(true);
+    expect(bf14Plan.preSplitReason).toBe("both");
+    expect(bf14Plan.chunks.map((c) => c.length)).toEqual([7, 7]);
+
+    // 3. End-to-end R14 cycle:
+    //    - 14-item backfill batch proactively pre-splits into 7+7 (preSplits=1, splits=0!)
+    //    - dispatch slot is released BEFORE DB persist (activeDispatchCount === 0 during $transaction)
+    //    - dispatch gate defers when live admission reports saturated external slots (0 DB scan!)
+    //    - advance prefetch fills queue depth & serves subsequent cycles with high hit rate
+    //    - 60m window retains events older than 15m (40m ago vs now) while 15m filters to recent
+    vi.stubEnv("AI_FILLER_MAX_BATCHES_PER_CYCLE", "2");
+    vi.stubEnv("AI_FILLER_BATCH_CONCURRENCY", "3");
+    vi.stubEnv("AI_FILLER_PREFETCH_ENABLED", "true");
+    vi.stubEnv("AI_FILLER_PREFETCH_QUEUE_DEPTH", "3");
+    vi.stubEnv("AI_FILLER_PREFETCH_ADVANCE_ENABLED", "true");
+    vi.stubEnv("AI_FILLER_BACKFILL_TAIL_GOVERNOR_ENABLED", "true");
+    vi.stubEnv("AI_FILLER_DISPATCH_GATE_ENABLED", "true");
+    vi.stubEnv("AI_FILLER_DISPATCH_QUEUE_BUFFER", "1");
+
+    let itemSeq = 0;
+    const prisma = createPrismaMock();
+    let activeDispatchDuringPersist: number | null = null;
+    const baseTx = prisma.$transaction;
+    prisma.$transaction = vi.fn(async (ops: Promise<unknown>[]) => {
+      activeDispatchDuringPersist = (
+        service as unknown as { activeDispatchCount: number }
+      ).activeDispatchCount;
+      return baseTx(ops);
+    });
+    prisma.item.findMany.mockImplementation(
+      async (args?: { take?: number; select?: Record<string, unknown> }) => {
+        if (args?.select && !("titleZh" in args.select)) return [];
+        const count = Math.min(args?.take ?? 14, 14);
+        return Array.from({ length: count }, () =>
+          makePublicItem({
+            id: `r14-bf-${++itemSeq}`,
+            descriptionRaw: "動作確認済み。",
+          }),
+        );
+      },
+    );
+
+    const mockZeroIdleReasons = {
+      totalIdleIntervals: 2,
+      totalIdleSeconds: 14,
+      byReason: {
+        startup_warmup: { count: 1, seconds: 10 },
+        cooldown_429: { count: 0, seconds: 0 },
+        quota_stopped: { count: 0, seconds: 0 },
+        rpm_or_pacing_wait: { count: 0, seconds: 0 },
+        prefetch_miss_or_db_fetch: { count: 1, seconds: 4 },
+        persist_or_dispatch_gap: { count: 0, seconds: 0 },
+        no_pending_work: { count: 0, seconds: 0 },
+        worker_poll_or_unscheduled: { count: 0, seconds: 0 },
+      },
+    };
+    let mockExternalActiveCount = 0;
+    const recordIdleHint = vi.fn();
+    const gatewayStub = {
+      resourceStatus: vi.fn().mockResolvedValue({
+        configured: true,
+        available: true,
+        quotaState: "normal",
+      }),
+      tokenBucketSnapshot: vi.fn().mockReturnValue({ quotaState: "normal" }),
+      globalAdmission: {
+        setBackgroundMaxConcurrency: vi.fn(),
+        setBackgroundRpmLimit: vi.fn(),
+        setIdleSlotBorrowEnabled: vi.fn(),
+        setStepped429RecoveryPolicy: vi.fn(),
+        recordIdleHint,
+        effectiveLimits: vi.fn().mockReturnValue({
+          effectiveBgConcurrency: 3,
+          borrowedSlot: true,
+          borrowBlockedReason: null,
+          rateLimitRecovery: {
+            enabled: true,
+            stage: "normal",
+            rateMultiplier: 1,
+            backgroundSlotPenalty: 0,
+            post429CleanSuccessStreak: 0,
+            probeCleanStreakTarget: 3,
+            fullCleanStreakTarget: 6,
+            recent429CountInFullWindow: 0,
+            escalationLevel: 0,
+            activeShortCooldownMs: 120_000,
+            fullCooldownMs: 900_000,
+            shortCooldownRemainingMs: 0,
+            fullCooldownRemainingMs: 0,
+            probeBgRpmCap: 7,
+            probeMinSpacingMs: 0,
+            probeActive: false,
+          },
+        }),
+        localDiagnostics: vi.fn(() => ({
+          activeCount: mockExternalActiveCount,
+          cooldownActive: false,
+          slotUtilization15m: {
+            avgServiceSeconds: 48,
+            zeroIdleReasons: mockZeroIdleReasons,
+          },
+        })),
+        slotUtilizationSnapshot: vi.fn(() => ({
+          windowSeconds: 900,
+          effectiveWindowSeconds: 600,
+          inFlightSlotSeconds: 1500,
+          bgInFlightSlotSeconds: 1500,
+          availableSlotSeconds: 1800,
+          effectiveBgAvailableSlotSeconds: 1800,
+          utilizationRatio: 0.8333,
+          bgUtilizationRatio: 0.8333,
+          avgConcurrency: 2.5,
+          avgBgConcurrency: 2.5,
+          activeBusySeconds: 586,
+          fullSaturationSeconds: 400,
+          zeroActiveIdleSeconds: 14,
+          zeroActiveIdleRatio: 0.0233,
+          zeroIdleReasons: mockZeroIdleReasons,
+          activeCount: mockExternalActiveCount,
+          activeBackgroundCount: mockExternalActiveCount,
+          activeRealtimeCount: 0,
+          completedRequests: 12,
+          avgServiceSeconds: 48,
+          effectiveRpm: 3.1,
+        })),
+      },
+      executeJson: vi.fn(),
+    };
+
+    const backfillChunkSizes: number[] = [];
+    const productAi = {
+      execute: vi.fn(
+        async (_op: string, req: { messages: Array<{ content: string }> }) => {
+          const parsed = JSON.parse(req.messages[1]!.content) as {
+            items: Array<{ itemId: string }>;
+          };
+          backfillChunkSizes.push(parsed.items.length);
+          return {
+            model: "deepseek-v4.1-flash",
+            usage: { inputTokens: 7_200, outputTokens: 5_800, totalTokens: 13_000 },
+            timing: { admissionWaitMs: 120, upstreamMs: 46_000 },
+            data: { items: parsed.items.map((x) => makeEnrichment(x.itemId)) },
+          };
+        },
+      ),
+    };
+
+    const service = new AiFillerService(
+      prisma as never,
+      gatewayStub as never,
+      productAi as never,
+    );
+
+    // Cycle 1 at t0 (40m before tNow): 14 backfill items pre-split into 7 + 7!
+    const t0 = new Date("2026-12-31T02:00:00.000Z");
+    const r0 = await service.runFillerCycle({
+      kind: "backfill",
+      maxBatches: 1,
+      now: t0,
+    });
+    expect(r0).toMatchObject({
+      processed: 14,
+      failed: 0,
+      splits: 0,
+      requests: 2,
+    });
+    expect(backfillChunkSizes).toEqual([7, 7]);
+    // Dispatch slot was already released (0 active) BEFORE Prisma $transaction ran!
+    expect(activeDispatchDuringPersist).toBe(0);
+
+    // Wait briefly for chain advance prefetch to fill queue depth up to 3
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    // Cycle 2 at tNow (40m later): hits prefetched queue; also check dispatch gate deferral when saturated
+    const tNow = new Date("2026-12-31T02:40:00.000Z");
+    // Simulate saturated external slots (4 >= effBg 3 + buffer 1) -> defers BEFORE DB scan!
+    mockExternalActiveCount = 4;
+    const findManyCallsBeforeDefer = prisma.item.findMany.mock.calls.length;
+    const deferred = await service.runFillerCycle({
+      kind: "backfill",
+      maxBatches: 1,
+      now: tNow,
+    });
+    expect(deferred).toMatchObject({
+      skipped: "dispatch_gate_slot_queue_full",
+      processed: 0,
+      requests: 0,
+    });
+    expect(prisma.item.findMany.mock.calls.length).toBe(findManyCallsBeforeDefer);
+
+    // Clear saturation and run Cycle 3 at tNow (within 15m window; t0 is 40m old -> in 60m ONLY!)
+    mockExternalActiveCount = 0;
+    const r1 = await service.runFillerCycle({
+      kind: "backfill",
+      maxBatches: 1,
+      now: tNow,
+    });
+    expect(r1).toMatchObject({ processed: 14, splits: 0, requests: 2 });
+
+    const status = await service.fillerStatus(tNow);
+    // 15m window contains only tNow (2 requests); 60m window contains BOTH t0 and tNow (4 requests)!
+    expect(status.cycleTiming15m.requests15m).toBe(2);
+    expect(status.cycleTiming15m.preSplits15m).toBe(1);
+    expect(status.cycleTiming15m.avgTokensPerRequest15m).toBe(13_000);
+    expect(status.cycleTiming15m.splitRate15m).toBe(0);
+    expect(status.longWindow60m).toMatchObject({
+      windowSeconds: 3_600,
+      requests60m: 4,
+      splits60m: 0,
+      preSplits60m: 2,
+      splitRate60m: 0,
+      avgTokensPerRequest60m: 13_000,
+      avgInputTokensPerRequest60m: 7_200,
+      avgOutputTokensPerRequest60m: 5_800,
+      dispatchGateDeferredCount60m: 1,
+    });
+    expect(status.longWindow60m.byKind.backfill).toMatchObject({
+      requests: 4,
+      preSplits: 2,
+      splitRate: 0,
+      avgTokensPerRequest: 13_000,
+    });
+    expect(status.queueWaitByKind15m.backfill).toMatchObject({
+      samples: 2,
+      avgAdmissionWaitMs: 120,
+      p95AdmissionWaitMs: 120,
+      queueDeadlineTimeouts15m: 0,
+    });
+    expect(status.zeroIdleReasons15m).toEqual(mockZeroIdleReasons);
+    expect(status.dispatchGate).toMatchObject({
+      enabled: true,
+      queueBuffer: 1,
+      maxEstQueueWaitMs: 60_000,
+      deferredCount15m: 1,
+      deferredCount60m: 1,
+      deferredByReason15m: { slot_queue_full: 1 },
+      prefetchAdvanceEnabled: true,
+      prefetchQueueDepthTarget: 3,
+    });
+    expect(status.backfillTailGovernor).toMatchObject({
+      enabled: true,
+      preSplitTargetMs: 72_000,
+      predictedOutputTokenTarget: 6_200,
+    });
+
+    // K19 env rollback check
+    const rolled = fillerConfigFromEnv({
+      AI_FILLER_DISPATCH_GATE_ENABLED: "false",
+      AI_FILLER_BACKFILL_TAIL_GOVERNOR_ENABLED: "false",
+      AI_FILLER_PREFETCH_ADVANCE_ENABLED: "false",
+      AI_FILLER_PREFETCH_QUEUE_DEPTH: "2",
+    });
+    expect(rolled).toMatchObject({
+      dispatchGateEnabled: false,
+      backfillTailGovernorEnabled: false,
+      prefetchAdvanceEnabled: false,
+      prefetchQueueDepth: 2,
+    });
   });
 });

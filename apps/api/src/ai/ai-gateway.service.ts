@@ -185,6 +185,23 @@ export type GatewayDeadlineBudget = {
   totalBudgetMs: number;
 };
 
+export type DeadlineBudgetKindKey =
+  | "backfill"
+  | "deep_analysis"
+  | "duplicate_detection"
+  | "market_content"
+  | "other";
+
+export type DeadlineBudgetKindStats15m = {
+  samples15m: number;
+  queueDeadlineTimeouts15m: number;
+  executionDeadlineTimeouts15m: number;
+  avgQueueWaitMs: number | null;
+  p95QueueWaitMs: number | null;
+  maxQueueWaitMs: number | null;
+  avgExecutionUsedMs: number | null;
+};
+
 export type GatewayDeadlineBudgetStats15m = {
   windowSeconds: number;
   splitEnabled: boolean;
@@ -202,7 +219,24 @@ export type GatewayDeadlineBudgetStats15m = {
   avgExecutionBudgetMs: number | null;
   avgExecutionUsedMs: number | null;
   avgExecutionBudgetUtilization: number | null;
+  byKind: Record<DeadlineBudgetKindKey, DeadlineBudgetKindStats15m>;
 };
+
+const DEADLINE_BUDGET_KIND_KEYS: readonly DeadlineBudgetKindKey[] = [
+  "backfill",
+  "deep_analysis",
+  "duplicate_detection",
+  "market_content",
+  "other",
+];
+
+function deadlineBudgetKindForTask(task?: AiTask): DeadlineBudgetKindKey {
+  if (task === "classification" || task === "translation") return "backfill";
+  if (task === "bulk_filter") return "deep_analysis";
+  if (task === "cross_validation") return "duplicate_detection";
+  if (task === "market_analysis") return "market_content";
+  return "other";
+}
 
 const DEADLINE_BUDGET_WINDOW_MS = 15 * 60_000;
 const MAX_DEADLINE_BUDGET_EVENTS = 1_000;
@@ -1188,6 +1222,7 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
   });
   private readonly deadlineBudgetEvents: Array<{
     atMs: number;
+    kind: DeadlineBudgetKindKey;
     queueWaitMs: number;
     executionBudgetMs: number;
     executionUsedMs: number;
@@ -3439,6 +3474,7 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
 
   private recordDeadlineBudgetEvent(event: {
     atMs: number;
+    task?: AiTask;
     queueWaitMs: number;
     executionBudgetMs: number;
     executionUsedMs: number;
@@ -3447,6 +3483,7 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
   }) {
     this.deadlineBudgetEvents.push({
       atMs: event.atMs,
+      kind: deadlineBudgetKindForTask(event.task),
       queueWaitMs: Math.max(0, Math.round(event.queueWaitMs)),
       executionBudgetMs: Math.max(0, Math.round(event.executionBudgetMs)),
       executionUsedMs: Math.max(0, Math.round(event.executionUsedMs)),
@@ -3518,6 +3555,30 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
     let utilCount = 0;
     const queueWaits: number[] = [];
 
+    type KindQueueAcc = {
+      samples: number;
+      queueTimeouts: number;
+      execTimeouts: number;
+      queueSum: number;
+      maxQueue: number;
+      queueWaits: number[];
+      execUsedSum: number;
+      execUsedCount: number;
+    };
+    const kindAccs = {} as Record<DeadlineBudgetKindKey, KindQueueAcc>;
+    for (const k of DEADLINE_BUDGET_KIND_KEYS) {
+      kindAccs[k] = {
+        samples: 0,
+        queueTimeouts: 0,
+        execTimeouts: 0,
+        queueSum: 0,
+        maxQueue: 0,
+        queueWaits: [],
+        execUsedSum: 0,
+        execUsedCount: 0,
+      };
+    }
+
     for (const ev of samples) {
       if (ev.refreshed) refreshedExecutionDeadlines15m += 1;
       if (ev.timeoutPhase === "queue_wait") queueDeadlineTimeouts15m += 1;
@@ -3534,12 +3595,44 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
           utilCount += 1;
         }
       }
+      const ka = kindAccs[ev.kind] ?? kindAccs.other;
+      ka.samples += 1;
+      if (ev.timeoutPhase === "queue_wait") ka.queueTimeouts += 1;
+      if (ev.timeoutPhase === "execution") ka.execTimeouts += 1;
+      ka.queueSum += ev.queueWaitMs;
+      if (ev.queueWaitMs > ka.maxQueue) ka.maxQueue = ev.queueWaitMs;
+      ka.queueWaits.push(ev.queueWaitMs);
+      if (ev.executionUsedMs > 0) {
+        ka.execUsedSum += ev.executionUsedMs;
+        ka.execUsedCount += 1;
+      }
     }
     queueWaits.sort((a, b) => a - b);
     const p95QueueWaitMs =
       queueWaits.length > 0
         ? queueWaits[Math.min(queueWaits.length - 1, Math.ceil(queueWaits.length * 0.95) - 1)]!
         : null;
+
+    const byKind = {} as Record<DeadlineBudgetKindKey, DeadlineBudgetKindStats15m>;
+    for (const k of DEADLINE_BUDGET_KIND_KEYS) {
+      const ka = kindAccs[k];
+      ka.queueWaits.sort((a, b) => a - b);
+      byKind[k] = {
+        samples15m: ka.samples,
+        queueDeadlineTimeouts15m: ka.queueTimeouts,
+        executionDeadlineTimeouts15m: ka.execTimeouts,
+        avgQueueWaitMs: ka.samples > 0 ? Math.round(ka.queueSum / ka.samples) : null,
+        p95QueueWaitMs:
+          ka.queueWaits.length > 0
+            ? ka.queueWaits[
+                Math.min(ka.queueWaits.length - 1, Math.ceil(ka.queueWaits.length * 0.95) - 1)
+              ]!
+            : null,
+        maxQueueWaitMs: ka.samples > 0 ? ka.maxQueue : null,
+        avgExecutionUsedMs:
+          ka.execUsedCount > 0 ? Math.round(ka.execUsedSum / ka.execUsedCount) : null,
+      };
+    }
 
     return {
       windowSeconds: Math.round(DEADLINE_BUDGET_WINDOW_MS / 1_000),
@@ -3562,6 +3655,7 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
         execUsedCount > 0 ? Math.round(execUsedSum / execUsedCount) : null,
       avgExecutionBudgetUtilization:
         utilCount > 0 ? Number((utilSum / utilCount).toFixed(4)) : null,
+      byKind,
     };
   }
 
@@ -3731,6 +3825,7 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
               const waitedMs = Math.max(0, Date.now() - admissionStartMs);
               this.recordDeadlineBudgetEvent({
                 atMs: Date.now(),
+                task: request.task,
                 queueWaitMs: waitedMs,
                 executionBudgetMs: perAttemptTimeoutMs,
                 executionUsedMs: 0,
@@ -3749,6 +3844,7 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
           if (remainingOverallMs <= 0) {
             this.recordDeadlineBudgetEvent({
               atMs: dispatchStartMs,
+              task: request.task,
               queueWaitMs: admissionWaitMs,
               executionBudgetMs: perAttemptTimeoutMs,
               executionUsedMs: 0,
@@ -3800,6 +3896,7 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
             upstreamMs = Math.max(0, Date.now() - upstreamStartMs);
             this.recordDeadlineBudgetEvent({
               atMs: Date.now(),
+              task: request.task,
               queueWaitMs: admissionWaitMs,
               executionBudgetMs: perAttemptTimeoutMs,
               executionUsedMs: upstreamMs,
@@ -3930,6 +4027,7 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
               upstreamMs = Math.max(0, Date.now() - upstreamStartMs);
               this.recordDeadlineBudgetEvent({
                 atMs: Date.now(),
+                task: request.task,
                 queueWaitMs: admissionWaitMs,
                 executionBudgetMs: perAttemptTimeoutMs,
                 executionUsedMs: upstreamMs,

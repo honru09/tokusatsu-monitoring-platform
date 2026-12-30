@@ -915,4 +915,81 @@ describe("K05 Global Concurrency, Rolling-Window Pacing & Redis Fail-Closed", ()
       probeActive: false,
     });
   });
+
+  it("R14: attributes every zero-active idle interval to mutually exclusive root causes (startup_warmup, prefetch_miss_or_db_fetch, persist_or_dispatch_gap, cooldown_429, no_pending_work, worker_poll_or_unscheduled)", async () => {
+    let nowMs = Date.UTC(2026, 11, 31, 5, 0, 0);
+    const controller = new GlobalAiAdmissionController({
+      backgroundRpmLimit: 8,
+      backgroundMaxConcurrency: 2,
+      idleSlotBorrowEnabled: true,
+      idleSlotBorrowIdleMs: 60_000,
+      now: () => nowMs,
+    });
+
+    // 1. 10s cold startup before first lease -> startup_warmup
+    nowMs += 10_000;
+    const l1 = await controller.tryAcquire({ priority: "background", leaseMs: 60_000 });
+    expect(l1.granted).toBe(true);
+    nowMs += 20_000;
+    if (l1.granted) await l1.lease.release();
+
+    // 2. 3s short persist handoff gap -> persist_or_dispatch_gap
+    controller.recordIdleHint("persist_handoff", nowMs, nowMs + 2_000);
+    nowMs += 3_000;
+    const l2 = await controller.tryAcquire({ priority: "background", leaseMs: 60_000 });
+    expect(l2.granted).toBe(true);
+    nowMs += 15_000;
+    if (l2.granted) await l2.lease.release();
+
+    // 3. 8s cold DB fetch / prefetch miss -> prefetch_miss_or_db_fetch
+    controller.recordIdleHint("prefetch_miss_or_db_fetch", nowMs + 500, nowMs + 7_500);
+    nowMs += 8_000;
+    const l3 = await controller.tryAcquire({ priority: "background", leaseMs: 60_000 });
+    expect(l3.granted).toBe(true);
+    nowMs += 15_000;
+    if (l3.granted) await l3.lease.release();
+
+    // 4. 20s 429 cooldown -> cooldown_429
+    await controller.recordRateLimitBackoff({
+      cooldownUntilMs: nowMs + 20_000,
+      throttleMultiplier: 0.8,
+      dropBackgroundSlot: true,
+    });
+    nowMs += 20_000;
+    const l4 = await controller.tryAcquire({ priority: "background", leaseMs: 60_000 });
+    expect(l4.granted).toBe(true);
+    nowMs += 10_000;
+    if (l4.granted) await l4.lease.release();
+
+    // 5. 12s unscheduled worker poll gap -> worker_poll_or_unscheduled
+    nowMs += 12_000;
+
+    const snap = controller.slotUtilizationSnapshot(nowMs, "normal");
+    expect(snap.zeroIdleReasons.totalIdleIntervals).toBe(5);
+    expect(snap.zeroIdleReasons.totalIdleSeconds).toBeCloseTo(53, 1);
+    expect(snap.zeroIdleReasons.byReason.startup_warmup).toEqual({
+      count: 1,
+      seconds: 10,
+    });
+    expect(snap.zeroIdleReasons.byReason.persist_or_dispatch_gap).toEqual({
+      count: 1,
+      seconds: 3,
+    });
+    expect(snap.zeroIdleReasons.byReason.prefetch_miss_or_db_fetch).toEqual({
+      count: 1,
+      seconds: 8,
+    });
+    expect(snap.zeroIdleReasons.byReason.cooldown_429).toEqual({
+      count: 1,
+      seconds: 20,
+    });
+    expect(snap.zeroIdleReasons.byReason.worker_poll_or_unscheduled).toEqual({
+      count: 1,
+      seconds: 12,
+    });
+    expect(snap.zeroActiveIdleSeconds).toBeCloseTo(
+      snap.zeroIdleReasons.totalIdleSeconds,
+      1,
+    );
+  });
 });
