@@ -136,6 +136,11 @@ export type TpmPacingSnapshot = {
   rollingTpm60s: number;
   peakTpm15m: number;
   headroomTokens60s: number;
+  // R21 learning-curve observability
+  tpmBudgetCeilingPerMin: number;
+  tpmBudgetAdjustCount: number;
+  tpmBudgetLastAdjustAt: string | null;
+  tpmBudgetProbeState: "inactive" | "holding" | "probing_up" | "at_ceiling";
 };
 
 export type RateLimit429BurstSnapshot = {
@@ -375,6 +380,7 @@ export type GlobalAdmissionConfig = {
   concurrencyCapCleanProbeMs?: number;
   tpmPacingEnabled?: boolean;
   tpmPacingBudgetPerMin?: number;
+  tpmBudgetProbeUpEnabled?: boolean;
   windowMs?: number;
   leaseMs?: number;
   cleanWindowMs?: number;
@@ -702,6 +708,9 @@ export class GlobalAiAdmissionController {
   private learnedTpmTriggeredAtMs = 0;
   private capRestoreAttempted = false;
   private learnedTpmBudgetPerMin: number | null = null;
+  private tpmBudgetProbeUpEnabled = true;
+  private learnedTpmAdjustCount = 0;
+  private learnedTpmLastAdjustAtMs = 0;
   private learnedCapFailures = 0;
   private learnedCapProbeLeaseId: string | null = null;
   private learnedCapProbeStartedAtMs = 0;
@@ -890,6 +899,7 @@ export class GlobalAiAdmissionController {
       ),
     );
     this.tpmPacingEnabled = config.tpmPacingEnabled ?? false;
+    this.tpmBudgetProbeUpEnabled = config.tpmBudgetProbeUpEnabled ?? true;
     this.tpmPacingBudgetPerMin = Math.max(
       10_000,
       Math.min(
@@ -1246,7 +1256,11 @@ export class GlobalAiAdmissionController {
   setTpmPacingPolicy(policy: {
     enabled?: boolean;
     budgetPerMin?: number;
+    probeUpEnabled?: boolean;
   }): void {
+    if (typeof policy.probeUpEnabled === "boolean") {
+      this.tpmBudgetProbeUpEnabled = policy.probeUpEnabled;
+    }
     if (typeof policy.enabled === "boolean") {
       this.tpmPacingEnabled = policy.enabled;
     }
@@ -1295,6 +1309,7 @@ export class GlobalAiAdmissionController {
     this.setTpmPacingPolicy({
       enabled: switches.tpmPacingEnabled,
       budgetPerMin: switches.tpmPacingBudgetPerMin,
+      probeUpEnabled: switches.tpmBudgetProbeUpEnabled,
     });
   }
 
@@ -1397,7 +1412,35 @@ export class GlobalAiAdmissionController {
     );
   }
 
+
+  /**
+   * R21 TPM learning curve: a learned budget from one 429 observation is a
+   * static ceiling forever. After a full clean window (no 429 for 30m and
+   * at least 30m since the last adjustment) probe up +5% toward the env
+   * ceiling; the next 429 near the line re-learns downward immediately.
+   */
+  private maybeProbeUpLearnedTpmBudget(nowMs: number): void {
+    if (!this.tpmBudgetProbeUpEnabled) return;
+    if (this.learnedTpmBudgetPerMin === null) return;
+    const ceiling = Math.max(this.tpmPacingBudgetPerMin, this.learnedTpmBudgetPerMin);
+    if (this.learnedTpmBudgetPerMin >= ceiling) return;
+    const cleanMs = 30 * 60_000;
+    if (this.lastRateLimitAtMs > 0 && nowMs - this.lastRateLimitAtMs < cleanMs) return;
+    const anchor = Math.max(this.learnedTpmTriggeredAtMs, this.learnedTpmLastAdjustAtMs);
+    if (anchor > 0 && nowMs - anchor < cleanMs) return;
+    const next = Math.min(
+      ceiling,
+      this.learnedTpmBudgetPerMin + Math.max(1_000, Math.floor(this.learnedTpmBudgetPerMin * 0.05)),
+    );
+    if (next <= this.learnedTpmBudgetPerMin) return;
+    this.learnedTpmBudgetPerMin = next;
+    this.learnedTpmAdjustCount += 1;
+    this.learnedTpmLastAdjustAtMs = nowMs;
+    void this.persistLearnedCap();
+  }
+
   tpmPacingSnapshot(nowMs = this.now()): TpmPacingSnapshot {
+    this.maybeProbeUpLearnedTpmBudget(nowMs);
     if (!this.capRestoreAttempted) void this.restoreLearnedCapOnce();
     this.pruneTrackedTelemetry(nowMs);
     const windowStart = Math.max(this.createdAtMs, nowMs - SLOT_UTILIZATION_WINDOW_MS);
@@ -1418,6 +1461,20 @@ export class GlobalAiAdmissionController {
       rollingTpm60s,
       peakTpm15m,
       headroomTokens60s: Math.max(0, (this.learnedTpmBudgetPerMin ?? this.tpmPacingBudgetPerMin) - rollingTpm60s),
+      tpmBudgetCeilingPerMin: Math.max(this.tpmPacingBudgetPerMin, this.learnedTpmBudgetPerMin ?? 0),
+      tpmBudgetAdjustCount: this.learnedTpmAdjustCount,
+      tpmBudgetLastAdjustAt:
+        this.learnedTpmLastAdjustAtMs > 0
+          ? new Date(this.learnedTpmLastAdjustAtMs).toISOString()
+          : null,
+      tpmBudgetProbeState:
+        this.learnedTpmBudgetPerMin === null
+          ? "inactive"
+          : this.learnedTpmBudgetPerMin >= Math.max(this.tpmPacingBudgetPerMin, this.learnedTpmBudgetPerMin)
+            ? "at_ceiling"
+            : this.learnedTpmAdjustCount > 0
+              ? "probing_up"
+              : "holding",
     };
   }
 
@@ -2285,6 +2342,8 @@ export class GlobalAiAdmissionController {
               ? learned
               : Math.min(this.learnedTpmBudgetPerMin, learned);
           this.learnedTpmTriggeredAtMs = nowMs;
+          this.learnedTpmAdjustCount += 1;
+          this.learnedTpmLastAdjustAtMs = nowMs;
         }
         void this.persistLearnedCap();
         this.learnedCapProbeStartedAtMs = 0;

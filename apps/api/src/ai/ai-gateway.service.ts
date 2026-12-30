@@ -1223,6 +1223,7 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
     concurrencyCapCleanProbeMs: readAiOpsSwitches().concurrencyCapCleanProbeMs,
     tpmPacingEnabled: readAiOpsSwitches().tpmPacingEnabled,
     tpmPacingBudgetPerMin: readAiOpsSwitches().tpmPacingBudgetPerMin,
+    tpmBudgetProbeUpEnabled: readAiOpsSwitches().tpmBudgetProbeUpEnabled,
     cleanWindowMs: Number.isFinite(Number(process.env.AI_ADMISSION_CLEAN_WINDOW_MS))
       ? Number(process.env.AI_ADMISSION_CLEAN_WINDOW_MS)
       : MEGASEEK_ADMISSION_CLEAN_WINDOW_MS,

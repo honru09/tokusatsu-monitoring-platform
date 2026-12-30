@@ -350,6 +350,36 @@ export function redactPublicListingText(
   return redacted || null;
 }
 
+
+/**
+ * R21: whole-payload PII sweep. Per-field redaction misses unredacted
+ * derived fields (platform/manufacturer/deterministicFacts/catalog) and
+ * cross-field assembly; a single residual phone blocked a whole dup batch
+ * at the egress guard in production. Recursively redact every string value
+ * in the assembled public payload before serialization. Numbers/booleans
+ * pass through untouched (prices/years/model numbers are not PII).
+ */
+export function sanitizePublicPayloadPii<T>(value: T): { value: T; strippedCount: number } {
+  let strippedCount = 0;
+  const walk = (v: unknown): unknown => {
+    if (typeof v === "string") {
+      const redacted = redactPublicListingText(v) ?? "";
+      if (redacted !== v) strippedCount += 1;
+      return redacted;
+    }
+    if (Array.isArray(v)) return v.map(walk);
+    if (v && typeof v === "object") {
+      const out: Record<string, unknown> = {};
+      for (const [k, entry] of Object.entries(v as Record<string, unknown>)) {
+        out[k] = walk(entry);
+      }
+      return out;
+    }
+    return v;
+  };
+  return { value: walk(value) as T, strippedCount };
+}
+
 const MAX_FILLER_ERROR_REASON_CHARS = 200;
 
 function sanitizeFillerErrorReason(raw: string): string {
@@ -631,9 +661,13 @@ export function evaluateConcurrencyCapBatchBoost(params: {
 
   // R18 tier2: only on strong safety evidence (production 2026-12-31:
   // split15=0.051 sr=0.9992 p95=70.6s req39). Any line broken -> tier1.
+  // R21: cap2 completion rate is ~2.5 req/min and the in-memory 15m window
+  // resets on every deploy, so 30 requests was rarely reachable in
+  // production (tier stuck at 1, tier2_insufficient_requests). 20 requests
+  // with sr>=0.999 + split<=0.06 + p95<=75s is still strong evidence.
   const tier2BlockedReason = !cfg.concCapBoostTier2Enabled
     ? "tier2_disabled"
-    : params.requests15m < 30
+    : params.requests15m < 20
       ? "tier2_insufficient_requests"
       : typeof params.splitRate15m !== "number" || params.splitRate15m > 0.06
         ? "tier2_split_rate"
@@ -933,7 +967,10 @@ export function evaluateSustainedThroughputGuard(params: {
   let blockedReason: string | null = null;
   if (params.quotaState !== "normal") {
     blockedReason = `quota_${params.quotaState}`;
-  } else if (observed.recent429Count > 0) {
+  } else if (observed.recent429Count > 1) {
+    // R21: a single recent 429 is routine at cap2 (several per day) and
+    // permanently blocked the sustained boost; sr/split guardrails below
+    // still apply. Two or more recent 429s still block.
     blockedReason = "recent_429_active";
   } else if (
     typeof params.successRate === "number" &&
@@ -7347,7 +7384,7 @@ export class AiFillerService implements OnModuleInit {
 
       const payload: Record<string, unknown> = {
         itemId: item.id,
-        titleRaw: redactPublicListingText(item.titleRaw) ?? item.titleRaw,
+        titleRaw: redactPublicListingText(item.titleRaw) ?? "",
         ...(redactedDesc ? { descriptionRaw: redactedDesc } : {}),
         ...(prunedDescription?.incompleteRiskEvidence
           ? { descriptionIncompleteRiskEvidence: true }
@@ -7370,14 +7407,15 @@ export class AiFillerService implements OnModuleInit {
         ...(priceHistoryContext ? { priceHistoryContext } : {}),
         ...(attributeContext ? { attributeContext } : {}),
       };
-      const serializedChars = JSON.stringify(payload).length;
+      const sanitizedPayload = sanitizePublicPayloadPii(payload).value;
+      const serializedChars = JSON.stringify(sanitizedPayload).length;
       return {
         item,
         rawDescLen,
         prunedDescLen: redactedDesc?.length ?? 0,
         prunedDescription,
         structured,
-        payload,
+        payload: sanitizedPayload,
         serializedChars,
       };
     });
@@ -9888,7 +9926,7 @@ export class AiFillerService implements OnModuleInit {
                     duplicateItemIds: string[];
                     reasonZh: string;
                   };
-                  const dupUserContent = JSON.stringify({
+                  const dupUserContent = JSON.stringify(sanitizePublicPayloadPii({
                     groups: pendingGroups.map((group) => ({
                       groupId: group.groupId,
                       titleSimilarity: group.maxSimilarity,
@@ -9942,13 +9980,11 @@ export class AiFillerService implements OnModuleInit {
                         return {
                           id: item.id,
                           titleRaw:
-                            redactPublicListingText(item.titleRaw) ??
-                            item.titleRaw,
+                            redactPublicListingText(item.titleRaw) ?? "",
                           ...(item.titleZh
                             ? {
                                 titleZh:
-                                  redactPublicListingText(item.titleZh) ??
-                                  item.titleZh,
+                                  redactPublicListingText(item.titleZh) ?? "",
                               }
                             : {}),
                           ...(cfg.richInputContextEnabled &&
@@ -9957,7 +9993,7 @@ export class AiFillerService implements OnModuleInit {
                                 normalizedTitle:
                                   redactPublicListingText(
                                     item.normalizedTitle,
-                                  ) ?? item.normalizedTitle,
+                                  ) ?? "",
                               }
                             : {}),
                           priceCurrentJpy: item.priceCurrent,
@@ -9993,7 +10029,7 @@ export class AiFillerService implements OnModuleInit {
                         };
                       }),
                     })),
-                  });
+                  }).value);
                   const pendingMemberCount = pendingGroups.reduce(
                     (sum, g) => sum + g.items.length,
                     0,
@@ -10799,7 +10835,7 @@ export class AiFillerService implements OnModuleInit {
                   },
                   {
                     role: "user",
-                    content: JSON.stringify({
+                    content: JSON.stringify(sanitizePublicPayloadPii({
                       kind: target.kind,
                       segmentKey: target.segment.key,
                       segmentLabelZh: target.segment.labelZh,
@@ -10813,10 +10849,9 @@ export class AiFillerService implements OnModuleInit {
                           const title =
                             redactPublicListingText(
                               item.titleZh || item.titleRaw,
-                            ) ?? item.titleRaw;
+                            ) ?? "";
                           const titleRaw =
-                            redactPublicListingText(item.titleRaw) ??
-                            item.titleRaw;
+                            redactPublicListingText(item.titleRaw) ?? "";
                           return {
                             title,
                             ...(titleRaw !== title ? { titleRaw } : {}),
@@ -10829,7 +10864,7 @@ export class AiFillerService implements OnModuleInit {
                             platform: item.source.displayName,
                           };
                         }),
-                    }),
+                    }).value),
                   },
                 ],
               });
