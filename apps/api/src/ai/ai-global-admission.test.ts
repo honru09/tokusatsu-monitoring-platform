@@ -1339,4 +1339,302 @@ describe("K05 Global Concurrency, Rolling-Window Pacing & Redis Fail-Closed", ()
     controller.setConcurrencyRampPolicy({ enabled: false });
     expect(controller.effectiveLimits("normal", nowMs).rampState.enabled).toBe(false);
   });
+
+  it("R16b: learns concurrencyCap=2 on 429 at peakConcurrency=3, holds for 90m while rateLimitRecovery still restores 1->2, enforces single probe after clean window, escalates on probe 429, and clears on clean probe success", async () => {
+    let nowMs = Date.UTC(2026, 11, 31, 9, 0, 0);
+    const redis = new MockAdmissionRedis(nowMs);
+    const controller = new GlobalAiAdmissionController({
+      redis,
+      redisRequired: true,
+      hardRpmLimit: 10,
+      totalRpmLimit: 9,
+      backgroundRpmLimit: 8,
+      maxConcurrency: 3,
+      backgroundMaxConcurrency: 2,
+      idleSlotBorrowEnabled: true,
+      idleSlotBorrowIdleMs: 60_000,
+      idleSlotBorrowStartupWarmupMs: 10_000,
+      idleSlotBorrow429CooldownMs: 15 * 60_000,
+      stepped429RecoveryEnabled: true,
+      idleSlotBorrow429ShortCooldownMs: 120_000,
+      idleSlotBorrow429ProbeCleanStreak: 3,
+      idleSlotBorrow429FullCleanStreak: 6,
+      idleSlotBorrow429ProbeBgRpm: 7,
+      idleSlotBorrow429ProbeMinSpacingMs: 8_000,
+      dispatchPacingEnabled: true,
+      dispatchMinSpacingMs: 4_500,
+      concurrencyRampEnabled: false,
+      concurrencyCapLearningEnabled: true,
+      concurrencyCapHoldMs: 90 * 60_000,
+      concurrencyCapMaxHoldMs: 240 * 60_000,
+      concurrencyCapCleanProbeMs: 30 * 60_000,
+      cleanWindowMs: 30_000,
+      cleanSuccessesPerStep: 2,
+      leaseMs: 60_000,
+      now: () => nowMs,
+    });
+
+    // Advance past startup warmup so effBg=3 and acquire 3 concurrent background leases
+    nowMs += 15_000;
+    redis.serverNowMs = nowMs;
+    const l1 = await controller.tryAcquire({ priority: "background", estimatedTokens: 14_000 });
+    nowMs += 4_500;
+    redis.serverNowMs = nowMs;
+    const l2 = await controller.tryAcquire({ priority: "background", estimatedTokens: 14_000 });
+    nowMs += 4_500;
+    redis.serverNowMs = nowMs;
+    const l3 = await controller.tryAcquire({ priority: "background", estimatedTokens: 14_000 });
+    expect(l1.granted && l2.granted && l3.granted).toBe(true);
+
+    // 429 occurs while peakConcurrency=3 (mimics production R16 evidence: dispatches=3, minGap=4500ms!)
+    const first429At = nowMs;
+    await controller.recordRateLimitBackoff({
+      cooldownUntilMs: nowMs + 60_000,
+      throttleMultiplier: 0.8,
+      dropBackgroundSlot: true,
+    });
+    if (l1.granted) await l1.lease.release();
+    if (l2.granted) await l2.lease.release();
+    if (l3.granted) await l3.lease.release();
+
+    const diagAt429 = controller.localDiagnostics(nowMs, "normal");
+    expect(diagAt429.concurrencyCap).toMatchObject({
+      enabled: true,
+      learnedConcurrencyCap: 2,
+      capReason: "rate_limit_429_at_peak_concurrency_3",
+      probeState: "capped",
+      failureEscalations: 1,
+      capUntilMs: first429At + 90 * 60_000,
+    });
+    expect(diagAt429.burstMetrics15m.recent429BurstSnapshots[0]).toMatchObject({
+      peakConcurrencyIn60s: 3,
+      tokensIn60s: 42_000,
+    });
+
+    // Existing rateLimitRecovery STILL rebounds rateMultiplier 0.8->1.0 & effBg 1->2 quickly (+90s)
+    // WITHOUT oscillating back to 3 after 2m!
+    nowMs += 90_000;
+    redis.serverNowMs = nowMs;
+    controller.recordSuccess(nowMs);
+    controller.recordSuccess(nowMs);
+    const afterRebound = controller.effectiveLimits("normal", nowMs);
+    expect(afterRebound).toMatchObject({
+      rateMultiplier: 1,
+      backgroundSlotPenalty: 0,
+      effectiveBgConcurrency: 2,
+      borrowedSlot: false,
+      borrowBlockedReason: "learned_concurrency_cap",
+      concurrencyCap: {
+        learnedConcurrencyCap: 2,
+        probeState: "capped",
+      },
+    });
+
+    // Even after 20 minutes (past the 15m legacy 429 window!), learnedConcurrencyCap=2 STILL holds!
+    nowMs = first429At + 20 * 60_000;
+    redis.serverNowMs = nowMs;
+    expect(controller.effectiveLimits("normal", nowMs)).toMatchObject({
+      effectiveBgConcurrency: 2,
+      borrowedSlot: false,
+      borrowBlockedReason: "learned_concurrency_cap",
+      rateLimitRecovery: { stage: "normal" },
+      concurrencyCap: {
+        learnedConcurrencyCap: 2,
+        probeState: "capped",
+      },
+    });
+
+    // Suppose a transient 429 occurs at concurrency=2 at t=75m -> does NOT lower cap below 2,
+    // but resets clean-window anchor so at t=90m it waits until t=105m (30m clean) before probing!
+    nowMs = first429At + 75 * 60_000;
+    redis.serverNowMs = nowMs;
+    await controller.recordRateLimitBackoff({
+      cooldownUntilMs: nowMs + 60_000,
+      throttleMultiplier: 0.8,
+      dropBackgroundSlot: true,
+    });
+    nowMs += 90_000;
+    redis.serverNowMs = nowMs;
+    controller.recordSuccess(nowMs);
+    controller.recordSuccess(nowMs);
+
+    // At t=90m (capUntil expired), only ~14m clean since t=75m+1m cooldown -> waiting_clean_window!
+    nowMs = first429At + 90 * 60_000;
+    redis.serverNowMs = nowMs;
+    expect(controller.effectiveLimits("normal", nowMs)).toMatchObject({
+      effectiveBgConcurrency: 2,
+      borrowedSlot: false,
+      borrowBlockedReason: "learned_concurrency_cap",
+      concurrencyCap: {
+        learnedConcurrencyCap: 2,
+        probeState: "waiting_clean_window",
+      },
+    });
+
+    // At t=106m (>=30m clean since t=76m cooldown end): transitions to probe_ready (single probe)!
+    nowMs = first429At + 106 * 60_000;
+    redis.serverNowMs = nowMs;
+    const probeReady = controller.effectiveLimits("normal", nowMs);
+    expect(probeReady).toMatchObject({
+      effectiveBgConcurrency: 3,
+      borrowedSlot: true,
+      backgroundRpmLimit: 7,
+      effectiveDispatchMinSpacingMs: 8_000,
+      concurrencyCap: {
+        learnedConcurrencyCap: 2,
+        probeState: "probe_ready",
+      },
+    });
+
+    // Acquire 3 concurrent leases: lease #3 triggers single-probe state ("probing")!
+    const p1 = await controller.tryAcquire({ priority: "background" });
+    nowMs += 8_000;
+    redis.serverNowMs = nowMs;
+    const p2 = await controller.tryAcquire({ priority: "background" });
+    nowMs += 8_000;
+    redis.serverNowMs = nowMs;
+    const p3 = await controller.tryAcquire({ priority: "background" });
+    expect(p1.granted && p2.granted && p3.granted).toBe(true);
+    expect(controller.effectiveLimits("normal", nowMs)).toMatchObject({
+      effectiveBgConcurrency: 2, // blocks ANY 2nd concurrent slot-3 overlap while probe is in-flight!
+      borrowBlockedReason: "learned_concurrency_cap",
+      concurrencyCap: {
+        probeState: "probing",
+      },
+    });
+
+    // If p1 finishes while p3 (probe) is still in flight, a 4th request CANNOT enter slot 3!
+    if (p1.granted) await p1.lease.release();
+    nowMs += 8_000;
+    redis.serverNowMs = nowMs;
+    const blockedWhileProbing = await controller.tryAcquire({ priority: "background" });
+    expect(blockedWhileProbing.granted).toBe(false);
+    if (!blockedWhileProbing.granted) {
+      expect(blockedWhileProbing.reason).toBe("background_concurrency_full");
+    }
+
+    // Probe FAILS with 429 -> escalates failureEscalations=2 & extends hold window (90m * 1.5 = 135m)!
+    const probeFailAt = nowMs;
+    await controller.recordRateLimitBackoff({
+      cooldownUntilMs: nowMs + 60_000,
+      throttleMultiplier: 0.8,
+      dropBackgroundSlot: true,
+    });
+    if (p2.granted) await p2.lease.release();
+    if (p3.granted) await p3.lease.release();
+    expect(controller.effectiveLimits("normal", nowMs).concurrencyCap).toMatchObject({
+      learnedConcurrencyCap: 2,
+      capReason: "probe_429_at_concurrency_3",
+      probeState: "capped",
+      failureEscalations: 2,
+      capUntilMs: probeFailAt + 135 * 60_000,
+      lastProbeOutcome: "failed_429",
+    });
+
+    // Recover rateMultiplier 1->2, advance past 135m extended hold -> probe_ready again
+    nowMs = probeFailAt + 90_000;
+    redis.serverNowMs = nowMs;
+    controller.recordSuccess(nowMs);
+    controller.recordSuccess(nowMs);
+    nowMs = probeFailAt + 136 * 60_000;
+    redis.serverNowMs = nowMs;
+    expect(controller.effectiveLimits("normal", nowMs).concurrencyCap.probeState).toBe("probe_ready");
+
+    // Second single probe SUCCEEDS cleanly -> clears learnedConcurrencyCap & restores effBg=3!
+    const s1 = await controller.tryAcquire({ priority: "background" });
+    nowMs += 8_000;
+    redis.serverNowMs = nowMs;
+    const s2 = await controller.tryAcquire({ priority: "background" });
+    nowMs += 8_000;
+    redis.serverNowMs = nowMs;
+    const s3 = await controller.tryAcquire({ priority: "background" });
+    expect(s1.granted && s2.granted && s3.granted).toBe(true);
+    if (s3.granted) {
+      controller.recordSuccess(nowMs, { leaseId: s3.lease.leaseId });
+      await s3.lease.release();
+    }
+    if (s1.granted) await s1.lease.release();
+    if (s2.granted) await s2.lease.release();
+
+    const restored = controller.effectiveLimits("normal", nowMs);
+    expect(restored).toMatchObject({
+      effectiveBgConcurrency: 3,
+      borrowedSlot: true,
+      borrowBlockedReason: null,
+      concurrencyCap: {
+        learnedConcurrencyCap: null,
+        capReason: null,
+        capUntil: null,
+        probeState: "inactive",
+        failureEscalations: 0,
+        lastProbeOutcome: "succeeded",
+      },
+    });
+
+    // K19 rollback: disabling cap learning turns probeState="disabled" immediately
+    controller.setConcurrencyCapPolicy({ enabled: false });
+    expect(controller.effectiveLimits("normal", nowMs).concurrencyCap).toMatchObject({
+      enabled: false,
+      learnedConcurrencyCap: null,
+      probeState: "disabled",
+    });
+  });
+
+  it("R16b: optional TPM token-budget pacing smooths background dispatches when enabled while keeping realtime unblocked and updating estimates with settled usage", async () => {
+    let nowMs = Date.UTC(2026, 11, 31, 10, 0, 0);
+    const controller = new GlobalAiAdmissionController({
+      hardRpmLimit: 10,
+      totalRpmLimit: 9,
+      backgroundRpmLimit: 8,
+      maxConcurrency: 3,
+      backgroundMaxConcurrency: 2,
+      dispatchPacingEnabled: true,
+      dispatchMinSpacingMs: 4_500,
+      tpmPacingEnabled: true,
+      tpmPacingBudgetPerMin: 40_000,
+      now: () => nowMs,
+    });
+
+    const a1 = await controller.tryAcquire({ priority: "background", estimatedTokens: 16_000 });
+    expect(a1.granted).toBe(true);
+    if (a1.granted) {
+      // Replace estimate with settled usage (18,000 tokens)
+      controller.recordTokenUsage(18_000, nowMs, a1.lease.leaseId);
+      await a1.lease.release();
+    }
+
+    // Smooth TPM spacing for 16,000 / 40,000 * 60,000 = 24,000ms (> 4,500ms!)
+    nowMs += 10_000;
+    const tooEarly = await controller.tryAcquire({ priority: "background", estimatedTokens: 16_000 });
+    expect(tooEarly.granted).toBe(false);
+    if (!tooEarly.granted) expect(tooEarly.reason).toBe("pacing_spacing");
+
+    // Realtime bypasses TPM pacing immediately
+    const rt = await controller.tryAcquire({ priority: "realtime", estimatedTokens: 4_000 });
+    expect(rt.granted).toBe(true);
+    if (rt.granted) await rt.lease.release();
+
+    // Advance past smooth spacing from the realtime dispatch (+24s): rolling 18k + 4k rt + 16k = 38k <= 40k -> granted!
+    nowMs += 24_000;
+    const a2 = await controller.tryAcquire({ priority: "background", estimatedTokens: 16_000 });
+    expect(a2.granted).toBe(true);
+    if (a2.granted) await a2.lease.release();
+
+    // Now rolling 60s = 38k (+16k > 40k): next background must wait for oldest token event to age out!
+    nowMs += 5_000;
+    const overBudget = await controller.tryAcquire({ priority: "background", estimatedTokens: 16_000 });
+    expect(overBudget.granted).toBe(false);
+    if (!overBudget.granted) {
+      expect(overBudget.reason).toBe("pacing_spacing");
+      expect(overBudget.waitMs).toBeGreaterThanOrEqual(20_000);
+    }
+
+    const snap = controller.tpmPacingSnapshot(nowMs);
+    expect(snap).toMatchObject({
+      enabled: true,
+      budgetPerMin: 40_000,
+    });
+    expect(snap.rollingTpm60s).toBeGreaterThanOrEqual(34_000);
+    expect(snap.peakTpm15m).toBeGreaterThanOrEqual(34_000);
+  });
 });

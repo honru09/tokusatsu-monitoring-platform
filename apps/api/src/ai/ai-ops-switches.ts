@@ -9,6 +9,9 @@
 
 import {
   MEGASEEK_BACKGROUND_MAX_CONCURRENCY,
+  MEGASEEK_CONCURRENCY_CAP_CLEAN_PROBE_MS,
+  MEGASEEK_CONCURRENCY_CAP_HOLD_MS,
+  MEGASEEK_CONCURRENCY_CAP_MAX_HOLD_MS,
   MEGASEEK_CONCURRENCY_RAMP_STAGGER_MS,
   MEGASEEK_DISPATCH_MIN_SPACING_MS,
   MEGASEEK_IDLE_SLOT_BORROW_429_COOLDOWN_MS,
@@ -20,6 +23,7 @@ import {
   MEGASEEK_IDLE_SLOT_BORROW_IDLE_MS,
   MEGASEEK_IDLE_SLOT_BORROW_STARTUP_WARMUP_MS,
   MEGASEEK_MAX_CONCURRENCY,
+  MEGASEEK_TPM_PACING_BUDGET_PER_MIN,
   megaseekBackgroundRpmLimit,
 } from "./ai-config.js";
 
@@ -63,6 +67,12 @@ export type AiOpsSwitches = {
   dispatchMinSpacingMs: number;
   concurrencyRampEnabled: boolean;
   concurrencyRampStaggerMs: number;
+  concurrencyCapLearningEnabled: boolean;
+  concurrencyCapHoldMs: number;
+  concurrencyCapMaxHoldMs: number;
+  concurrencyCapCleanProbeMs: number;
+  tpmPacingEnabled: boolean;
+  tpmPacingBudgetPerMin: number;
   deadlineBudgetSplitEnabled: boolean;
   globalAdmissionRedisRequired: boolean;
   fieldAdoption: AiFieldAdoptionMap;
@@ -268,6 +278,49 @@ export function readAiOpsSwitches(
     0,
     60_000,
   );
+  // R16b learned concurrency cap & clean-window single-probe recovery:
+  // when 429 hits at peakConcurrency=3, caps background concurrency at 2 for
+  // a long hold window (default 90m) and only runs a single slot-3 probe after
+  // >=30m clean zero-429 window. Roll back via AI_CONCURRENCY_CAP_LEARNING_ENABLED=false.
+  const concurrencyCapLearningEnabled = parseBoolEnv(
+    env,
+    "AI_CONCURRENCY_CAP_LEARNING_ENABLED",
+    true,
+  );
+  const concurrencyCapHoldMs = parseBoundedInt(
+    env,
+    "AI_CONCURRENCY_CAP_HOLD_MS",
+    MEGASEEK_CONCURRENCY_CAP_HOLD_MS,
+    5 * 60_000,
+    6 * 60 * 60_000,
+  );
+  const concurrencyCapMaxHoldMs = Math.max(
+    concurrencyCapHoldMs,
+    parseBoundedInt(
+      env,
+      "AI_CONCURRENCY_CAP_MAX_HOLD_MS",
+      MEGASEEK_CONCURRENCY_CAP_MAX_HOLD_MS,
+      concurrencyCapHoldMs,
+      12 * 60 * 60_000,
+    ),
+  );
+  const concurrencyCapCleanProbeMs = parseBoundedInt(
+    env,
+    "AI_CONCURRENCY_CAP_CLEAN_PROBE_MS",
+    MEGASEEK_CONCURRENCY_CAP_CLEAN_PROBE_MS,
+    60_000,
+    2 * 60 * 60_000,
+  );
+  // R16b optional token-budget (TPM) pacing: default OFF; enable if production
+  // evidence confirms upstream TPM ceiling even at concurrency=2.
+  const tpmPacingEnabled = parseBoolEnv(env, "AI_TPM_PACING_ENABLED", false);
+  const tpmPacingBudgetPerMin = parseBoundedInt(
+    env,
+    "AI_TPM_PACING_BUDGET_PER_MIN",
+    MEGASEEK_TPM_PACING_BUDGET_PER_MIN,
+    10_000,
+    200_000,
+  );
   // R13 deadline budget split: separates queue wait budget from execution budget
   // and refreshes execution deadline on upstream dispatch. Roll back via
   // AI_DEADLINE_BUDGET_SPLIT_ENABLED=false.
@@ -303,6 +356,12 @@ export function readAiOpsSwitches(
     dispatchMinSpacingMs,
     concurrencyRampEnabled,
     concurrencyRampStaggerMs,
+    concurrencyCapLearningEnabled,
+    concurrencyCapHoldMs,
+    concurrencyCapMaxHoldMs,
+    concurrencyCapCleanProbeMs,
+    tpmPacingEnabled,
+    tpmPacingBudgetPerMin,
     deadlineBudgetSplitEnabled,
     globalAdmissionRedisRequired,
     fieldAdoption: resolveFieldAdoptionSwitches(env),

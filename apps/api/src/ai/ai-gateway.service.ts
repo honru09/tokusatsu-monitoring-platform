@@ -1216,6 +1216,13 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
     dispatchMinSpacingMs: readAiOpsSwitches().dispatchMinSpacingMs,
     concurrencyRampEnabled: readAiOpsSwitches().concurrencyRampEnabled,
     concurrencyRampStaggerMs: readAiOpsSwitches().concurrencyRampStaggerMs,
+    concurrencyCapLearningEnabled:
+      readAiOpsSwitches().concurrencyCapLearningEnabled,
+    concurrencyCapHoldMs: readAiOpsSwitches().concurrencyCapHoldMs,
+    concurrencyCapMaxHoldMs: readAiOpsSwitches().concurrencyCapMaxHoldMs,
+    concurrencyCapCleanProbeMs: readAiOpsSwitches().concurrencyCapCleanProbeMs,
+    tpmPacingEnabled: readAiOpsSwitches().tpmPacingEnabled,
+    tpmPacingBudgetPerMin: readAiOpsSwitches().tpmPacingBudgetPerMin,
     cleanWindowMs: Number.isFinite(Number(process.env.AI_ADMISSION_CLEAN_WINDOW_MS))
       ? Number(process.env.AI_ADMISSION_CLEAN_WINDOW_MS)
       : MEGASEEK_ADMISSION_CLEAN_WINDOW_MS,
@@ -2016,6 +2023,12 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
       effectiveBgConcurrency: admission.limits.effectiveBgConcurrency,
       borrowedSlot: admission.limits.borrowedSlot,
       borrowBlockedReason: admission.limits.borrowBlockedReason,
+      learnedConcurrencyCap: admission.concurrencyCap.learnedConcurrencyCap,
+      capReason: admission.concurrencyCap.capReason,
+      capUntil: admission.concurrencyCap.capUntil,
+      probeState: admission.concurrencyCap.probeState,
+      concurrencyCap: admission.concurrencyCap,
+      tpmPacing: admission.tpmPacing,
       rateLimitRecovery: admission.rateLimitRecovery,
       dispatchPacing: admission.pacing,
       rampState: admission.rampState,
@@ -3465,6 +3478,10 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
   private syncGlobalAdmissionSwitches(
     switches: ReturnType<typeof readAiOpsSwitches>,
   ) {
+    if (typeof this.globalAdmission.applyOpsSwitches === "function") {
+      this.globalAdmission.applyOpsSwitches(switches);
+      return;
+    }
     this.globalAdmission.setBackgroundMaxConcurrency(
       switches.backgroundMaxConcurrency,
     );
@@ -3472,25 +3489,6 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
     this.globalAdmission.setIdleSlotBorrowEnabled(
       switches.idleSlotBorrowEnabled,
     );
-    this.globalAdmission.setIdleSlotBorrowStartupWarmupMs?.(
-      switches.idleSlotBorrowStartupWarmupMs,
-    );
-    this.globalAdmission.setStepped429RecoveryPolicy({
-      enabled: switches.stepped429RecoveryEnabled,
-      shortCooldownMs: switches.idleSlotBorrow429ShortCooldownMs,
-      probeCleanStreak: switches.idleSlotBorrow429ProbeCleanStreak,
-      fullCleanStreak: switches.idleSlotBorrow429FullCleanStreak,
-      probeBgRpm: switches.idleSlotBorrow429ProbeBgRpm,
-      probeMinSpacingMs: switches.idleSlotBorrow429ProbeMinSpacingMs,
-    });
-    this.globalAdmission.setDispatchPacingPolicy?.({
-      enabled: switches.dispatchPacingEnabled,
-      minSpacingMs: switches.dispatchMinSpacingMs,
-    });
-    this.globalAdmission.setConcurrencyRampPolicy?.({
-      enabled: switches.concurrencyRampEnabled,
-      staggerMs: switches.concurrencyRampStaggerMs,
-    });
   }
 
   private recordDeadlineBudgetEvent(event: {
@@ -3686,6 +3684,7 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
     quotaState: GatewayQuotaState,
     deadlineAt: number,
     leaseMs?: number,
+    estimatedTokens?: number,
   ): Promise<GlobalAdmissionLease | undefined> {
     if (provider !== "megaseek") return undefined;
     const switches = readAiOpsSwitches();
@@ -3697,6 +3696,7 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
         priority,
         quotaState,
         ...(leaseMs !== undefined ? { leaseMs } : {}),
+        ...(estimatedTokens !== undefined ? { estimatedTokens } : {}),
       });
       if (decision.granted) return decision.lease;
       if (decision.reason === "redis_unavailable") {
@@ -3826,6 +3826,15 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
           const queueDeadlineAt = deadlineBudget.splitEnabled
             ? Math.min(deadlineAt, admissionStartMs + deadlineBudget.queueWaitBudgetMs)
             : deadlineAt;
+          const estimatedInputChars = egressCheck.sanitizedMessages.reduce(
+            (sum, m) => sum + String(m.content ?? "").length,
+            0,
+          );
+          const estimatedRequestTokens = Math.max(
+            500,
+            Math.round(estimatedInputChars / 2.2) +
+              Math.min(6_000, Math.round((request.maxTokens ?? 4_096) * 0.4)),
+          );
           try {
             globalLease = await this.acquireGlobalAdmissionLease(
               provider.id,
@@ -3833,6 +3842,7 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
               quotaState,
               queueDeadlineAt,
               admissionLeaseMs,
+              estimatedRequestTokens,
             );
             if (globalLease) {
               const renewEveryMs = Math.max(
@@ -4037,7 +4047,23 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
                 };
                 this.clearCredentialCooldown(provider.id, credentialId);
                 if (provider.id === "megaseek") {
-                  const recovery = this.globalAdmission.recordSuccess();
+                  const actualUsageTokens =
+                    typeof payload.usage?.total_tokens === "number" &&
+                    payload.usage.total_tokens > 0
+                      ? payload.usage.total_tokens
+                      : (payload.usage?.prompt_tokens ?? 0) +
+                        (payload.usage?.completion_tokens ?? 0);
+                  if (actualUsageTokens > 0) {
+                    this.globalAdmission.recordTokenUsage?.(
+                      actualUsageTokens,
+                      Date.now(),
+                      globalLease?.leaseId,
+                    );
+                  }
+                  const recovery = this.globalAdmission.recordSuccess(
+                    Date.now(),
+                    { leaseId: globalLease?.leaseId },
+                  );
                   if (recovery.steppedUp) {
                     this.logger.log(
                       `Global AI admission recovered on clean successes: rateMultiplier=${recovery.rateMultiplier}, backgroundSlotPenalty=${recovery.backgroundSlotPenalty}`,

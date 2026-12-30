@@ -314,4 +314,69 @@ describe("AiController internal endpoints", () => {
       }),
     });
   });
+
+  it("R16b: resources and fillerStatus endpoints surface learnedConcurrencyCap, capReason, capUntil, probeState, and batchBoostActive", async () => {
+    const capUntil = "2026-12-31T06:30:00.000Z";
+    const gateway = {
+      resourceStatus: vi.fn().mockResolvedValue({
+        provider: "megaseek",
+        quotaState: "normal",
+        todayTokens: 20_000_000,
+        dailyTokenLimit: 100_000_000,
+        effectiveBgConcurrency: 2,
+        borrowedSlot: false,
+        borrowBlockedReason: "learned_concurrency_cap",
+        learnedConcurrencyCap: 2,
+        capReason: "rate_limit_429_at_peak_concurrency_3",
+        capUntil,
+        probeState: "capped",
+      }),
+    };
+    const filler = {
+      fillerStatus: vi.fn().mockResolvedValue({
+        effectiveBgConcurrency: 2,
+        borrowedSlot: false,
+        borrowBlockedReason: "learned_concurrency_cap",
+        learnedConcurrencyCap: 2,
+        capReason: "rate_limit_429_at_peak_concurrency_3",
+        capUntil,
+        probeState: "capped",
+        batchBoostActive: true,
+        batchBoost: {
+          enabled: true,
+          batchBoostActive: true,
+          reason: "learned_concurrency_cap_2",
+        },
+        queues: {
+          backfill: { remaining: 30_000 },
+          deep_analysis: { remaining: 30_000 },
+          duplicate_detection: { remaining: 13_000 },
+        },
+      }),
+    };
+    const controller = new AiController(
+      {} as never,
+      gateway as never,
+      {} as never,
+      filler as never,
+    );
+
+    const res = await controller.resources();
+    expect(res).toMatchObject({
+      learnedConcurrencyCap: 2,
+      capReason: "rate_limit_429_at_peak_concurrency_3",
+      capUntil,
+      probeState: "capped",
+      batchBoostActive: true,
+    });
+
+    const fStatus = await controller.fillerStatus();
+    expect(fStatus).toMatchObject({
+      learnedConcurrencyCap: 2,
+      capReason: "rate_limit_429_at_peak_concurrency_3",
+      capUntil,
+      probeState: "capped",
+      batchBoostActive: true,
+    });
+  });
 });
