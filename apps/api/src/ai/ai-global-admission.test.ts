@@ -1408,7 +1408,7 @@ describe("K05 Global Concurrency, Rolling-Window Pacing & Redis Fail-Closed", ()
     });
     expect(diagAt429.burstMetrics15m.recent429BurstSnapshots[0]).toMatchObject({
       peakConcurrencyIn60s: 3,
-      tokensIn60s: 42_000,
+      tokensIn60s: 54_600, // R23 reserved estimate*1.3
     });
 
     // Existing rateLimitRecovery STILL rebounds rateMultiplier 0.8->1.0 & effBg 1->2 quickly (+90s)
@@ -1592,6 +1592,7 @@ describe("K05 Global Concurrency, Rolling-Window Pacing & Redis Fail-Closed", ()
       dispatchMinSpacingMs: 4_500,
       tpmPacingEnabled: true,
       tpmPacingBudgetPerMin: 40_000,
+      tpmEstimateSafetyFactor: 1,
       now: () => nowMs,
     });
 

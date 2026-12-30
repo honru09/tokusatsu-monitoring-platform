@@ -2097,9 +2097,12 @@ describe("AI task timeout budgets", () => {
         learnedConcurrencyCap: 2,
         probeState: "capped",
       });
+      // R23: reserved estimates (15k*1.3*3=58.5k) cross the learned-TPM
+      // threshold, so pacing activates with learned budget 58.5k*0.95.
       expect(status.tpmPacing).toMatchObject({
-        enabled: false,
-        budgetPerMin: 85_000,
+        enabled: true,
+        budgetPerMin: 55_575,
+        tpmEstimateSafetyFactor: 1.3,
       });
       expect(status.tpmPacing.rollingTpm60s).toBeGreaterThanOrEqual(45_000);
       expect(status.switches.concurrencyCapLearningEnabled).toBe(true);
