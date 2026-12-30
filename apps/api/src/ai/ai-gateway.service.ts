@@ -897,7 +897,7 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
   private readonly providerNextRequestAt = new Map<AiProvider, number>();
   private readonly tokenBucket = new GatewayTokenBucket(
     MEGASEEK_IDLE_TOTAL_RPM_LIMIT,
-    MEGASEEK_BACKGROUND_RPM_LIMIT,
+    readAiOpsSwitches().backgroundRpmLimit,
     60_000,
     Date.now(),
     {
@@ -916,11 +916,14 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
     accountKey: megaseekResourcePolicy().group,
     hardRpmLimit: MEGASEEK_HARD_RPM_LIMIT,
     totalRpmLimit: MEGASEEK_RPM_LIMIT,
-    backgroundRpmLimit: MEGASEEK_BACKGROUND_RPM_LIMIT,
+    backgroundRpmLimit: readAiOpsSwitches().backgroundRpmLimit,
     degradedBackgroundRpmLimit: MEGASEEK_DEGRADED_BACKGROUND_RPM_LIMIT,
     maxConcurrency: MEGASEEK_MAX_CONCURRENCY,
     backgroundMaxConcurrency: readAiOpsSwitches().backgroundMaxConcurrency,
     degradedBackgroundMaxConcurrency: MEGASEEK_DEGRADED_BACKGROUND_MAX_CONCURRENCY,
+    idleSlotBorrowEnabled: readAiOpsSwitches().idleSlotBorrowEnabled,
+    idleSlotBorrowIdleMs: readAiOpsSwitches().idleSlotBorrowIdleMs,
+    idleSlotBorrow429CooldownMs: readAiOpsSwitches().idleSlotBorrow429CooldownMs,
     cleanWindowMs: Number.isFinite(Number(process.env.AI_ADMISSION_CLEAN_WINDOW_MS))
       ? Number(process.env.AI_ADMISSION_CLEAN_WINDOW_MS)
       : 60_000,
@@ -1480,10 +1483,20 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
     const elapsedSinceDayStartMs = Math.max(60_000, now.getTime() - day.getTime());
     const elapsedHours = Math.max(1 / 60, elapsedSinceDayStartMs / 3_600_000);
     const todaySettledTokensPerHour = Math.round(todaySettledTokens / elapsedHours);
+    const effectiveRecentWindowMs = Math.max(
+      60_000,
+      now.getTime() - recentWindowStart.getTime(),
+    );
     const recentHourSettledTokensPerHour =
       elapsedSinceDayStartMs >= 3_600_000
         ? recentHourSettledTokens
         : todaySettledTokensPerHour;
+    const recentHourSettledRatePerDay =
+      recentHourSettledTokens > 0
+        ? Math.round(
+            (recentHourSettledTokens / effectiveRecentWindowMs) * 86_400_000,
+          )
+        : null;
     const projectedDailyTokens = projectDailyTokenUsage(
       todayTokens,
       now,
@@ -1514,6 +1527,57 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
         : 0;
     const tokenBucket = this.tokenBucket.snapshot(now.getTime(), quotaState);
     const switches = readAiOpsSwitches();
+    this.globalAdmission.setBackgroundMaxConcurrency(
+      switches.backgroundMaxConcurrency,
+    );
+    this.globalAdmission.setBackgroundRpmLimit(switches.backgroundRpmLimit);
+    this.globalAdmission.setIdleSlotBorrowEnabled(
+      switches.idleSlotBorrowEnabled,
+    );
+    const fifteenMinAgo = new Date(
+      now.getTime() - switches.idleSlotBorrow429CooldownMs,
+    );
+    const [dbRecent15mRate429Count, dbLatestRecentRate429] = await Promise.all([
+      typeof this.prisma.aiRun?.count === "function"
+        ? this.prisma.aiRun
+            .count({
+              where: {
+                quotaGroup: policy.group,
+                status: "failed",
+                errorCode: "RATE_LIMIT",
+                startedAt: { gte: fifteenMinAgo },
+              },
+            })
+            .catch(() => 0)
+        : Promise.resolve(0),
+      typeof this.prisma.aiRun?.findFirst === "function"
+        ? (this.prisma.aiRun
+            .findFirst({
+              where: {
+                quotaGroup: policy.group,
+                status: "failed",
+                errorCode: "RATE_LIMIT",
+                startedAt: { gte: fifteenMinAgo },
+              },
+              orderBy: { startedAt: "desc" },
+              select: { startedAt: true },
+            })
+            .catch(() => null) as Promise<{ startedAt?: Date | null } | null>)
+        : Promise.resolve(null),
+    ]);
+    if (dbLatestRecentRate429?.startedAt instanceof Date) {
+      this.globalAdmission.syncExternalRateLimitAt(
+        dbLatestRecentRate429.startedAt.getTime(),
+        now.getTime(),
+      );
+    }
+    const recent15mRateLimit429Requests = Math.max(
+      Number(dbRecent15mRate429Count ?? 0),
+      this.globalAdmission.recentRateLimitCount(
+        now.getTime(),
+        switches.idleSlotBorrow429CooldownMs,
+      ),
+    );
     this.quotaLedger.syncFromDatabase({
       utcDay: utcDayKey(now),
       settledTokens: sawStatusBreakdown ? todaySettledTokens : todayTokens,
@@ -1522,8 +1586,14 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
     });
     const ledger = this.quotaLedger.snapshot({ now });
     const exhausted = this.quotaLedger.isExhausted(now);
+    const effectiveQuotaState = exhausted.exhausted
+      ? ("stopped" as const)
+      : quotaState;
     const baseline = buildRuntimeBaselineSummary(process.env, now);
-    const admission = this.globalAdmission.localDiagnostics(now.getTime());
+    const admission = this.globalAdmission.localDiagnostics(
+      now.getTime(),
+      effectiveQuotaState,
+    );
     const sprintPolicy = megaseekSprintPolicy();
     const k16Summary = this.buildSprintAndDashboards({
       now,
@@ -1534,7 +1604,8 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
       admission,
       switches,
       tokenBucket,
-      rate429CountLast15m: todayRateLimit429Requests,
+      rate429CountLast15m: recent15mRateLimit429Requests,
+      todayRateLimit429Requests,
     });
     return {
       ...policy,
@@ -1552,21 +1623,26 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
       todayCachedRequests,
       todayTimeoutRequests,
       todayRateLimit429Requests,
+      recent15mRateLimit429Requests,
       todaySuccessRate,
       todayTimeoutRate,
       todayRateLimit429Rate,
       todaySettledTokensPerHour,
       recentHourSettledTokens,
       recentHourSettledTokensPerHour,
+      recentHourSettledRatePerDay,
       projectedSettledDailyTokens,
       projectedSettledDailyRatio,
       uncertainToSettledRatio,
       uncertainShareOfTodayTokens,
       uncertainReconciliation: { ...this.uncertainReconciliationStats },
+      effectiveBgConcurrency: admission.limits.effectiveBgConcurrency,
+      borrowedSlot: admission.limits.borrowedSlot,
+      borrowBlockedReason: admission.limits.borrowBlockedReason,
       remainingLocalBudget: remainingDailyBudget,
       remainingDailyBudget,
       dailyUsageRatio,
-      quotaState: exhausted.exhausted ? ("stopped" as const) : quotaState,
+      quotaState: effectiveQuotaState,
       backgroundDegraded,
       backgroundStopped: backgroundStopped || exhausted.exhausted || switches.backgroundDisabled,
       todayTokensByTask,
@@ -1608,6 +1684,7 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
     coreApiBaselineP95Ms?: number;
     coreLatencyDegradedMinutes?: number;
     rate429CountLast15m?: number;
+    todayRateLimit429Requests?: number;
     emptyContentCount?: number;
     upstreamOutageOrCircuitOpen?: boolean;
   }) {
@@ -1638,7 +1715,7 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
       effectiveDailyLimit: ledger.effectiveLimit,
       committedTokens: ledger.conservativeCommittedTokens,
       safeAvailableTokens: ledger.safeAvailableTokens,
-      availableSlots: admission.limits.backgroundMaxConcurrency,
+      availableSlots: admission.limits.effectiveBgConcurrency,
       effectiveRpm: tokenBucket.effectiveBackgroundRpm,
       inventory: defaultInventory,
     });
@@ -1712,7 +1789,8 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
               ? 0
               : forecast.reachableTokens,
         },
-        rate429Count: params.rate429CountLast15m ?? 0,
+        rate429Count:
+          params.todayRateLimit429Requests ?? params.rate429CountLast15m ?? 0,
         quota429Count: ledger.exhaustedUntil ? 1 : 0,
         unreconciledTokens: ledger.reconciliationDrift,
         emptyContentCount: params.emptyContentCount ?? 0,
@@ -1802,7 +1880,10 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
       coreApiBaselineP95Ms: options.coreApiBaselineP95Ms,
       coreLatencyDegradedMinutes: options.coreLatencyDegradedMinutes,
       rate429CountLast15m:
-        options.rate429CountLast15m ?? status.todayRateLimit429Requests ?? 0,
+        options.rate429CountLast15m ??
+        status.recent15mRateLimit429Requests ??
+        0,
+      todayRateLimit429Requests: status.todayRateLimit429Requests ?? 0,
       upstreamOutageOrCircuitOpen: options.upstreamOutageOrCircuitOpen,
     });
     return {
@@ -2964,6 +3045,10 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
     this.globalAdmission.setBackgroundMaxConcurrency(
       switches.backgroundMaxConcurrency,
     );
+    this.globalAdmission.setBackgroundRpmLimit(switches.backgroundRpmLimit);
+    this.globalAdmission.setIdleSlotBorrowEnabled(
+      switches.idleSlotBorrowEnabled,
+    );
     for (;;) {
       const now = Date.now();
       if (now >= deadlineAt) throw this.deadlineError();
@@ -3653,12 +3738,27 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
     const limit = concurrencyLimitForProvider(provider);
     if (gate.active >= limit) return false;
     if (provider === "megaseek" && priority === "background") {
-      const configuredBgLimit = readAiOpsSwitches().backgroundMaxConcurrency;
-      const bgLimit =
+      const switches = readAiOpsSwitches();
+      this.globalAdmission.setBackgroundMaxConcurrency(
+        switches.backgroundMaxConcurrency,
+      );
+      this.globalAdmission.setIdleSlotBorrowEnabled(
+        switches.idleSlotBorrowEnabled,
+      );
+      const limits = this.globalAdmission.effectiveLimits(quotaState);
+      const hasNonBgActive = gate.active > gate.activeBackground;
+      const baseBgCap =
         quotaState === "degraded"
           ? MEGASEEK_DEGRADED_BACKGROUND_MAX_CONCURRENCY
-          : Math.min(configuredBgLimit, MEGASEEK_BACKGROUND_MAX_CONCURRENCY);
-      return gate.activeBackground < Math.min(bgLimit, Math.max(1, limit - 1));
+          : Math.min(
+              limits.backgroundMaxConcurrency,
+              MEGASEEK_BACKGROUND_MAX_CONCURRENCY,
+              Math.max(1, limit - 1),
+            );
+      const allowedBg = hasNonBgActive
+        ? baseBgCap
+        : Math.min(limit, limits.effectiveBgConcurrency);
+      return gate.activeBackground < allowedBg;
     }
     return true;
   }
@@ -3673,6 +3773,9 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
     quotaState: GatewayQuotaState,
     deadlineAt: number,
   ): Promise<() => void> {
+    if (provider === "megaseek" && priority === "realtime") {
+      this.globalAdmission.recordRealtimeActivity();
+    }
     let gate = this.providerConcurrencyGates.get(provider);
     if (!gate) {
       gate = { active: 0, activeBackground: 0, waiters: [] };

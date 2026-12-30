@@ -9,7 +9,10 @@
 
 import {
   MEGASEEK_BACKGROUND_MAX_CONCURRENCY,
+  MEGASEEK_IDLE_SLOT_BORROW_429_COOLDOWN_MS,
+  MEGASEEK_IDLE_SLOT_BORROW_IDLE_MS,
   MEGASEEK_MAX_CONCURRENCY,
+  megaseekBackgroundRpmLimit,
 } from "./ai-config.js";
 
 export const AI_ADOPTABLE_FIELDS = [
@@ -37,6 +40,10 @@ export type AiOpsSwitches = {
   sprintDisabled: boolean;
   publishDisabled: boolean;
   backgroundMaxConcurrency: number;
+  backgroundRpmLimit: number;
+  idleSlotBorrowEnabled: boolean;
+  idleSlotBorrowIdleMs: number;
+  idleSlotBorrow429CooldownMs: number;
   globalAdmissionRedisRequired: boolean;
   fieldAdoption: AiFieldAdoptionMap;
 };
@@ -133,6 +140,29 @@ export function readAiOpsSwitches(
     1,
     backgroundMaxConcurrencyCeiling,
   );
+  const backgroundRpmLimit = megaseekBackgroundRpmLimit(env);
+  // R9 idle slot borrowing: defaults ON so background may borrow slot 3 only when
+  // no realtime is in-flight, >=60s without realtime activity, no rate-limit 429 in
+  // the last 15m, and quotaState === "normal". Roll back via AI_IDLE_SLOT_BORROW_ENABLED=false.
+  const idleSlotBorrowEnabled = parseBoolEnv(
+    env,
+    "AI_IDLE_SLOT_BORROW_ENABLED",
+    true,
+  );
+  const idleSlotBorrowIdleMs = parseBoundedInt(
+    env,
+    "AI_IDLE_SLOT_BORROW_IDLE_MS",
+    MEGASEEK_IDLE_SLOT_BORROW_IDLE_MS,
+    5_000,
+    600_000,
+  );
+  const idleSlotBorrow429CooldownMs = parseBoundedInt(
+    env,
+    "AI_IDLE_SLOT_BORROW_429_COOLDOWN_MS",
+    MEGASEEK_IDLE_SLOT_BORROW_429_COOLDOWN_MS,
+    60_000,
+    3_600_000,
+  );
   const globalAdmissionRedisRequired = parseBoolEnv(
     env,
     "AI_GLOBAL_ADMISSION_REDIS_REQUIRED",
@@ -145,6 +175,10 @@ export function readAiOpsSwitches(
     sprintDisabled,
     publishDisabled,
     backgroundMaxConcurrency,
+    backgroundRpmLimit,
+    idleSlotBorrowEnabled,
+    idleSlotBorrowIdleMs,
+    idleSlotBorrow429CooldownMs,
     globalAdmissionRedisRequired,
     fieldAdoption: resolveFieldAdoptionSwitches(env),
   };

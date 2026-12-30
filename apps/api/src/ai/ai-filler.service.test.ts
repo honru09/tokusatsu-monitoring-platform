@@ -807,19 +807,19 @@ describe("AiFillerService", () => {
     }
   });
 
-  it("exposes scaled Filler R8 batch/budget/maxBatches/concurrency/cooldown defaults and supports env rollback", () => {
+  it("exposes scaled Filler R9 batch/budget/maxBatches/concurrency/cooldown defaults and supports env rollback", () => {
     const defaults = fillerConfigFromEnv({});
     expect(defaults).toMatchObject({
       enabled: true,
-      backfillBatchSize: 10,
-      deepAnalysisBatchSize: 10,
-      duplicateGroupBatchSize: 12,
-      adaptiveHealthyFloor: 8,
+      backfillBatchSize: 14,
+      deepAnalysisBatchSize: 14,
+      duplicateGroupBatchSize: 16,
+      adaptiveHealthyFloor: 10,
       adaptiveDegradedFloor: 4,
       marketSegmentsPerCycle: 2,
       batchCharBudget: 120_000,
-      maxBatchesPerCycle: 4,
-      batchConcurrency: 2,
+      maxBatchesPerCycle: 6,
+      batchConcurrency: 3,
       cycleTimeBudgetMs: DEFAULT_FILLER_CYCLE_TIME_BUDGET_MS,
       failureCooldownMs: DEFAULT_FILLER_FAILURE_COOLDOWN_MS,
       marketRetryCooldownMs: 900_000,
@@ -2462,5 +2462,151 @@ describe("AiFillerService", () => {
     const t4 = new Date("2026-12-30T11:04:00.000Z");
     await service.runFillerCycle({ kind: "backfill", now: t4 });
     expect((await service.fillerStatus(t4)).adaptiveBatchSizes.backfill).toBe(10);
+  });
+
+  it("R9: defaults to 14/14/16 batch sizes, healthyFloor=10, maxBatches=6, batchConcurrency=3; shrinks on output truncation, auto-falls back to legacy 10/10/12 when <95%, and reports borrowedSlot/effectiveBgConcurrency", async () => {
+    const defaults = fillerConfigFromEnv({});
+    expect(defaults.backfillBatchSize).toBe(14);
+    expect(defaults.deepAnalysisBatchSize).toBe(14);
+    expect(defaults.duplicateGroupBatchSize).toBe(16);
+    expect(defaults.adaptiveHealthyFloor).toBe(10);
+    expect(defaults.maxBatchesPerCycle).toBe(6);
+    expect(defaults.batchConcurrency).toBe(3);
+
+    vi.stubEnv("AI_FILLER_MAX_BATCHES_PER_CYCLE", "1");
+    vi.stubEnv("AI_FILLER_BATCH_CONCURRENCY", "1");
+
+    let seq = 0;
+    const prisma = createPrismaMock();
+    prisma.item.findMany.mockImplementation(
+      async (args?: { take?: number; select?: Record<string, unknown> }) => {
+        if (args?.select && !("titleZh" in args.select)) return [];
+        return Array.from({ length: args?.take ?? 14 }, () =>
+          makePublicItem({ id: `r9-item-${++seq}` }),
+        );
+      },
+    );
+
+    const mockAdmission = {
+      setBackgroundMaxConcurrency: vi.fn(),
+      setBackgroundRpmLimit: vi.fn(),
+      setIdleSlotBorrowEnabled: vi.fn(),
+      effectiveLimits: vi.fn().mockReturnValue({
+        hardRpmLimit: 10,
+        totalRpmLimit: 9,
+        backgroundRpmLimit: 8,
+        maxConcurrency: 3,
+        backgroundMaxConcurrency: 2,
+        effectiveBgConcurrency: 3,
+        borrowedSlot: true,
+        idleSlotBorrowEnabled: true,
+        borrowBlockedReason: null,
+        backgroundSlotPenalty: 0,
+        rateMultiplier: 1,
+        recoveryRampRatio: 1,
+      }),
+    };
+    const gateway = {
+      resourceStatus: vi.fn().mockResolvedValue({
+        configured: true,
+        available: true,
+        quotaState: "normal",
+      }),
+      tokenBucketSnapshot: vi.fn().mockReturnValue({ quotaState: "normal" }),
+      globalAdmission: mockAdmission,
+      executeJson: vi.fn(),
+    };
+
+    let scenario: "ok" | "truncate_once" | "drop_half" = "ok";
+    let injected = false;
+    const productAi = {
+      execute: vi.fn(
+        async (_op: string, req: { messages: Array<{ content: string }> }) => {
+          const parsed = JSON.parse(req.messages[1]!.content) as {
+            items: Array<{ itemId: string }>;
+          };
+          if (scenario === "truncate_once" && !injected && parsed.items.length >= 12) {
+            injected = true;
+            throw new ServiceUnavailableException({
+              code: "AI_GATEWAY_UNAVAILABLE",
+              attempts: [
+                {
+                  provider: "megaseek",
+                  model: "deepseek-v4.1-flash",
+                  attempt: 1,
+                  code: "TRUNCATED_JSON",
+                  message: "finish_reason=length truncated output",
+                },
+              ],
+            });
+          }
+          if (scenario === "drop_half") {
+            // Return only 2 items out of 12 so success rate drops well below 95%
+            return {
+              model: "deepseek-v4.1-flash",
+              data: {
+                items: parsed.items.slice(0, 2).map((x) => makeEnrichment(x.itemId)),
+              },
+            };
+          }
+          return {
+            model: "deepseek-v4.1-flash",
+            data: {
+              items: parsed.items.map((x) => makeEnrichment(x.itemId)),
+            },
+          };
+        },
+      ),
+    };
+
+    const service = new AiFillerService(
+      prisma as never,
+      gateway as never,
+      productAi as never,
+    );
+
+    // Step 1: Healthy batch at default 14 + observability reports borrowedSlot=true / effectiveBgConcurrency=3
+    const t0 = new Date("2026-12-30T12:00:00.000Z");
+    await service.runFillerCycle({ kind: "backfill", now: t0 });
+    const st0 = await service.fillerStatus(t0);
+    expect(st0.effectiveBgConcurrency).toBe(3);
+    expect(st0.borrowedSlot).toBe(true);
+    expect(st0.borrowBlockedReason).toBeNull();
+    expect(st0.adaptiveBatchSizes.backfill).toBe(14);
+    expect(st0.adaptiveBatchSizes.duplicate_detection).toBe(16);
+
+    // Step 2: Output truncation (TRUNCATED_JSON) immediately steps down 14 -> 12
+    scenario = "truncate_once";
+    injected = false;
+    const t1 = new Date("2026-12-30T12:01:00.000Z");
+    await service.runFillerCycle({ kind: "backfill", now: t1 });
+    expect((await service.fillerStatus(t1)).adaptiveBatchSizes.backfill).toBe(12);
+
+    // Step 3: Another truncation steps 12 -> 10 (held at healthyFloor=10)
+    scenario = "truncate_once";
+    injected = false;
+    const t2 = new Date("2026-12-30T12:02:00.000Z");
+    await service.runFillerCycle({ kind: "backfill", now: t2 });
+    expect((await service.fillerStatus(t2)).adaptiveBatchSizes.backfill).toBe(10);
+
+    // Step 4: Clean batches recover 10 -> 12 -> 14
+    scenario = "ok";
+    await service.runFillerCycle({ kind: "backfill", now: new Date("2026-12-30T12:03:00.000Z") });
+    await service.runFillerCycle({ kind: "backfill", now: new Date("2026-12-30T12:04:00.000Z") });
+    expect((await service.fillerStatus(new Date("2026-12-30T12:04:00.000Z"))).adaptiveBatchSizes.backfill).toBe(12);
+    await service.runFillerCycle({ kind: "backfill", now: new Date("2026-12-30T12:05:00.000Z") });
+    await service.runFillerCycle({ kind: "backfill", now: new Date("2026-12-30T12:06:00.000Z") });
+    expect((await service.fillerStatus(new Date("2026-12-30T12:06:00.000Z"))).adaptiveBatchSizes.backfill).toBe(14);
+
+    // Step 5: When successRate drops <95% (partial salvage failures without timeout),
+    // effective batch size automatically falls back to legacy tier 10 (backfill/deep) and 12 (duplicate)!
+    scenario = "drop_half";
+    const t7 = new Date("2026-12-30T12:07:00.000Z");
+    await service.runFillerCycle({ kind: "backfill", now: t7 });
+    const degradedStatus = await service.fillerStatus(t7);
+    expect(degradedStatus.successRate).toBeLessThan(0.95);
+    expect(degradedStatus.adaptiveBatchSizes.backfill).toBe(10);
+    expect(degradedStatus.adaptiveBatchSizes.deep_analysis).toBe(10);
+    expect(degradedStatus.adaptiveBatchSizes.duplicate_detection).toBe(12);
   });
 });

@@ -3,6 +3,7 @@ import {
   aiFillerPauseState,
   processAiFiller,
   resetAiFillerPauseForTests,
+  resolveAiFillerWorkerConfig,
 } from "./ai-filler.processor.js";
 
 afterEach(() => {
@@ -63,16 +64,16 @@ describe("ai-filler worker processor", () => {
         headers: expect.objectContaining({
           "x-ai-internal-token": "secret-token",
         }),
-        body: JSON.stringify({ kind: "auto", maxBatches: 4 }),
+        body: JSON.stringify({ kind: "auto", maxBatches: 6 }),
       }),
     );
 
-    vi.stubEnv("AI_FILLER_MAX_BATCHES_PER_CYCLE", "6");
+    vi.stubEnv("AI_FILLER_MAX_BATCHES_PER_CYCLE", "4");
     await processAiFiller({ fetcher });
     expect(fetcher).toHaveBeenLastCalledWith(
       "http://api:3001/ai/internal/filler/run",
       expect.objectContaining({
-        body: JSON.stringify({ kind: "auto", maxBatches: 6 }),
+        body: JSON.stringify({ kind: "auto", maxBatches: 4 }),
       }),
     );
   });
@@ -186,5 +187,35 @@ describe("ai-filler worker processor", () => {
       deferred: true,
     });
     expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it("R9: defaults worker filler concurrency to 3, RPM to 9, maxBatches to 6, clamps ceilings, and supports env rollback to 2", () => {
+    expect(resolveAiFillerWorkerConfig({})).toEqual({
+      concurrency: 3,
+      rpm: 9,
+      maxBatchesPerCycle: 6,
+    });
+    expect(
+      resolveAiFillerWorkerConfig({
+        AI_FILLER_CONCURRENCY: "2",
+        AI_FILLER_RPM: "7",
+        AI_FILLER_MAX_BATCHES_PER_CYCLE: "4",
+      }),
+    ).toEqual({
+      concurrency: 2,
+      rpm: 7,
+      maxBatchesPerCycle: 4,
+    });
+    expect(
+      resolveAiFillerWorkerConfig({
+        AI_FILLER_CONCURRENCY: "10",
+        AI_FILLER_RPM: "20",
+        AI_FILLER_MAX_BATCHES_PER_CYCLE: "99",
+      }),
+    ).toEqual({
+      concurrency: 3,
+      rpm: 9,
+      maxBatchesPerCycle: 12,
+    });
   });
 });

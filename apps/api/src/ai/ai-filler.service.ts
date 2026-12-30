@@ -32,6 +32,7 @@ import {
 } from "./ai-batch-runner.js";
 import {
   MEGASEEK_DAILY_GROUP,
+  MEGASEEK_MAX_CONCURRENCY,
   MEGASEEK_MAX_OUTPUT_TOKENS,
 } from "./ai-config.js";
 import {
@@ -159,9 +160,33 @@ const ADAPTIVE_BATCH_HEALTHY_SUCCESS_RATE = 0.95;
 const ADAPTIVE_BATCH_HEALTHY_MIN_ATTEMPTS = 5;
 const ADAPTIVE_BATCH_HEALTHY_TIMEOUT_WINDOW_MS = 10 * 60_000;
 const ADAPTIVE_BATCH_HEALTHY_TIMEOUT_THRESHOLD = 2;
-const DEFAULT_ADAPTIVE_HEALTHY_FLOOR = 8;
+const DEFAULT_ADAPTIVE_HEALTHY_FLOOR = 10;
 const DEFAULT_ADAPTIVE_DEGRADED_FLOOR = 4;
+const LEGACY_FALLBACK_BATCH_SIZE: Readonly<
+  Record<"backfill" | "deep_analysis" | "duplicate_detection", number>
+> = {
+  backfill: 10,
+  deep_analysis: 10,
+  duplicate_detection: 12,
+};
 const FILLER_SETTLED_RATE_WINDOW_MS = 60 * 60_000;
+
+function classifyAdaptiveShrinkCause(detail: {
+  code: string;
+  reason: string;
+}): "timeout" | "truncation" | null {
+  if (/\bTIMEOUT\b/i.test(detail.code)) return "timeout";
+  if (/\bGATEWAY_DEADLINE\b/i.test(detail.code)) return null;
+  if (
+    /\b(?:TRUNCATED_JSON|INVALID_JSON|INVALID_PROVIDER_JSON|EMPTY_RESPONSE|OUTPUT_SCHEMA_INVALID)\b/i.test(
+      detail.code,
+    ) ||
+    /(?:truncat|finish_reason\s*=\s*length)/i.test(detail.reason)
+  ) {
+    return "truncation";
+  }
+  return null;
+}
 const FILLER_AI_TASKS = [
   "translation",
   "classification",
@@ -361,21 +386,21 @@ export function fillerConfigFromEnv(
     backfillBatchSize: envPositiveInt(
       env,
       "AI_FILLER_BACKFILL_BATCH_SIZE",
-      10,
+      14,
       1,
       80,
     ),
     deepAnalysisBatchSize: envPositiveInt(
       env,
       "AI_FILLER_DEEP_ANALYSIS_BATCH_SIZE",
-      10,
+      14,
       1,
       80,
     ),
     duplicateGroupBatchSize: envPositiveInt(
       env,
       "AI_FILLER_DUPLICATE_GROUP_BATCH_SIZE",
-      12,
+      16,
       1,
       60,
     ),
@@ -398,14 +423,14 @@ export function fillerConfigFromEnv(
     maxBatchesPerCycle: envPositiveInt(
       env,
       "AI_FILLER_MAX_BATCHES_PER_CYCLE",
-      4,
+      6,
       1,
       12,
     ),
     batchConcurrency: envPositiveInt(
       env,
       "AI_FILLER_BATCH_CONCURRENCY",
-      2,
+      3,
       1,
       4,
     ),
@@ -1406,13 +1431,19 @@ export class AiFillerService {
     configuredBatchSize: number,
     nowMs: number,
   ): number {
+    const health = this.isAdaptiveHealthy(kind);
+    const legacyCap = Math.min(
+      configuredBatchSize,
+      LEGACY_FALLBACK_BATCH_SIZE[kind],
+    );
+    const ceiling = health.degraded ? legacyCap : configuredBatchSize;
     const state = this.adaptiveBatchState[kind];
-    if (!state) return configuredBatchSize;
+    if (!state) return ceiling;
     if (nowMs - state.shrunkAtMs >= ADAPTIVE_BATCH_STALE_RESET_MS) {
       delete this.adaptiveBatchState[kind];
-      return configuredBatchSize;
+      return ceiling;
     }
-    return Math.max(1, Math.min(configuredBatchSize, state.limit));
+    return Math.max(1, Math.min(ceiling, state.limit));
   }
 
   private recordBatchTimeoutShrink(
@@ -1421,6 +1452,7 @@ export class AiFillerService {
     configuredBatchSize: number,
     cfg: Pick<FillerConfig, "adaptiveHealthyFloor" | "adaptiveDegradedFloor">,
     nowMs: number,
+    cause: "timeout" | "truncation" = "timeout",
   ): void {
     const healthyFloor = Math.min(
       configuredBatchSize,
@@ -1428,6 +1460,10 @@ export class AiFillerService {
     );
     const degradedFloor = Math.min(healthyFloor, cfg.adaptiveDegradedFloor);
     const health = this.isAdaptiveHealthy(kind);
+    const legacyCap = Math.min(
+      configuredBatchSize,
+      LEGACY_FALLBACK_BATCH_SIZE[kind],
+    );
     const existing = this.adaptiveBatchState[kind];
     const withinTimeoutWindow =
       existing != null &&
@@ -1442,7 +1478,11 @@ export class AiFillerService {
       const currentLimit = existing?.limit ?? configuredBatchSize;
       // When success rate is >=95%, tolerate a single isolated transient timeout
       // so one outlier does not throttle throughput across the next cycles.
-      if (recentTimeoutCount < ADAPTIVE_BATCH_HEALTHY_TIMEOUT_THRESHOLD) {
+      // Output truncation (TRUNCATED_JSON/INVALID_JSON) steps down immediately.
+      if (
+        cause === "timeout" &&
+        recentTimeoutCount < ADAPTIVE_BATCH_HEALTHY_TIMEOUT_THRESHOLD
+      ) {
         this.adaptiveBatchState[kind] = {
           limit: currentLimit,
           cleanStreak: 0,
@@ -1452,7 +1492,8 @@ export class AiFillerService {
         };
         return;
       }
-      // Sustained timeouts while still >=95%: step down gently (-2) but hold at healthyFloor (default 8).
+      // Output truncation or sustained timeouts while >=95%: step down gently (-2)
+      // and hold at healthyFloor (default 10, the proven R8 stable tier).
       const steppedLimit = Math.max(
         healthyFloor,
         Math.min(
@@ -1470,11 +1511,12 @@ export class AiFillerService {
       return;
     }
 
-    // Cold start (<5 attempts) or degraded (<95% success): halve to stop timeout loops,
-    // floored at degradedFloor (default 4) unless configuredBatchSize is smaller.
+    // Cold start (<5 attempts) or degraded (<95% success): fall back below legacy
+    // tier and halve to stop timeout/truncation loops, floored at degradedFloor (4).
+    const cap = health.degraded ? legacyCap : configuredBatchSize;
     const nextLimit = Math.max(
       degradedFloor,
-      Math.min(configuredBatchSize, Math.floor(timedOutSliceSize / 2)),
+      Math.min(cap, Math.floor(timedOutSliceSize / 2)),
     );
     this.adaptiveBatchState[kind] = {
       limit: existing ? Math.min(existing.limit, nextLimit) : nextLimit,
@@ -1876,12 +1918,42 @@ export class AiFillerService {
     for (const entry of this.failedMarketTargetCooldowns.values()) {
       if (entry.until > nowMs) marketRetryBackoffCount += 1;
     }
+    const opsSwitches = readAiOpsSwitches();
+    let effectiveBgConcurrency = opsSwitches.backgroundMaxConcurrency;
+    let borrowedSlot = false;
+    let borrowBlockedReason: string | null = null;
+    if (typeof this.gateway.globalAdmission?.effectiveLimits === "function") {
+      this.gateway.globalAdmission.setBackgroundMaxConcurrency(
+        opsSwitches.backgroundMaxConcurrency,
+      );
+      this.gateway.globalAdmission.setBackgroundRpmLimit(
+        opsSwitches.backgroundRpmLimit,
+      );
+      this.gateway.globalAdmission.setIdleSlotBorrowEnabled(
+        opsSwitches.idleSlotBorrowEnabled,
+      );
+      const currentQuotaState =
+        typeof this.gateway.tokenBucketSnapshot === "function"
+          ? this.gateway.tokenBucketSnapshot(nowMs).quotaState
+          : "normal";
+      const admissionLimits = this.gateway.globalAdmission.effectiveLimits(
+        currentQuotaState,
+        nowMs,
+      );
+      effectiveBgConcurrency = admissionLimits.effectiveBgConcurrency;
+      borrowedSlot = admissionLimits.borrowedSlot;
+      borrowBlockedReason = admissionLimits.borrowBlockedReason;
+    }
 
     return {
       enabled: cfg.enabled,
       switches: cfg.switches,
       successRate: runStats.todayRunStatsSummary.successRate,
+      recentHourSettledTokens: recentWindowSettledTokens,
       settledRatePerDay,
+      effectiveBgConcurrency,
+      borrowedSlot,
+      borrowBlockedReason,
       adaptiveBatchSizes: {
         backfill: this.effectiveBatchSizeFor("backfill", cfg.backfillBatchSize, nowMs),
         deep_analysis: this.effectiveBatchSizeFor(
@@ -2170,13 +2242,18 @@ export class AiFillerService {
       1,
       Math.min(12, Math.floor(options.maxBatches ?? cfg.maxBatchesPerCycle)),
     );
+    const bgConcurrencyCeiling =
+      opsSwitches.idleSlotBorrowEnabled &&
+      opsSwitches.backgroundMaxConcurrency >= 2
+        ? Math.min(
+            MEGASEEK_MAX_CONCURRENCY,
+            opsSwitches.backgroundMaxConcurrency + 1,
+          )
+        : opsSwitches.backgroundMaxConcurrency;
     const effectiveBatchConcurrency =
       quotaState === "degraded"
         ? 1
-        : Math.max(
-            1,
-            Math.min(cfg.batchConcurrency, opsSwitches.backgroundMaxConcurrency),
-          );
+        : Math.max(1, Math.min(cfg.batchConcurrency, bgConcurrencyCeiling));
     const cycleStartedMs = Date.now();
     const cycleDeadlineMs = cycleStartedMs + cfg.cycleTimeBudgetMs;
     const boundedShouldContinue = () =>
@@ -2876,13 +2953,12 @@ export class AiFillerService {
               onSplit: (slice, splitError) => {
                 const detail = extractGatewayErrorDetails(splitError);
                 const splitNow = currentNow();
-                // Only actual upstream model TIMEOUT shrinks adaptive batch size
-                // (never queue-wait GATEWAY_DEADLINE false positives), and at most
-                // once per batch so recursive splits never cascade-collapse batch size.
-                if (
-                  !batchRecordedAdaptiveTimeout &&
-                  /\bTIMEOUT\b/i.test(detail.code)
-                ) {
+                // Actual upstream model TIMEOUT or output truncation shrinks
+                // adaptive batch size (never queue-wait GATEWAY_DEADLINE false
+                // positives), and at most once per batch so recursive splits
+                // never cascade-collapse batch size.
+                const shrinkCause = classifyAdaptiveShrinkCause(detail);
+                if (!batchRecordedAdaptiveTimeout && shrinkCause) {
                   batchRecordedAdaptiveTimeout = true;
                   this.recordBatchTimeoutShrink(
                     mode,
@@ -2890,6 +2966,7 @@ export class AiFillerService {
                     configuredBatchSize,
                     cfg,
                     splitNow.getTime(),
+                    shrinkCause,
                   );
                 }
                 this.recordCategoryError(
@@ -3662,10 +3739,8 @@ export class AiFillerService {
               onSplit: (slice, splitError) => {
                 const detail = extractGatewayErrorDetails(splitError);
                 const splitNow = currentNow();
-                if (
-                  !batchRecordedAdaptiveTimeout &&
-                  /\bTIMEOUT\b/i.test(detail.code)
-                ) {
+                const shrinkCause = classifyAdaptiveShrinkCause(detail);
+                if (!batchRecordedAdaptiveTimeout && shrinkCause) {
                   batchRecordedAdaptiveTimeout = true;
                   this.recordBatchTimeoutShrink(
                     "duplicate_detection",
@@ -3673,6 +3748,7 @@ export class AiFillerService {
                     configuredDupBatchSize,
                     cfg,
                     splitNow.getTime(),
+                    shrinkCause,
                   );
                 }
                 this.recordCategoryError(

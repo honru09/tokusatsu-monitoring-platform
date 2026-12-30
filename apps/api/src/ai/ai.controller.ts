@@ -121,6 +121,26 @@ export class AiController {
         "projectedDailyTokens" in resources
           ? resources.projectedDailyTokens
           : null,
+      recentHourSettledTokens:
+        "recentHourSettledTokens" in resources
+          ? resources.recentHourSettledTokens
+          : null,
+      recentHourSettledRatePerDay:
+        "recentHourSettledRatePerDay" in resources
+          ? resources.recentHourSettledRatePerDay
+          : null,
+      effectiveBgConcurrency:
+        "effectiveBgConcurrency" in resources
+          ? resources.effectiveBgConcurrency
+          : (filler?.effectiveBgConcurrency ?? null),
+      borrowedSlot:
+        "borrowedSlot" in resources
+          ? resources.borrowedSlot
+          : (filler?.borrowedSlot ?? false),
+      borrowBlockedReason:
+        "borrowBlockedReason" in resources
+          ? resources.borrowBlockedReason
+          : (filler?.borrowBlockedReason ?? null),
       tokenBucket:
         "tokenBucket" in resources ? resources.tokenBucket : null,
       filler,

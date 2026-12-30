@@ -19,6 +19,40 @@ export type FillerApiResponse = {
   details?: Record<string, unknown>;
 };
 
+export const DEFAULT_AI_FILLER_WORKER_CONCURRENCY = 3;
+export const MAX_AI_FILLER_WORKER_CONCURRENCY = 3;
+export const DEFAULT_AI_FILLER_WORKER_RPM = 9;
+export const MAX_AI_FILLER_WORKER_RPM = 9;
+export const DEFAULT_AI_FILLER_MAX_BATCHES_PER_CYCLE = 6;
+
+export function resolveAiFillerWorkerConfig(
+  env: Record<string, string | undefined> = process.env,
+) {
+  const parsePosInt = (name: string, fallback: number, max: number) => {
+    const parsed = Number(env[name]);
+    const valid =
+      Number.isFinite(parsed) && parsed >= 1 ? Math.floor(parsed) : fallback;
+    return Math.min(valid, max);
+  };
+  return {
+    concurrency: parsePosInt(
+      "AI_FILLER_CONCURRENCY",
+      DEFAULT_AI_FILLER_WORKER_CONCURRENCY,
+      MAX_AI_FILLER_WORKER_CONCURRENCY,
+    ),
+    rpm: parsePosInt(
+      "AI_FILLER_RPM",
+      DEFAULT_AI_FILLER_WORKER_RPM,
+      MAX_AI_FILLER_WORKER_RPM,
+    ),
+    maxBatchesPerCycle: parsePosInt(
+      "AI_FILLER_MAX_BATCHES_PER_CYCLE",
+      DEFAULT_AI_FILLER_MAX_BATCHES_PER_CYCLE,
+      12,
+    ),
+  };
+}
+
 export function aiFillerWorkerEnabled(
   env: Record<string, string | undefined> = process.env,
 ) {
@@ -126,11 +160,12 @@ export async function processAiFiller(
   );
 
   const configuredMaxBatches = Number(
-    process.env.AI_FILLER_MAX_BATCHES_PER_CYCLE ?? 4,
+    process.env.AI_FILLER_MAX_BATCHES_PER_CYCLE ??
+      DEFAULT_AI_FILLER_MAX_BATCHES_PER_CYCLE,
   );
   const defaultMaxBatches = Number.isFinite(configuredMaxBatches)
     ? Math.max(1, Math.min(12, Math.floor(configuredMaxBatches)))
-    : 4;
+    : DEFAULT_AI_FILLER_MAX_BATCHES_PER_CYCLE;
 
   let response: Response;
   try {

@@ -2,7 +2,6 @@ import {
   AI_ROUTE_REVISION,
   DEFAULT_AI_PROVIDER,
   MEGASEEK_BACKGROUND_DEGRADE_RATIO,
-  MEGASEEK_BACKGROUND_RPM_LIMIT,
   MEGASEEK_BACKGROUND_STOP_RATIO,
   MEGASEEK_DAILY_GROUP,
   MEGASEEK_DAILY_TOKEN_LIMIT,
@@ -11,6 +10,7 @@ import {
   MEGASEEK_MODEL,
   MEGASEEK_RPM_LIMIT,
   extendedAiScopesEnabled,
+  megaseekBackgroundRpmLimit,
 } from "./ai-config.js";
 import { readAiOpsSwitches, type AiOpsSwitches } from "./ai-ops-switches.js";
 import {
@@ -409,7 +409,7 @@ export function buildRuntimeBaselineSummary(
       dailyTokenLimit,
       hardRpmLimit: MEGASEEK_HARD_RPM_LIMIT,
       gatewayTotalRpmLimit: MEGASEEK_RPM_LIMIT,
-      gatewayBackgroundRpmLimit: MEGASEEK_BACKGROUND_RPM_LIMIT,
+      gatewayBackgroundRpmLimit: megaseekBackgroundRpmLimit(env),
       globalMaxConcurrency: MEGASEEK_MAX_CONCURRENCY,
       backgroundMaxConcurrency: switches.backgroundMaxConcurrency,
       backgroundDegradeRatio: MEGASEEK_BACKGROUND_DEGRADE_RATIO,
@@ -425,16 +425,16 @@ export function buildRuntimeBaselineSummary(
       batchSizes: {
         titleTranslation: intEnv(env, "TITLE_TRANSLATION_BATCH_SIZE", 60),
         detailTranslation: intEnv(env, "DETAIL_TRANSLATION_BATCH_SIZE", 8),
-        fillerBackfill: intEnv(env, "AI_FILLER_BACKFILL_BATCH_SIZE", 10),
+        fillerBackfill: intEnv(env, "AI_FILLER_BACKFILL_BATCH_SIZE", 14),
         fillerDeepAnalysis: intEnv(
           env,
           "AI_FILLER_DEEP_ANALYSIS_BATCH_SIZE",
-          10,
+          14,
         ),
         fillerDuplicateGroup: intEnv(
           env,
           "AI_FILLER_DUPLICATE_GROUP_BATCH_SIZE",
-          12,
+          16,
         ),
       },
       backgroundModelTimeoutMs: intEnv(
@@ -458,9 +458,9 @@ export function buildRuntimeBaselineSummary(
       "workers/crawlers/src/ai-filler.processor.ts (AI_BACKGROUND_QUOTA_STOPPED -> pause until quotaResetAt; no_pending_filler_work -> AI_FILLER_IDLE_BACKOFF_MS)",
     ],
     knownBottlenecks: [
-      "BACKGROUND_AI_MAX_CONCURRENCY defaults to 2 (reserves >=1 of MegaSeek's 3 slots for realtime; rollbackable to 1 via env)",
+      "BACKGROUND_AI_MAX_CONCURRENCY defaults to 2 (reserves >=1 of MegaSeek's 3 slots for realtime; may borrow 3rd slot when AI_IDLE_SLOT_BORROW_ENABLED=true and 60s realtime-idle + 15m 429-free; rollbackable via env)",
       "BACKGROUND_AI_COOLDOWN_MS default 600000ms cools all background workers on shared outage",
-      "Per-queue BullMQ limiters (title=3, detail=2, image=2, filler<=9) and global 9 RPM / 7 BG RPM / <=3 in-flight ceiling",
+      "Per-queue BullMQ limiters (title=3, detail=2, image=2, filler<=9) and global 9 RPM / 8 BG RPM (rollbackable to 7) / <=3 in-flight ceiling",
       "Vision-only tasks (image_analysis) defer when only text-only MegaSeek is active",
     ],
     outboundEntrypoints: OUTBOUND_AI_ENTRYPOINTS,
