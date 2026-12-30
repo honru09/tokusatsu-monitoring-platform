@@ -9,6 +9,8 @@
 
 import {
   MEGASEEK_BACKGROUND_MAX_CONCURRENCY,
+  MEGASEEK_CONCURRENCY_RAMP_STAGGER_MS,
+  MEGASEEK_DISPATCH_MIN_SPACING_MS,
   MEGASEEK_IDLE_SLOT_BORROW_429_COOLDOWN_MS,
   MEGASEEK_IDLE_SLOT_BORROW_429_FULL_CLEAN_STREAK,
   MEGASEEK_IDLE_SLOT_BORROW_429_PROBE_BG_RPM,
@@ -57,6 +59,10 @@ export type AiOpsSwitches = {
   idleSlotBorrow429FullCleanStreak: number;
   idleSlotBorrow429ProbeBgRpm: number;
   idleSlotBorrow429ProbeMinSpacingMs: number;
+  dispatchPacingEnabled: boolean;
+  dispatchMinSpacingMs: number;
+  concurrencyRampEnabled: boolean;
+  concurrencyRampStaggerMs: number;
   deadlineBudgetSplitEnabled: boolean;
   globalAdmissionRedisRequired: boolean;
   fieldAdoption: AiFieldAdoptionMap;
@@ -234,6 +240,34 @@ export function readAiOpsSwitches(
     0,
     30_000,
   );
+  // R16 global dispatch pacing & concurrency ramp stagger: smooths upstream
+  // launch intervals and staggers effBg slot increases to prevent same-second
+  // burst 429s without lowering hardRpm10/bgRpm8 ceilings.
+  // Roll back via AI_DISPATCH_PACING_ENABLED=false / AI_CONCURRENCY_RAMP_ENABLED=false.
+  const dispatchPacingEnabled = parseBoolEnv(
+    env,
+    "AI_DISPATCH_PACING_ENABLED",
+    true,
+  );
+  const dispatchMinSpacingMs = parseBoundedInt(
+    env,
+    "AI_DISPATCH_MIN_SPACING_MS",
+    MEGASEEK_DISPATCH_MIN_SPACING_MS,
+    0,
+    30_000,
+  );
+  const concurrencyRampEnabled = parseBoolEnv(
+    env,
+    "AI_CONCURRENCY_RAMP_ENABLED",
+    true,
+  );
+  const concurrencyRampStaggerMs = parseBoundedInt(
+    env,
+    "AI_CONCURRENCY_RAMP_STAGGER_MS",
+    MEGASEEK_CONCURRENCY_RAMP_STAGGER_MS,
+    0,
+    60_000,
+  );
   // R13 deadline budget split: separates queue wait budget from execution budget
   // and refreshes execution deadline on upstream dispatch. Roll back via
   // AI_DEADLINE_BUDGET_SPLIT_ENABLED=false.
@@ -265,6 +299,10 @@ export function readAiOpsSwitches(
     idleSlotBorrow429FullCleanStreak,
     idleSlotBorrow429ProbeBgRpm,
     idleSlotBorrow429ProbeMinSpacingMs,
+    dispatchPacingEnabled,
+    dispatchMinSpacingMs,
+    concurrencyRampEnabled,
+    concurrencyRampStaggerMs,
     deadlineBudgetSplitEnabled,
     globalAdmissionRedisRequired,
     fieldAdoption: resolveFieldAdoptionSwitches(env),

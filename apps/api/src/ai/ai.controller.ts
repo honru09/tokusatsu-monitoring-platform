@@ -145,6 +145,16 @@ export class AiController {
         "rateLimitRecovery" in resources
           ? resources.rateLimitRecovery
           : (filler?.rateLimitRecovery ?? null),
+      dispatchPacing:
+        "dispatchPacing" in resources ? resources.dispatchPacing : null,
+      rampState:
+        "rampState" in resources
+          ? resources.rampState
+          : (filler?.rampState ?? null),
+      dispatchBurst15m:
+        "dispatchBurst15m" in resources
+          ? resources.dispatchBurst15m
+          : (filler?.dispatchBurst15m ?? null),
       deadlineBudget:
         "deadlineBudget" in resources
           ? resources.deadlineBudget
