@@ -74,6 +74,7 @@ export type AiOpsSwitches = {
   tpmPacingEnabled: boolean;
   tpmPacingBudgetPerMin: number;
   tpmBudgetProbeUpEnabled: boolean;
+  tpmEstimateSafetyFactor: number;
   deadlineBudgetSplitEnabled: boolean;
   globalAdmissionRedisRequired: boolean;
   fieldAdoption: AiFieldAdoptionMap;
@@ -332,6 +333,13 @@ export function readAiOpsSwitches(
     "AI_TPM_BUDGET_PROBE_UP_ENABLED",
     true,
   );
+  // R23: dispatch estimates undercount settled tokens (peakTPM exceeded the
+  // learned budget in production), so the TPM gate reserves estimate*factor.
+  // Roll back via AI_TPM_ESTIMATE_SAFETY_FACTOR=1.
+  const tpmEstimateSafetyFactor = (() => {
+    const raw = Number(env["AI_TPM_ESTIMATE_SAFETY_FACTOR"]);
+    return Number.isFinite(raw) && raw >= 1 && raw <= 2 ? raw : 1.3;
+  })();
   const deadlineBudgetSplitEnabled = parseBoolEnv(
     env,
     "AI_DEADLINE_BUDGET_SPLIT_ENABLED",
@@ -371,6 +379,7 @@ export function readAiOpsSwitches(
     tpmPacingEnabled,
     tpmPacingBudgetPerMin,
     tpmBudgetProbeUpEnabled,
+    tpmEstimateSafetyFactor,
     deadlineBudgetSplitEnabled,
     globalAdmissionRedisRequired,
     fieldAdoption: resolveFieldAdoptionSwitches(env),

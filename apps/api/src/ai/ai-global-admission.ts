@@ -144,6 +144,8 @@ export type TpmPacingSnapshot = {
   // R22 persistence observability
   tpmBudgetNextProbeAt: string | null;
   learnedTpmTriggeredAtRestored: boolean;
+  // R23 estimate safety factor applied to dispatch reservations
+  tpmEstimateSafetyFactor: number;
 };
 
 export type RateLimit429BurstSnapshot = {
@@ -384,6 +386,7 @@ export type GlobalAdmissionConfig = {
   tpmPacingEnabled?: boolean;
   tpmPacingBudgetPerMin?: number;
   tpmBudgetProbeUpEnabled?: boolean;
+  tpmEstimateSafetyFactor?: number;
   windowMs?: number;
   leaseMs?: number;
   cleanWindowMs?: number;
@@ -712,6 +715,7 @@ export class GlobalAiAdmissionController {
   private capRestoreAttempted = false;
   private learnedTpmBudgetPerMin: number | null = null;
   private tpmBudgetProbeUpEnabled = true;
+  private tpmEstimateSafetyFactor = 1.3;
   private learnedTpmAdjustCount = 0;
   private learnedTpmLastAdjustAtMs = 0;
   private learnedTpmTriggeredAtRestored = false;
@@ -904,6 +908,7 @@ export class GlobalAiAdmissionController {
     );
     this.tpmPacingEnabled = config.tpmPacingEnabled ?? false;
     this.tpmBudgetProbeUpEnabled = config.tpmBudgetProbeUpEnabled ?? true;
+    this.tpmEstimateSafetyFactor = Math.max(1, Math.min(2, config.tpmEstimateSafetyFactor ?? 1.3));
     this.tpmPacingBudgetPerMin = Math.max(
       10_000,
       Math.min(
@@ -1306,7 +1311,17 @@ export class GlobalAiAdmissionController {
     enabled?: boolean;
     budgetPerMin?: number;
     probeUpEnabled?: boolean;
+    estimateSafetyFactor?: number;
   }): void {
+    if (
+      typeof policy.estimateSafetyFactor === "number" &&
+      Number.isFinite(policy.estimateSafetyFactor)
+    ) {
+      this.tpmEstimateSafetyFactor = Math.max(
+        1,
+        Math.min(2, policy.estimateSafetyFactor),
+      );
+    }
     if (typeof policy.probeUpEnabled === "boolean") {
       this.tpmBudgetProbeUpEnabled = policy.probeUpEnabled;
     }
@@ -1359,6 +1374,7 @@ export class GlobalAiAdmissionController {
       enabled: switches.tpmPacingEnabled,
       budgetPerMin: switches.tpmPacingBudgetPerMin,
       probeUpEnabled: switches.tpmBudgetProbeUpEnabled,
+      estimateSafetyFactor: switches.tpmEstimateSafetyFactor,
     });
   }
 
@@ -1529,6 +1545,7 @@ export class GlobalAiAdmissionController {
         return anchor > 0 ? new Date(anchor + cleanMs).toISOString() : null;
       })(),
       learnedTpmTriggeredAtRestored: this.learnedTpmTriggeredAtRestored,
+      tpmEstimateSafetyFactor: this.tpmEstimateSafetyFactor,
       tpmBudgetProbeState:
         this.learnedTpmBudgetPerMin === null
           ? "inactive"
@@ -2965,7 +2982,7 @@ export class GlobalAiAdmissionController {
       typeof params.estimatedTokens === "number" &&
       Number.isFinite(params.estimatedTokens) &&
       params.estimatedTokens > 0
-        ? Math.floor(params.estimatedTokens)
+        ? Math.ceil(params.estimatedTokens * this.tpmEstimateSafetyFactor)
         : undefined;
     const callNowMs = this.now();
 
