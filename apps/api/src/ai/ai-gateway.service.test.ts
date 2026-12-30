@@ -5,6 +5,7 @@ import {
   GatewayTokenBucket,
   httpRetryDelayMs,
   modelTimeoutForTask,
+  resolveModelTimeoutMs,
   resolveRequestPriority,
 } from "./ai-gateway.service.js";
 import { MEGASEEK_BROWSER_USER_AGENT } from "./ai-provider-registry.js";
@@ -1633,5 +1634,39 @@ describe("AI task timeout budgets", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("R11: clamps per-tier model timeout overrides to background/realtime ceilings and tags finish_reason=length empty responses", async () => {
+    expect(resolveModelTimeoutMs("classification", 150_000, {})).toBe(150_000);
+    expect(resolveModelTimeoutMs("bulk_filter", 180_000, {})).toBe(180_000);
+    expect(resolveModelTimeoutMs("cross_validation", 300_000, {})).toBe(180_000);
+    expect(resolveModelTimeoutMs("assistant_chat", 150_000, {})).toBe(30_000);
+    expect(
+      resolveModelTimeoutMs("classification", 200_000, {
+        AI_BACKGROUND_MODEL_TIMEOUT_CEILING_MS: "160000",
+      }),
+    ).toBe(160_000);
+
+    configure(megaseekCase, "free");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        Response.json({
+          model: "deepseek-v4.1-flash",
+          choices: [{ finish_reason: "length", message: { content: "" } }],
+          usage: { prompt_tokens: 4000, completion_tokens: 16384, total_tokens: 20384 },
+        }),
+      ),
+    );
+    const { gateway } = service();
+    const err = await gateway
+      .executeJson(request("r11-length-empty"))
+      .catch((value: unknown) => value);
+    const response = (
+      err as { getResponse(): { attempts?: Array<{ code: string; message?: string }> } }
+    ).getResponse();
+    expect(response.attempts?.[0]).toMatchObject({ code: "EMPTY_RESPONSE" });
+    expect(response.attempts?.[0]?.message).toContain("TRUNCATED_EMPTY");
+    expect(response.attempts?.[0]?.message).toContain("finish_reason=length");
   });
 });

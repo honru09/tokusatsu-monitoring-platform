@@ -176,5 +176,30 @@ describe("MegaSeek resource policy", () => {
     expect(smallBudget).toBeGreaterThanOrEqual(4_096);
     expect(highRiskBudget).toBeLessThanOrEqual(MEGASEEK_MAX_OUTPUT_TOKENS);
     expect(highRiskBudget).toBeGreaterThan(smallBudget);
+
+    // R11: sizeBucket- and memberCount-aware budgets prevent reasoning truncation on long/dup batches
+    const longEnrichmentBudget = estimateBatchOutputBudget({
+      task: "enrichment",
+      itemCount: 8,
+      totalInputChars: 9_000,
+      sizeBucket: "long",
+    });
+    expect(longEnrichmentBudget).toBe(MEGASEEK_MAX_OUTPUT_TOKENS);
+
+    const short20Budget = estimateBatchOutputBudget({
+      task: "enrichment",
+      itemCount: 20,
+      totalInputChars: 10_000,
+      sizeBucket: "short",
+    });
+    expect(short20Budget).toBe(MEGASEEK_MAX_OUTPUT_TOKENS);
+
+    const dup64Budget = estimateBatchOutputBudget({
+      task: "duplicate",
+      itemCount: 8,
+      memberCount: 64,
+      totalInputChars: 11_000,
+    });
+    expect(dup64Budget).toBe(MEGASEEK_MAX_OUTPUT_TOKENS);
   });
 });

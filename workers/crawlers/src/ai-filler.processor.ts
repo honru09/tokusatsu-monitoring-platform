@@ -154,7 +154,7 @@ export async function processAiFiller(
   const timeoutMs = Math.max(
     60_000,
     Math.min(
-      Number(process.env.AI_GATEWAY_CLIENT_TIMEOUT_MS ?? 300_000),
+      Number(process.env.AI_GATEWAY_CLIENT_TIMEOUT_MS ?? 360_000),
       420_000,
     ),
   );

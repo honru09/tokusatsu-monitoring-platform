@@ -117,6 +117,8 @@ export type AiGatewayRequest<
   costPolicy?: AiCostPolicy;
   cacheTtlMs?: number;
   bypassCache?: boolean;
+  /** Optional per-request model timeout override (clamped to task/background ceiling). */
+  timeoutMs?: number;
 };
 
 export function resolveRequestPriority(
@@ -185,6 +187,32 @@ export function modelTimeoutForTask(task: AiTask) {
     5_000,
     Math.min(Number.isFinite(configured) ? configured : fallback, ceiling),
   );
+}
+
+/**
+ * Resolves effective per-attempt model timeout with optional per-tier override
+ * (e.g. 120s short / 150s medium & dup / 180s heavy enrichment) while always
+ * enforcing the realtime 30s or background timeout ceiling.
+ */
+export function resolveModelTimeoutMs(
+  task: AiTask,
+  requestedTimeoutMs?: number,
+  env: Record<string, string | undefined> = process.env,
+) {
+  if (
+    typeof requestedTimeoutMs !== "number" ||
+    !Number.isFinite(requestedTimeoutMs)
+  ) {
+    return modelTimeoutForTask(task);
+  }
+  const background =
+    task === "translation" ||
+    task === "classification" ||
+    task === "bulk_filter" ||
+    task === "cross_validation" ||
+    task === "market_analysis";
+  const ceiling = background ? backgroundModelTimeoutCeilingMs(env) : 30_000;
+  return Math.max(5_000, Math.min(Math.floor(requestedTimeoutMs), ceiling));
 }
 
 const NON_BILLED_FAILURE_CODES = new Set([
@@ -272,6 +300,7 @@ type ChatPayload = {
   model?: string;
   provider?: string;
   choices?: Array<{
+    finish_reason?: string | null;
     message?: {
       content?: unknown;
       reasoning?: unknown;
@@ -2546,8 +2575,16 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
           });
         }
         const content = responseContent(response);
-        if (!content)
-          throw new ModelCallError("模型返回为空", "EMPTY_RESPONSE", true);
+        if (!content) {
+          const finishReason = response.choices?.[0]?.finish_reason;
+          throw new ModelCallError(
+            finishReason === "length"
+              ? "[TRUNCATED_EMPTY] 模型思考/输出耗尽 max_tokens（finish_reason=length）"
+              : "模型返回为空",
+            "EMPTY_RESPONSE",
+            true,
+          );
+        }
 
         const extracted = extractSingleJsonObject(content);
         if (!extracted.ok) {
@@ -3241,7 +3278,10 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
         let timeout: ReturnType<typeof setTimeout> | undefined;
         let leaseRenewTimer: ReturnType<typeof setInterval> | undefined;
         try {
-          const perAttemptTimeoutMs = modelTimeoutForTask(request.task);
+          const perAttemptTimeoutMs = resolveModelTimeoutMs(
+            request.task,
+            request.timeoutMs,
+          );
           const admissionLeaseMs = Math.max(
             65_000,
             Math.min(240_000, perAttemptTimeoutMs + 15_000),

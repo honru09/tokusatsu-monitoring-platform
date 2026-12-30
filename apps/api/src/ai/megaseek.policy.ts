@@ -206,30 +206,55 @@ export function megaseekBatchPolicy(
 
 /**
  * Estimates output token budget for a batch task accounting for reasoning
- * overhead, per-item output size, and the 16,384 MegaSeek output ceiling.
+ * overhead, per-item output size (bucket/member aware), and the 16,384
+ * MegaSeek output ceiling so heavy enrichment or duplicate clusters are never
+ * starved of reasoning tokens and truncated mid-JSON.
  */
 export function estimateBatchOutputBudget(input: {
   task: UnifiedBatchTaskKind;
   itemCount: number;
   totalInputChars: number;
   riskTier?: "high" | "normal";
+  sizeBucket?: "short" | "medium" | "long" | "ultra_long";
+  memberCount?: number;
 }) {
   const count = Math.max(1, Math.floor(input.itemCount));
   const chars = Math.max(1, Math.floor(input.totalInputChars));
-  const perItemBase =
-    input.task === "title"
-      ? 220
-      : input.task === "detail"
-        ? 1_100
-        : input.task === "enrichment"
-          ? 700
-          : 900;
-  const riskMultiplier = input.riskTier === "high" ? 1.25 : 1;
+  const members =
+    typeof input.memberCount === "number" && Number.isFinite(input.memberCount)
+      ? Math.max(count, Math.floor(input.memberCount))
+      : count;
+  const riskMultiplier = input.riskTier === "high" ? 1.3 : 1;
+
+  let itemBudget: number;
+  if (input.task === "title") {
+    itemBudget = count * 220;
+  } else if (input.task === "detail") {
+    itemBudget = count * 1_100;
+  } else if (input.task === "enrichment") {
+    const perItemBase =
+      input.sizeBucket === "short"
+        ? 720
+        : input.sizeBucket === "long"
+          ? 1_350
+          : input.sizeBucket === "ultra_long"
+            ? 1_850
+            : 900;
+    itemBudget = count * perItemBase;
+  } else {
+    // Duplicate / cross_validation: scale with BOTH group count and total
+    // compared members so 48-64 member batches get full reasoning headroom.
+    itemBudget = Math.max(count * 900, count * 450 + members * 180);
+  }
+
+  const heavyInput =
+    chars > 8_000 ||
+    members >= 24 ||
+    input.sizeBucket === "long" ||
+    input.sizeBucket === "ultra_long";
   const reasoningReserve =
-    chars <= 1_500 ? 2_048 : chars <= 12_000 ? 4_096 : 6_144;
-  const estimated = Math.ceil(
-    reasoningReserve + count * perItemBase * riskMultiplier,
-  );
+    chars <= 1_500 ? 2_048 : heavyInput ? 6_144 : 4_096;
+  const estimated = Math.ceil(reasoningReserve + itemBudget * riskMultiplier);
   return Math.min(MEGASEEK_MAX_OUTPUT_TOKENS, Math.max(4_096, estimated));
 }
 
