@@ -2,7 +2,9 @@ import { ServiceUnavailableException } from "@nestjs/common";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   AiFillerService,
+  DEFAULT_FILLER_FAILURE_COOLDOWN_MS,
   FILLER_CLASSIFIER_TYPES,
+  FILLER_FAILURE_CLASSIFIER_TYPES,
   buildSimilarTitleGroups,
   buildWeightedRotationRing,
   fillerConfigFromEnv,
@@ -784,16 +786,17 @@ describe("AiFillerService", () => {
     }
   });
 
-  it("exposes scaled Sprint R2 batch/budget/maxBatches defaults and supports env rollback", () => {
+  it("exposes scaled Filler R3 batch/budget/maxBatches/cooldown defaults and supports env rollback", () => {
     const defaults = fillerConfigFromEnv({});
     expect(defaults).toMatchObject({
       enabled: true,
-      backfillBatchSize: 36,
-      deepAnalysisBatchSize: 40,
-      duplicateGroupBatchSize: 30,
-      marketSegmentsPerCycle: 4,
-      batchCharBudget: 130_000,
-      maxBatchesPerCycle: 2,
+      backfillBatchSize: 48,
+      deepAnalysisBatchSize: 52,
+      duplicateGroupBatchSize: 40,
+      marketSegmentsPerCycle: 6,
+      batchCharBudget: 150_000,
+      maxBatchesPerCycle: 4,
+      failureCooldownMs: DEFAULT_FILLER_FAILURE_COOLDOWN_MS,
       rotationWeights: {
         backfill: 4,
         deep_analysis: 2,
@@ -809,6 +812,7 @@ describe("AiFillerService", () => {
       AI_FILLER_MARKET_SEGMENTS_PER_CYCLE: "2",
       AI_FILLER_BATCH_CHAR_BUDGET: "90000",
       AI_FILLER_MAX_BATCHES_PER_CYCLE: "1",
+      AI_FILLER_FAILURE_COOLDOWN_MS: "3600000",
     });
     expect(rolledBack).toMatchObject({
       backfillBatchSize: 24,
@@ -817,6 +821,471 @@ describe("AiFillerService", () => {
       marketSegmentsPerCycle: 2,
       batchCharBudget: 90_000,
       maxBatchesPerCycle: 1,
+      failureCooldownMs: 3_600_000,
+    });
+  });
+
+  it("R3: salvages partial enrichment batches without splitting or re-persisting, and marks dropped items for cooldown", async () => {
+    const items = [
+      makePublicItem({ id: "s1" }),
+      makePublicItem({ id: "s2" }),
+      makePublicItem({ id: "s3" }),
+    ];
+    const prisma = createPrismaMock();
+    prisma.item.findMany
+      .mockResolvedValueOnce(items)
+      .mockResolvedValueOnce([{ priceCurrent: 4000 }]);
+    const gateway = {
+      resourceStatus: vi.fn().mockResolvedValue({
+        configured: true,
+        available: true,
+        quotaState: "normal",
+      }),
+      executeJson: vi.fn(),
+    };
+    const productAi = {
+      execute: vi.fn(
+        async (
+          _op: string,
+          input: { responseSchema: { validate: (v: unknown) => { success: boolean; value?: unknown } } },
+        ) => {
+          const rawOutput = {
+            items: [
+              makeEnrichment("s1"),
+              {
+                itemId: "s2",
+                titleZh: "假面骑士宽容挽救条目",
+                categoryIp: "BOGUS_IP",
+                categoryToyType: "invalid_toy",
+                manufacturer: "mystery_maker",
+                conditionGrade: "mint_plus",
+                // missing deep analysis text fields & confidence -> salvaged cleanly
+              },
+              {
+                itemId: "s3",
+                titleZh: "", // missing titleZh -> dropped individually
+                categoryIp: "kamen_rider",
+              },
+            ],
+          };
+          const validated = input.responseSchema.validate(rawOutput);
+          expect(validated.success).toBe(true);
+          return {
+            model: "deepseek-v4.1-flash",
+            data: validated.value,
+          };
+        },
+      ),
+    };
+    const service = new AiFillerService(
+      prisma as never,
+      gateway as never,
+      productAi as never,
+    );
+
+    const now = new Date("2026-12-30T06:00:00.000Z");
+    const result = await service.runFillerCycle({ kind: "backfill", now });
+
+    expect(result).toMatchObject({
+      executedKind: "backfill",
+      processed: 2,
+      failed: 1,
+      splits: 0,
+      requests: 1,
+    });
+    // No split & no duplicate persist
+    expect(productAi.execute).toHaveBeenCalledTimes(1);
+    expect(prisma.item.update).toHaveBeenCalledTimes(2);
+    expect(prisma.item.update.mock.calls.map((c) => c[0].where.id)).toEqual([
+      "s1",
+      "s2",
+    ]);
+    // s2 salvaged with unknown enums, default confidence 0.5, and non-null detailsZh only
+    const s2Update = prisma.item.update.mock.calls[1]?.[0];
+    expect(s2Update.data.titleZh).toBe("假面骑士宽容挽救条目");
+    expect(s2Update.data.detailsZh).toEqual([
+      { path: "source.seller", labelZh: "卖家", valueZh: "示例店" },
+    ]);
+    // s3 got a failure cooldown marker in ItemClassification
+    expect(prisma.itemClassification.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          itemId: "s3",
+          classifierType: FILLER_FAILURE_CLASSIFIER_TYPES.backfill,
+          modelVersion: "filler_attempt_failed_v1",
+          createdAt: now,
+        }),
+      }),
+    );
+  });
+
+  it("R3: skips failed items during the 6-hour cooldown window and retries them after expiry", async () => {
+    const store = [
+      makePublicItem({ id: "bad-1" }),
+      makePublicItem({ id: "ok-2" }),
+    ];
+    const classifications: Array<{
+      itemId: string;
+      classifierType: string;
+      createdAt: Date;
+    }> = [];
+    const prisma = createPrismaMock();
+    prisma.itemClassification.create.mockImplementation(
+      async ({ data }: { data: { itemId: string; classifierType: string; createdAt?: Date } }) => {
+        classifications.push({
+          itemId: data.itemId,
+          classifierType: data.classifierType,
+          createdAt: data.createdAt ?? new Date(),
+        });
+        return { id: `cls-${classifications.length}` };
+      },
+    );
+    prisma.item.findMany.mockImplementation(
+      async (args?: {
+        select?: Record<string, unknown>;
+        where?: {
+          classifications?: { none?: { classifierType?: string } };
+          NOT?: {
+            classifications?: {
+              some?: { classifierType?: string; createdAt?: { gte?: Date } };
+            };
+          };
+        };
+      }) => {
+        if (Object.keys(args?.select ?? {}).length === 1 && args?.select?.priceCurrent) {
+          return [{ priceCurrent: 4000 }];
+        }
+        const doneType = args?.where?.classifications?.none?.classifierType;
+        const failFilter = args?.where?.NOT?.classifications?.some;
+        return store.filter((item) => {
+          const hasDone = classifications.some(
+            (c) => c.itemId === item.id && c.classifierType === doneType,
+          );
+          if (hasDone) return false;
+          if (failFilter?.classifierType && failFilter.createdAt?.gte) {
+            const recentlyFailed = classifications.some(
+              (c) =>
+                c.itemId === item.id &&
+                c.classifierType === failFilter.classifierType &&
+                c.createdAt.getTime() >= failFilter.createdAt!.gte!.getTime(),
+            );
+            if (recentlyFailed) return false;
+          }
+          return true;
+        });
+      },
+    );
+
+    const gateway = {
+      resourceStatus: vi.fn().mockResolvedValue({
+        configured: true,
+        available: true,
+        quotaState: "normal",
+      }),
+      executeJson: vi.fn(),
+    };
+    let allowBad1ToSucceed = false;
+    const sentIdsByCall: string[][] = [];
+    const productAi = {
+      execute: vi.fn(
+        async (
+          _op: string,
+          input: {
+            messages: Array<{ content: string }>;
+            responseSchema: { validate: (v: unknown) => { success: boolean; value?: unknown } };
+          },
+        ) => {
+          const parsed = JSON.parse(input.messages[1]!.content) as {
+            items: Array<{ itemId: string }>;
+          };
+          const ids = parsed.items.map((x) => x.itemId);
+          sentIdsByCall.push(ids);
+          if (ids.includes("bad-1") && !allowBad1ToSucceed) {
+            // Return valid output for ok-2 only, dropping bad-1 (or fail if bad-1 alone)
+            const good = ids
+              .filter((id) => id !== "bad-1")
+              .map((id) => makeEnrichment(id));
+            if (good.length === 0) {
+              throw new ServiceUnavailableException({
+                code: "AI_GATEWAY_UNAVAILABLE",
+                attempts: [
+                  {
+                    provider: "megaseek",
+                    model: "deepseek-v4.1-flash",
+                    attempt: 1,
+                    code: "OUTPUT_SCHEMA_INVALID",
+                  },
+                ],
+              });
+            }
+            const validated = input.responseSchema.validate({ items: good });
+            return { model: "deepseek-v4.1-flash", data: validated.value };
+          }
+          const validated = input.responseSchema.validate({
+            items: ids.map((id) => makeEnrichment(id)),
+          });
+          return { model: "deepseek-v4.1-flash", data: validated.value };
+        },
+      ),
+    };
+    const service = new AiFillerService(
+      prisma as never,
+      gateway as never,
+      productAi as never,
+    );
+
+    // T0: ok-2 succeeds, bad-1 fails & gets cooldown marker
+    const t0 = new Date("2026-12-30T01:00:00.000Z");
+    const r1 = await service.runFillerCycle({ kind: "backfill", now: t0 });
+    expect(r1).toMatchObject({ processed: 1, failed: 1, requests: 1 });
+
+    // T0 + 2h: bad-1 is still inside 6h cooldown -> skipped cleanly (0 AI requests)
+    const t2h = new Date("2026-12-30T03:00:00.000Z");
+    const r2 = await service.runFillerCycle({ kind: "backfill", now: t2h });
+    expect(r2).toMatchObject({ processed: 0, failed: 0, requests: 0 });
+    expect(sentIdsByCall).toHaveLength(1);
+
+    // T0 + 7h: past 6h cooldown -> bad-1 is eligible again and succeeds
+    allowBad1ToSucceed = true;
+    const t7h = new Date("2026-12-30T08:00:00.000Z");
+    const r3 = await service.runFillerCycle({ kind: "backfill", now: t7h });
+    expect(r3).toMatchObject({ processed: 1, failed: 0, requests: 1 });
+    expect(sentIdsByCall[1]).toEqual(["bad-1"]);
+
+    // Verify leaf-failure path (unparseable JSON on single item) also writes cooldown marker with exact itemId
+    store.push(makePublicItem({ id: "leaf-fail-3" }));
+    productAi.execute.mockRejectedValueOnce(
+      new ServiceUnavailableException({
+        code: "AI_GATEWAY_UNAVAILABLE",
+        attempts: [
+          {
+            provider: "megaseek",
+            model: "deepseek-v4.1-flash",
+            attempt: 1,
+            code: "INVALID_JSON",
+          },
+        ],
+      }),
+    );
+    const t8h = new Date("2026-12-30T09:00:00.000Z");
+    const rLeaf = await service.runFillerCycle({ kind: "backfill", now: t8h });
+    expect(rLeaf).toMatchObject({ processed: 0, failed: 1, requests: 1 });
+    expect(
+      classifications.some(
+        (c) =>
+          c.itemId === "leaf-fail-3" &&
+          c.classifierType === FILLER_FAILURE_CLASSIFIER_TYPES.backfill &&
+          c.createdAt.getTime() === t8h.getTime(),
+      ),
+    ).toBe(true);
+    // Immediate retry within 6h skips leaf-fail-3
+    const rLeafCooldown = await service.runFillerCycle({
+      kind: "backfill",
+      now: new Date("2026-12-30T10:00:00.000Z"),
+    });
+    expect(rLeafCooldown).toMatchObject({ processed: 0, failed: 0, requests: 0 });
+  });
+
+  it("R3: market_content isolates single-target failure, continues to next target, and cools down failed target for the period", async () => {
+    vi.stubEnv("AI_FILLER_MARKET_SEGMENTS_PER_CYCLE", "1");
+    const persistedPeriods = new Set<string>();
+    const prisma = createPrismaMock();
+    prisma.aiBrief.findUnique.mockImplementation(
+      async ({ where }: { where: { period_periodStart: { period: string } } }) =>
+        persistedPeriods.has(where.period_periodStart.period)
+          ? { id: `brief-${where.period_periodStart.period}` }
+          : null,
+    );
+    prisma.aiBrief.upsert.mockImplementation(
+      async ({ create }: { create: { period: string } }) => {
+        persistedPeriods.add(create.period);
+        return { id: `brief-${create.period}` };
+      },
+    );
+    prisma.item.findMany.mockResolvedValue([
+      makePublicItem({ id: "mc1", priceCurrent: 2200, categoryToyType: "dx_belt" }),
+      makePublicItem({ id: "mc2", priceCurrent: 3600, categoryToyType: "dx_belt" }),
+      makePublicItem({ id: "mc3", priceCurrent: 4900, categoryToyType: "sofubi" }),
+    ]);
+
+    const attemptedPeriods: string[] = [];
+    const gateway = {
+      resourceStatus: vi.fn().mockResolvedValue({
+        configured: true,
+        available: true,
+        quotaState: "normal",
+      }),
+      executeJson: vi.fn(
+        async (req: {
+          messages: Array<{ content: string }>;
+          responseSchema: { validate: (v: unknown) => { success: boolean; value?: unknown } };
+        }) => {
+          const payload = JSON.parse(req.messages[1]!.content) as {
+            kind: string;
+            segmentKey: string;
+          };
+          const period = `${payload.kind}:${payload.segmentKey}`;
+          attemptedPeriods.push(period);
+          if (period === "price_guide:kamen_rider") {
+            throw new ServiceUnavailableException({
+              code: "AI_GATEWAY_UNAVAILABLE",
+              attempts: [
+                {
+                  provider: "megaseek",
+                  model: "deepseek-v4.1-flash",
+                  attempt: 1,
+                  code: "OUTPUT_SCHEMA_INVALID",
+                },
+              ],
+            });
+          }
+          // Return partial/loose brief to also exercise MARKET_CONTENT_BRIEF_SCHEMA salvage
+          const validated = req.responseSchema.validate({
+            titleZh: `${payload.segmentKey} 行情简报`,
+            summaryZh: "价格带集中在 ¥2,200-¥4,900。",
+            suggestedKeywords: ["仮面ライダー", "仮面ライダー"],
+          });
+          expect(validated.success).toBe(true);
+          return { model: "deepseek-v4.1-flash", data: validated.value };
+        },
+      ),
+    };
+    const service = new AiFillerService(
+      prisma as never,
+      gateway as never,
+      { execute: vi.fn() } as never,
+    );
+
+    const t0 = new Date("2026-12-30T05:00:00.000Z");
+    const first = await service.runFillerCycle({
+      kind: "market_content",
+      now: t0,
+    });
+    expect(first).toMatchObject({
+      executedKind: "market_content",
+      processed: 1,
+      failed: 1,
+      requests: 2,
+      details: {
+        briefsGenerated: 1,
+        targetsFailed: 1,
+        targetsSkippedCooldown: 0,
+      },
+    });
+    expect(attemptedPeriods).toEqual([
+      "price_guide:kamen_rider",
+      "weekly_report:kamen_rider",
+    ]);
+    expect(persistedPeriods.has("weekly_report:kamen_rider")).toBe(true);
+
+    // Next cycle in the same period: price_guide:kamen_rider is cooled down and skipped!
+    const second = await service.runFillerCycle({
+      kind: "market_content",
+      now: new Date("2026-12-30T05:10:00.000Z"),
+    });
+    expect(second).toMatchObject({
+      executedKind: "market_content",
+      processed: 1,
+      failed: 0,
+      requests: 1,
+      details: {
+        briefsGenerated: 1,
+        targetsFailed: 0,
+        targetsSkippedCooldown: 1,
+      },
+    });
+    expect(attemptedPeriods).toEqual([
+      "price_guide:kamen_rider",
+      "weekly_report:kamen_rider",
+      "price_guide:ultraman",
+    ]);
+  });
+
+  it("R3: exposes per-category failed/splits/requests/successRate counters in fillerStatus() and resets on UTC day rollover", async () => {
+    vi.stubEnv("AI_FILLER_MARKET_SEGMENTS_PER_CYCLE", "1");
+    const prisma = createPrismaMock();
+    prisma.item.findMany
+      .mockResolvedValueOnce([
+        makePublicItem({ id: "obs-1" }),
+        makePublicItem({ id: "obs-2" }),
+      ])
+      .mockResolvedValueOnce([{ priceCurrent: 3500 }])
+      .mockResolvedValueOnce([
+        makePublicItem({ id: "m1", priceCurrent: 2000 }),
+        makePublicItem({ id: "m2", priceCurrent: 3000 }),
+        makePublicItem({ id: "m3", priceCurrent: 4000 }),
+      ]);
+    const gateway = {
+      resourceStatus: vi.fn().mockResolvedValue({
+        configured: true,
+        available: true,
+        quotaState: "normal",
+      }),
+      executeJson: vi.fn().mockRejectedValueOnce(
+        new ServiceUnavailableException({
+          code: "AI_GATEWAY_UNAVAILABLE",
+          attempts: [
+            {
+              provider: "megaseek",
+              model: "deepseek-v4.1-flash",
+              attempt: 1,
+              code: "INVALID_JSON",
+            },
+          ],
+        }),
+      ),
+    };
+    const productAi = {
+      execute: vi.fn().mockResolvedValue({
+        model: "deepseek-v4.1-flash",
+        data: { items: [makeEnrichment("obs-1")] }, // obs-2 dropped -> 1 processed, 1 failed
+      }),
+    };
+    const service = new AiFillerService(
+      prisma as never,
+      gateway as never,
+      productAi as never,
+    );
+
+    const day1 = new Date("2026-12-30T06:00:00.000Z");
+    await service.runFillerCycle({ kind: "backfill", now: day1 });
+    await service.runFillerCycle({ kind: "market_content", now: day1 });
+
+    const statusDay1 = await service.fillerStatus(day1);
+    expect(statusDay1.todayRunStatsNote).toBe(
+      "in_memory_utc_day_resets_on_restart",
+    );
+    expect(statusDay1.todayRunStatsByCategory.backfill).toEqual({
+      processed: 1,
+      failed: 1,
+      splits: 0,
+      requests: 1,
+      successRate: 0.5,
+    });
+    expect(statusDay1.todayRunStatsByCategory.market_content).toEqual({
+      processed: 0,
+      failed: 1,
+      splits: 0,
+      requests: 1,
+      successRate: 0,
+    });
+    expect(statusDay1.todayRunStatsSummary).toEqual({
+      processed: 1,
+      failed: 2,
+      splits: 0,
+      requests: 2,
+      successRate: 0.3333,
+    });
+
+    // Next UTC day resets in-memory counters automatically
+    const day2 = new Date("2026-12-31T00:05:00.000Z");
+    const statusDay2 = await service.fillerStatus(day2);
+    expect(statusDay2.todayRunStatsSummary).toEqual({
+      processed: 0,
+      failed: 0,
+      splits: 0,
+      requests: 0,
+      successRate: null,
     });
   });
 });

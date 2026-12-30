@@ -126,6 +126,8 @@ export type SplittableBatchOptions<TItem> = {
   shouldContinue?: () => boolean;
   /** If true, throw when a single item still fails after splitting to minBatchSize. */
   throwOnLeafFailure?: boolean;
+  /** If true, accept partial persisted outputs from executeSlice without throwing length mismatch or splitting. */
+  allowPartialResults?: boolean;
   onSplit?: (slice: readonly TItem[], error: unknown) => void;
 };
 
@@ -155,7 +157,7 @@ export async function executeSplittableBatch<TItem, TResult>(
     requests += 1;
     try {
       const output = await executeSlice(slice);
-      if (output.length !== slice.length) {
+      if (!options.allowPartialResults && output.length !== slice.length) {
         throw new Error(
           `Batch length mismatch: expected ${slice.length}, got ${output.length}`,
         );

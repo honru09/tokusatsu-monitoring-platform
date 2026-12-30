@@ -126,17 +126,19 @@ services:
       - key: AI_FILLER_MARKET_CONTENT_ENABLED
         value: "true"
       - key: AI_FILLER_BACKFILL_BATCH_SIZE
-        value: "36"
+        value: "48"
       - key: AI_FILLER_DEEP_ANALYSIS_BATCH_SIZE
-        value: "40"
+        value: "52"
       - key: AI_FILLER_DUPLICATE_GROUP_BATCH_SIZE
-        value: "30"
+        value: "40"
       - key: AI_FILLER_MARKET_SEGMENTS_PER_CYCLE
-        value: "4"
+        value: "6"
       - key: AI_FILLER_BATCH_CHAR_BUDGET
-        value: "130000"
+        value: "150000"
       - key: AI_FILLER_MAX_BATCHES_PER_CYCLE
-        value: "2"
+        value: "4"
+      - key: AI_FILLER_FAILURE_COOLDOWN_MS
+        value: "21600000"
       - key: BACKGROUND_AI_MAX_CONCURRENCY
         value: "2"
       - key: AI_CHAT_PLANNER_ENABLED
@@ -280,9 +282,9 @@ services:
       - key: AI_FILLER_IDLE_BACKOFF_MS
         value: "60000"
       - key: AI_FILLER_MAX_BATCHES_PER_CYCLE
-        value: "2"
+        value: "4"
       - key: AI_FILLER_RPM
-        value: "8"
+        value: "9"
       - key: AI_FILLER_CONCURRENCY
         value: "2"
       - key: BACKGROUND_AI_MAX_CONCURRENCY

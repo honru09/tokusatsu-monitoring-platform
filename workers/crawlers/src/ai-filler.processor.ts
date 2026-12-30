@@ -126,11 +126,11 @@ export async function processAiFiller(
   );
 
   const configuredMaxBatches = Number(
-    process.env.AI_FILLER_MAX_BATCHES_PER_CYCLE ?? 2,
+    process.env.AI_FILLER_MAX_BATCHES_PER_CYCLE ?? 4,
   );
   const defaultMaxBatches = Number.isFinite(configuredMaxBatches)
     ? Math.max(1, Math.min(12, Math.floor(configuredMaxBatches)))
-    : 2;
+    : 4;
 
   let response: Response;
   try {

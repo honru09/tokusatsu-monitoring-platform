@@ -1,6 +1,8 @@
 import { BadRequestException } from "@nestjs/common";
 import { describe, expect, it } from "vitest";
 import {
+  MARKET_CONTENT_BRIEF_SCHEMA,
+  batchItemEnrichmentSchema,
   internalGatewayResponseSchema,
   internalProductResponseSchema,
 } from "./ai-internal-response-contracts.js";
@@ -120,5 +122,140 @@ describe("internal AI response contract registry", () => {
         [42] as never,
       ),
     );
+  });
+
+  it("salvages batchItemEnrichmentSchema per item: downgrades invalid enums to unknown, missing texts to null, defaults confidence, and drops only bad itemId or missing titleZh", () => {
+    const schema = batchItemEnrichmentSchema(["item-1", "item-2", "item-3"]);
+    const result = schema.validate({
+      items: [
+        {
+          itemId: "item-1",
+          titleZh: "假面骑士零一 DX 驱动器",
+          categoryIp: "INVALID_IP",
+          categoryToyType: "not_a_type",
+          manufacturer: "Bandai-Invalid",
+          conditionGrade: "super_mint",
+          quantityEst: "not-a-number",
+          // optional & deep analysis text fields omitted, confidence omitted
+        },
+        {
+          itemId: "item-2",
+          titleZh: "   ", // empty titleZh -> dropped individually
+          categoryIp: "kamen_rider",
+        },
+        {
+          itemId: "unexpected-id",
+          titleZh: "外来ID应被丢弃",
+        },
+        {
+          itemId: "item-1", // duplicate -> ignored
+          titleZh: "重复项应被忽略",
+        },
+        {
+          itemId: "item-3",
+          titleZh: "奥特曼迪迦神光棒",
+          descriptionZh: "  成色不错  ",
+          categoryIp: "ULTRAMAN",
+          categoryToyType: "henshin_item",
+          manufacturer: "bandai",
+          conditionGrade: "used",
+          quantityEst: 2,
+          sellingPointsZh: "含原盒",
+          confidence: 1.5, // clamped to 1
+        },
+      ],
+    });
+
+    expect(result.success).toBe(true);
+    if (!result.success) return;
+    expect(result.value.items).toEqual([
+      {
+        itemId: "item-1",
+        titleZh: "假面骑士零一 DX 驱动器",
+        descriptionZh: null,
+        conditionZh: null,
+        shippingZh: null,
+        normalizedTitle: null,
+        categoryIp: "unknown",
+        categoryToyType: "unknown",
+        manufacturer: "unknown",
+        conditionGrade: "unknown",
+        quantityEst: null,
+        sellingPointsZh: null,
+        jianlouRationaleZh: null,
+        priceComparisonZh: null,
+        conditionSummaryZh: null,
+        confidence: 0.5,
+      },
+      {
+        itemId: "item-3",
+        titleZh: "奥特曼迪迦神光棒",
+        descriptionZh: "成色不错",
+        conditionZh: null,
+        shippingZh: null,
+        normalizedTitle: null,
+        categoryIp: "ultraman",
+        categoryToyType: "henshin_item",
+        manufacturer: "bandai",
+        conditionGrade: "used",
+        quantityEst: 2,
+        sellingPointsZh: "含原盒",
+        jianlouRationaleZh: null,
+        priceComparisonZh: null,
+        conditionSummaryZh: null,
+        confidence: 1,
+      },
+    ]);
+
+    // All items dropped -> fails so caller can handle leaf/split failure
+    expect(
+      schema.validate({
+        items: [
+          { itemId: "item-1", titleZh: "" },
+          { itemId: "unknown-id", titleZh: "无效ID" },
+        ],
+      }),
+    ).toMatchObject({ success: false });
+  });
+
+  it("salvages MARKET_CONTENT_BRIEF_SCHEMA core fields and tolerates missing/duplicate optional arrays", () => {
+    const salvaged = MARKET_CONTENT_BRIEF_SCHEMA.validate({
+      kind: "invalid_kind",
+      titleZh: "假面骑士每日价格指南",
+      summaryZh: "样本集中在 ¥3,000-¥6,000。",
+      priceGuide: [
+        { subCategoryZh: "DX 变身腰带", priceBandJpy: "¥3,000-¥5,000" },
+        { notValid: true },
+      ],
+      weeklyHighlightsZh: ["热销稳定", "热销稳定", ""],
+      risksZh: null,
+      suggestedKeywords: ["仮面ライダー", "仮面ライダー", "DX"],
+    });
+
+    expect(salvaged.success).toBe(true);
+    if (!salvaged.success) return;
+    expect(salvaged.value).toEqual({
+      kind: "price_guide",
+      segmentKey: "unknown",
+      titleZh: "假面骑士每日价格指南",
+      summaryZh: "样本集中在 ¥3,000-¥6,000。",
+      priceGuide: [
+        {
+          subCategoryZh: "DX 变身腰带",
+          priceBandJpy: "¥3,000-¥5,000",
+          jianlouThresholdJpy: "待补充",
+          notesZh: "",
+        },
+      ],
+      weeklyHighlightsZh: ["热销稳定"],
+      risksZh: [],
+      suggestedKeywords: ["仮面ライダー", "DX"],
+      confidence: 0.5,
+    });
+
+    // Missing core titleZh or summaryZh still fails
+    expect(
+      MARKET_CONTENT_BRIEF_SCHEMA.validate({ titleZh: "只有标题" }),
+    ).toMatchObject({ success: false });
   });
 });
