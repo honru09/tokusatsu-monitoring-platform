@@ -2,6 +2,7 @@ import { BadRequestException } from "@nestjs/common";
 import { describe, expect, it } from "vitest";
 import {
   MARKET_CONTENT_BRIEF_SCHEMA,
+  batchDuplicateDetectionSchema,
   batchItemEnrichmentSchema,
   internalGatewayResponseSchema,
   internalProductResponseSchema,
@@ -257,5 +258,56 @@ describe("internal AI response contract registry", () => {
     expect(
       MARKET_CONTENT_BRIEF_SCHEMA.validate({ titleZh: "只有标题" }),
     ).toMatchObject({ success: false });
+
+    // Wrapped brief / title+summary fallback is salvaged cleanly
+    const wrapped = MARKET_CONTENT_BRIEF_SCHEMA.validate({
+      brief: {
+        title: "奥特曼周报",
+        summary: "本周样本价格平稳。",
+      },
+    });
+    expect(wrapped.success).toBe(true);
+    if (wrapped.success) {
+      expect(wrapped.value.titleZh).toBe("奥特曼周报");
+      expect(wrapped.value.summaryZh).toBe("本周样本价格平稳。");
+    }
+  });
+
+  it("R4: salvages batchDuplicateDetectionSchema per group without failing the whole batch", () => {
+    const schema = batchDuplicateDetectionSchema(["dup-1", "dup-2"]);
+    const result = schema.validate({
+      groups: [
+        {
+          groupId: "dup-1",
+          sameProduct: true,
+          canonicalItemId: "item-a",
+          duplicateItemIds: ["item-b", "item-b", ""],
+          // confidence, canonicalTitleZh, reasonZh omitted -> salvaged
+        },
+        {
+          groupId: "dup-2",
+          sameProduct: "not-a-boolean", // bad row -> dropped individually
+        },
+        {
+          groupId: "unexpected-group",
+          sameProduct: false,
+        },
+      ],
+    });
+    expect(result.success).toBe(true);
+    if (!result.success) return;
+    expect(result.value.groups).toEqual([
+      {
+        groupId: "dup-1",
+        sameProduct: true,
+        confidence: 0.5,
+        canonicalTitleZh: "",
+        canonicalItemId: "item-a",
+        duplicateItemIds: ["item-b"],
+        reasonZh: "",
+      },
+    ]);
+
+    expect(schema.validate({ groups: [] })).toMatchObject({ success: false });
   });
 });

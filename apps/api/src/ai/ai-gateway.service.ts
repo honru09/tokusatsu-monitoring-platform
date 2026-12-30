@@ -147,15 +147,22 @@ export type AiGatewayResult<T> = {
 };
 
 export function modelTimeoutForTask(task: AiTask) {
-  const background = task === "translation" || task === "classification";
+  const translationOrClassification =
+    task === "translation" || task === "classification";
+  const batchAnalysis =
+    task === "bulk_filter" ||
+    task === "cross_validation" ||
+    task === "market_analysis";
+  const background = translationOrClassification || batchAnalysis;
   const legacyTimeout = Number(process.env.AI_TIMEOUT_MS ?? 30_000);
+  const defaultBg = batchAnalysis ? 90_000 : 45_000;
   const configured = Number(
     background
-      ? (process.env.AI_BACKGROUND_MODEL_TIMEOUT_MS ?? 45_000)
+      ? (process.env.AI_BACKGROUND_MODEL_TIMEOUT_MS ?? defaultBg)
       : (process.env.AI_MODEL_TIMEOUT_MS ?? legacyTimeout),
   );
-  const fallback = background ? 45_000 : 30_000;
-  const ceiling = background ? 60_000 : 30_000;
+  const fallback = background ? defaultBg : 30_000;
+  const ceiling = background ? 120_000 : 30_000;
   return Math.max(
     5_000,
     Math.min(Number.isFinite(configured) ? configured : fallback, ceiling),
@@ -186,6 +193,7 @@ type AttemptError = {
   model: string;
   attempt: number;
   code: string;
+  message?: string;
 };
 
 export type ProviderCatalogueEvidence =
@@ -1846,7 +1854,7 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
         const extracted = extractSingleJsonObject(content);
         if (!extracted.ok) {
           throw new ModelCallError(
-            extracted.message,
+            `[${extracted.code}] ${extracted.message}`,
             extracted.code === "EMPTY_RESPONSE"
               ? "EMPTY_RESPONSE"
               : "INVALID_JSON",
@@ -1956,6 +1964,7 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
           model: candidate.model,
           attempt,
           code: normalized.code,
+          message: normalized.message.slice(0, 160),
         });
         if (normalized.providerWide) disabledProviders.add(provider.id);
         if (
@@ -3607,22 +3616,22 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
     task: AiTask,
     error: ModelCallError,
   ) {
+    // Per-request output/latency failures (INVALID_JSON, OUTPUT_SCHEMA_INVALID,
+    // TIMEOUT, EMPTY_RESPONSE) must NOT place the sole primary model into a
+    // long cooldown, otherwise splittable batch retries and sibling workloads
+    // immediately abort with AI_GATEWAY_CAPACITY_COOLDOWN.
     const fallbackCooldown =
       error.code === "MODEL_NOT_AVAILABLE"
         ? 24 * 60 * 60_000
         : error.code === "MODEL_CAPABILITY"
           ? 24 * 60 * 60_000
-          : error.code === "INVALID_JSON" ||
-              error.code === "INVALID_PROVIDER_JSON"
-            ? 15 * 60_000
+          : error.code === "INVALID_PROVIDER_JSON"
+            ? 60_000
             : error.code === "RATE_LIMIT"
               ? 5 * 60_000
               : error.code === "AUTH" || error.code === "CREDITS"
                 ? 30 * 60_000
-                : error.code === "PROVIDER_ERROR" ||
-                    error.code === "NETWORK" ||
-                    error.code === "TIMEOUT" ||
-                    error.code === "EMPTY_RESPONSE"
+                : error.code === "PROVIDER_ERROR" || error.code === "NETWORK"
                   ? 60_000
                   : 0;
     const cooldownUntil =

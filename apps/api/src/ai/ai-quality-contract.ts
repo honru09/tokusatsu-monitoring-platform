@@ -124,10 +124,20 @@ export function extractSingleJsonObject(raw: string): JsonExtractionResult {
     return { ok: false, code: "EMPTY_RESPONSE", message: "模型返回为空" };
   }
 
-  // Strip a single outer markdown code fence if present.
+  // Strip a single outer markdown code fence if present, tolerating harmless
+  // trailing prose after the closing fence (while rejecting a second JSON block).
   let body = trimmed;
-  const fenceMatch = /^```(?:json)?\s*\r?\n?([\s\S]*?)\r?\n?\s*```$/i.exec(trimmed);
+  const fenceMatch =
+    /^```(?:json)?\s*\r?\n?([\s\S]*?)\r?\n?\s*```([\s\S]*)$/i.exec(trimmed);
   if (fenceMatch) {
+    const afterFence = fenceMatch[2]!.trim();
+    if (afterFence.includes("{") || afterFence.includes("}")) {
+      return {
+        ok: false,
+        code: "MULTIPLE_JSON_OBJECTS",
+        message: "输出包含多个 JSON 结构，拒绝歧义解析",
+      };
+    }
     body = fenceMatch[1]!.trim();
   } else if (/^```(?:json)?/i.test(trimmed)) {
     // Unclosed code fence -> truncated response!
