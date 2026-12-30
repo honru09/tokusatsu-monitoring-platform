@@ -15,6 +15,7 @@ import {
   AI_BRIEF_ALLOWED_PERIODS,
   MARKET_BRIEF_DB_PERIOD,
   MARKET_CONTENT_SEGMENTS,
+  applyConcurrencyCapBatchBoostToConfig,
   bucketMaxItemsForEnrichment,
   buildBatchSizeStaggerPattern,
   buildEnrichmentSystemPrompt,
@@ -29,6 +30,7 @@ import {
   estimateBatchExpectedOutputTokens,
   estimateBatchLlmDurationMs,
   estimateEnrichmentOutputWeight,
+  evaluateConcurrencyCapBatchBoost,
   evaluateFillerDispatchGate,
   evaluateSustainedThroughputGuard,
   fillerConfigFromEnv,
@@ -1571,6 +1573,8 @@ describe("AiFillerService", () => {
     vi.stubEnv("AI_FILLER_MAX_BATCHES_PER_CYCLE", "2");
     vi.stubEnv("AI_FILLER_BATCH_CONCURRENCY", "2");
     vi.stubEnv("BACKGROUND_AI_MAX_CONCURRENCY", "2");
+    // R16b: effBg=2 auto-boosts batch size; this test pins the legacy 2-item batch split.
+    vi.stubEnv("AI_FILLER_CONC_CAP_BATCH_BOOST_ENABLED", "false");
 
     // 6 items across different sources & risk tiers -> packed & strictly capped at maxBatches=2
     const items = [
@@ -4985,5 +4989,236 @@ describe("AiFillerService", () => {
       batchStaggerSizeDelta: 0,
       batchStaggerTargetJitterMs: 0,
     });
+  });
+
+  it("R16b: activates effBg=2 batch compensation safely inside 16384 output budget, auto-blocks on split/sr/p95/effBg3, surfaces observability in fillerStatus, and supports K19 env rollback", async () => {
+    const baseCfg = fillerConfigFromEnv({});
+    expect(baseCfg).toMatchObject({
+      concCapBatchBoostEnabled: true,
+      concCapBackfillBoostItems: 2,
+      concCapDeepBoostItems: 3,
+      concCapDupBoostGroups: 4,
+      concCapDescMaxChars: 1_350,
+    });
+
+    // 1. Active when effBg=2 with healthy splitRate/sr/p95
+    const activeDecision = evaluateConcurrencyCapBatchBoost({
+      cfg: baseCfg,
+      effectiveBgConcurrency: 2,
+      learnedConcurrencyCap: 2,
+      quotaState: "normal",
+      cooldownActive: false,
+      splitRate15m: 0.02,
+      requests15m: 20,
+      successRate: 0.998,
+      attemptsToday: 200,
+      upstreamP95Ms: 88_000,
+      latencySamples15m: 20,
+    });
+    expect(activeDecision.batchBoostActive).toBe(true);
+    expect(activeDecision.reason).toBe("learned_concurrency_cap_2");
+    expect(activeDecision.effectiveBatchSizes).toEqual({
+      backfill: 16,
+      deep_analysis: 19,
+      duplicate_detection: 16,
+      dupMaxItemsPerBatch: 64,
+    });
+    expect(activeDecision.appliedBoosts.descMaxChars).toBe(1_350);
+    expect(activeDecision.appliedBoosts.dupSnippetMaxChars).toBe(680);
+
+    // 2. Applied config stays strictly within 16,384 output token budget & preserves heavy/high-risk safety caps
+    const boostedCfg = applyConcurrencyCapBatchBoostToConfig(baseCfg, activeDecision);
+    expect(boostedCfg.batchBoostActive).toBe(true);
+    expect(boostedCfg.longBatchMax).toBe(8);
+    expect(boostedCfg.deepLongBatchMax).toBe(8);
+    expect(boostedCfg.highRiskBatchMax).toBe(10);
+    expect(boostedCfg.batchOutputWeightBudget).toBeLessThanOrEqual(13_800);
+    expect(
+      bucketMaxItemsForEnrichment({
+        mode: "backfill",
+        sizeBucket: "short",
+        riskTier: "normal",
+        effectiveBatchSize: boostedCfg.backfillBatchSize,
+        configuredBatchSize: boostedCfg.backfillBatchSize,
+        cfg: boostedCfg,
+      }),
+    ).toBe(16);
+    expect(
+      bucketMaxItemsForEnrichment({
+        mode: "deep_analysis",
+        sizeBucket: "short",
+        riskTier: "normal",
+        effectiveBatchSize: boostedCfg.deepAnalysisBatchSize,
+        configuredBatchSize: boostedCfg.deepAnalysisBatchSize,
+        cfg: boostedCfg,
+      }),
+    ).toBe(19);
+    expect(
+      bucketMaxItemsForEnrichment({
+        mode: "backfill",
+        sizeBucket: "long",
+        riskTier: "normal",
+        effectiveBatchSize: boostedCfg.backfillBatchSize,
+        configuredBatchSize: boostedCfg.backfillBatchSize,
+        cfg: boostedCfg,
+      }),
+    ).toBe(8);
+    const derivedBackfill = deriveEnrichmentBucketCapFromOutputBudget({
+      mode: "backfill",
+      sizeBucket: "short",
+      riskTier: "normal",
+      boostMode: true,
+    });
+    expect(derivedBackfill.usableOutputBudget + derivedBackfill.baseReasoningOverhead).toBeLessThan(16_384);
+
+    // 3. Auto-blocks cleanly on effBg=3, effBg=1, splitRate>=0.08, successRate<0.99, p95>125s, or degraded quota
+    expect(
+      evaluateConcurrencyCapBatchBoost({
+        cfg: baseCfg,
+        effectiveBgConcurrency: 3,
+        learnedConcurrencyCap: null,
+        quotaState: "normal",
+        cooldownActive: false,
+        splitRate15m: 0,
+        requests15m: 20,
+        successRate: 1,
+        attemptsToday: 200,
+        upstreamP95Ms: 70_000,
+        latencySamples15m: 20,
+      }),
+    ).toMatchObject({ batchBoostActive: false, blockedReason: "concurrency_3_active" });
+    expect(
+      evaluateConcurrencyCapBatchBoost({
+        cfg: baseCfg,
+        effectiveBgConcurrency: 2,
+        learnedConcurrencyCap: 2,
+        quotaState: "normal",
+        cooldownActive: false,
+        splitRate15m: 0.09,
+        requests15m: 15,
+        successRate: 0.998,
+        attemptsToday: 200,
+        upstreamP95Ms: 80_000,
+        latencySamples15m: 15,
+      }),
+    ).toMatchObject({ batchBoostActive: false, blockedReason: "split_rate_elevated" });
+    expect(
+      evaluateConcurrencyCapBatchBoost({
+        cfg: baseCfg,
+        effectiveBgConcurrency: 2,
+        learnedConcurrencyCap: 2,
+        quotaState: "normal",
+        cooldownActive: false,
+        splitRate15m: 0.01,
+        requests15m: 15,
+        successRate: 0.985,
+        attemptsToday: 200,
+        upstreamP95Ms: 80_000,
+        latencySamples15m: 15,
+      }),
+    ).toMatchObject({ batchBoostActive: false, blockedReason: "success_rate_below_99pct" });
+    expect(
+      evaluateConcurrencyCapBatchBoost({
+        cfg: baseCfg,
+        effectiveBgConcurrency: 2,
+        learnedConcurrencyCap: 2,
+        quotaState: "normal",
+        cooldownActive: false,
+        splitRate15m: 0.01,
+        requests15m: 15,
+        successRate: 0.998,
+        attemptsToday: 200,
+        upstreamP95Ms: 130_000,
+        latencySamples15m: 15,
+      }),
+    ).toMatchObject({ batchBoostActive: false, blockedReason: "long_tail_p95_elevated" });
+
+    // 4. fillerStatus surfaces learnedConcurrencyCap, capReason, capUntil, probeState, batchBoostActive
+    const prisma = {
+      item: { count: vi.fn().mockResolvedValue(100) },
+      aiBrief: { findMany: vi.fn().mockResolvedValue([]) },
+      aiUsageAudit: { aggregate: vi.fn().mockResolvedValue({ _sum: { totalTokens: 0 }, _count: { _all: 0 } }) },
+    };
+    const capUntilIso = "2026-12-31T06:00:00.000Z";
+    const gateway = {
+      tokenBucketSnapshot: vi.fn().mockReturnValue({ quotaState: "normal" }),
+      globalAdmission: {
+        applyOpsSwitches: vi.fn(),
+        effectiveLimits: vi.fn().mockReturnValue({
+          effectiveBgConcurrency: 2,
+          borrowedSlot: false,
+          borrowBlockedReason: "learned_concurrency_cap",
+          rateLimitRecovery: { stage: "normal", probeActive: false },
+          rampState: { enabled: true, active: false, targetBgConcurrency: 2, rampedBgConcurrency: 2, staggerMs: 10_000, reason: "none", nextSlotUnlockAtMs: null, nextSlotUnlockInMs: 0, lastStepAtMs: null },
+          concurrencyCap: {
+            enabled: true,
+            learnedConcurrencyCap: 2,
+            capReason: "rate_limit_429_at_peak_concurrency_3",
+            capUntil: capUntilIso,
+            capUntilMs: Date.parse(capUntilIso),
+            capRemainingMs: 5_000_000,
+            probeState: "capped",
+            cleanWindowMs: 1_800_000,
+            cleanElapsedMs: 400_000,
+            cleanRemainingMs: 1_400_000,
+            holdMs: 5_400_000,
+            maxHoldMs: 14_400_000,
+            failureEscalations: 1,
+            probeLeaseId: null,
+            probeStartedAt: null,
+            lastProbeAt: null,
+            lastProbeOutcome: null,
+          },
+        }),
+        slotUtilizationSnapshot: vi.fn().mockReturnValue(null),
+        burstMetricsSnapshot: vi.fn().mockReturnValue(null),
+        tpmPacingSnapshot: vi.fn().mockReturnValue({
+          enabled: false,
+          budgetPerMin: 50_000,
+          rollingTpm60s: 34_000,
+          peakTpm15m: 44_000,
+          headroomTokens60s: 16_000,
+        }),
+        localDiagnostics: vi.fn().mockReturnValue({ activeCount: 1, cooldownActive: false }),
+      },
+    };
+    const filler = new AiFillerService(
+      prisma as never,
+      gateway as never,
+      { execute: vi.fn() } as never,
+    );
+    const status = await filler.fillerStatus(new Date());
+    expect(status).toMatchObject({
+      learnedConcurrencyCap: 2,
+      capReason: "rate_limit_429_at_peak_concurrency_3",
+      capUntil: capUntilIso,
+      probeState: "capped",
+      batchBoostActive: true,
+      batchBoost: {
+        batchBoostActive: true,
+        reason: "learned_concurrency_cap_2",
+      },
+    });
+
+    // 5. K19 rollback via env disables batch compensation immediately
+    const rolledBack = fillerConfigFromEnv({
+      AI_FILLER_CONC_CAP_BATCH_BOOST_ENABLED: "false",
+    });
+    expect(rolledBack.concCapBatchBoostEnabled).toBe(false);
+    expect(
+      evaluateConcurrencyCapBatchBoost({
+        cfg: rolledBack,
+        effectiveBgConcurrency: 2,
+        learnedConcurrencyCap: 2,
+        quotaState: "normal",
+        cooldownActive: false,
+        splitRate15m: 0,
+        requests15m: 20,
+        successRate: 1,
+        attemptsToday: 200,
+        upstreamP95Ms: 70_000,
+        latencySamples15m: 20,
+      }),
+    ).toMatchObject({ batchBoostActive: false, blockedReason: "disabled" });
   });
 });

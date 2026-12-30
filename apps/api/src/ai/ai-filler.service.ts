@@ -189,6 +189,13 @@ export const DEFAULT_FILLER_SUSTAINED_MIN_TOK_PER_REQ = 13_000;
 export const DEFAULT_FILLER_SUSTAINED_DEGRADE_DURATION_MS = 30 * 60_000;
 export const DEFAULT_FILLER_BATCH_STAGGER_SIZE_DELTA = 2;
 export const DEFAULT_FILLER_BATCH_STAGGER_TARGET_JITTER_MS = 6_000;
+export const DEFAULT_FILLER_CONC_CAP_BACKFILL_BOOST_ITEMS = 2;
+export const DEFAULT_FILLER_CONC_CAP_DEEP_BOOST_ITEMS = 3;
+export const DEFAULT_FILLER_CONC_CAP_DUP_BOOST_GROUPS = 4;
+export const DEFAULT_FILLER_CONC_CAP_DESC_MAX_CHARS = 1_350;
+export const DEFAULT_FILLER_CONC_CAP_DUP_SNIPPET_MAX_CHARS = 680;
+export const DEFAULT_FILLER_CONC_CAP_MAX_SPLIT_RATE = 0.08;
+export const DEFAULT_FILLER_CONC_CAP_MAX_P95_MS = 125_000;
 export const DEFAULT_FILLER_EMPTY_RETRY_DELAY_MS = 300;
 export type FillerOutputRichness = "balanced" | "compact";
 export const DEFAULT_FILLER_OUTPUT_RICHNESS: FillerOutputRichness = "balanced";
@@ -482,7 +489,246 @@ export type FillerConfig = {
   batchStaggerEnabled: boolean;
   batchStaggerSizeDelta: number;
   batchStaggerTargetJitterMs: number;
+  // R16b effBg=2 batch compensation (higher safe batch/tokReq within 16384 output ceiling)
+  concCapBatchBoostEnabled: boolean;
+  concCapBackfillBoostItems: number;
+  concCapDeepBoostItems: number;
+  concCapDupBoostGroups: number;
+  concCapDescMaxChars: number;
+  // Runtime flag stamped on effectiveCfg when batch compensation is active
+  batchBoostActive?: boolean;
 };
+
+export type ConcurrencyCapBatchBoostDecision = {
+  enabled: boolean;
+  batchBoostActive: boolean;
+  reason: string | null;
+  blockedReason: string | null;
+  effectiveBgConcurrency: number;
+  learnedConcurrencyCap: number | null;
+  appliedBoosts: {
+    backfillItemsDelta: number;
+    deepItemsDelta: number;
+    dupGroupsDelta: number;
+    dupMaxItemsDelta: number;
+    descMaxChars: number;
+    dupSnippetMaxChars: number;
+    backfillPreSplitTargetDeltaMs: number;
+    backfillOutputTargetDeltaTokens: number;
+    outputWeightBudget: number;
+  };
+  effectiveBatchSizes: {
+    backfill: number;
+    deep_analysis: number;
+    duplicate_detection: number;
+    dupMaxItemsPerBatch: number;
+  };
+  safetyObserved: {
+    quotaState: GatewayQuotaState;
+    cooldownActive: boolean;
+    splitRate15m: number | null;
+    requests15m: number;
+    successRate: number | null;
+    upstreamP95Ms: number | null;
+  };
+};
+
+/**
+ * R16b: Pure evaluator for effBg=2 batch compensation.
+ * Automatically boosts backfill/deep/duplicate batch caps & public input
+ * richness (+20-30% tok/req) when running at effBg=2 (e.g. learnedConcurrencyCap=2)
+ * so 2-slot throughput holds 55-60M/day, while auto-blocking immediately if
+ * quota degrades, 429 cooldown is active, splitRate >= 0.08, successRate < 0.99,
+ * or upstream p95 > 125s.
+ */
+export function evaluateConcurrencyCapBatchBoost(params: {
+  cfg: FillerConfig;
+  effectiveBgConcurrency: number;
+  learnedConcurrencyCap: number | null;
+  quotaState: GatewayQuotaState;
+  cooldownActive: boolean;
+  splitRate15m: number | null;
+  requests15m: number;
+  successRate: number | null;
+  attemptsToday: number;
+  upstreamP95Ms: number | null;
+  latencySamples15m: number;
+}): ConcurrencyCapBatchBoostDecision {
+  const { cfg } = params;
+  const safetyObserved = {
+    quotaState: params.quotaState,
+    cooldownActive: params.cooldownActive,
+    splitRate15m: params.splitRate15m,
+    requests15m: params.requests15m,
+    successRate: params.successRate,
+    upstreamP95Ms: params.upstreamP95Ms,
+  };
+  const zeroBoosts = {
+    backfillItemsDelta: 0,
+    deepItemsDelta: 0,
+    dupGroupsDelta: 0,
+    dupMaxItemsDelta: 0,
+    descMaxChars: cfg.descMaxChars,
+    dupSnippetMaxChars: cfg.richInputContextEnabled ? 480 : 180,
+    backfillPreSplitTargetDeltaMs: 0,
+    backfillOutputTargetDeltaTokens: 0,
+    outputWeightBudget: cfg.batchOutputWeightBudget,
+  };
+  const baseBatchSizes = {
+    backfill: cfg.backfillBatchSize,
+    deep_analysis: cfg.deepAnalysisBatchSize,
+    duplicate_detection: cfg.duplicateGroupBatchSize,
+    dupMaxItemsPerBatch: cfg.dupMaxItemsPerBatch,
+  };
+  const inactive = (blockedReason: string | null): ConcurrencyCapBatchBoostDecision => ({
+    enabled: cfg.concCapBatchBoostEnabled,
+    batchBoostActive: false,
+    reason: null,
+    blockedReason,
+    effectiveBgConcurrency: params.effectiveBgConcurrency,
+    learnedConcurrencyCap: params.learnedConcurrencyCap,
+    appliedBoosts: zeroBoosts,
+    effectiveBatchSizes: baseBatchSizes,
+    safetyObserved,
+  });
+
+  if (!cfg.concCapBatchBoostEnabled) return inactive("disabled");
+  if (params.quotaState !== "normal") return inactive("quota_not_normal");
+  if (params.cooldownActive) return inactive("cooldown_active");
+  if (params.effectiveBgConcurrency >= 3) {
+    return inactive("concurrency_3_active");
+  }
+  if (params.effectiveBgConcurrency < 2) {
+    return inactive("concurrency_below_2");
+  }
+  if (
+    params.requests15m >= 5 &&
+    typeof params.splitRate15m === "number" &&
+    params.splitRate15m >= DEFAULT_FILLER_CONC_CAP_MAX_SPLIT_RATE
+  ) {
+    return inactive("split_rate_elevated");
+  }
+  if (
+    params.attemptsToday >= 10 &&
+    typeof params.successRate === "number" &&
+    params.successRate < 0.99
+  ) {
+    return inactive("success_rate_below_99pct");
+  }
+  if (
+    params.latencySamples15m >= 5 &&
+    typeof params.upstreamP95Ms === "number" &&
+    params.upstreamP95Ms > DEFAULT_FILLER_CONC_CAP_MAX_P95_MS
+  ) {
+    return inactive("long_tail_p95_elevated");
+  }
+
+  const nextBackfill = Math.min(
+    20,
+    cfg.backfillBatchSize + cfg.concCapBackfillBoostItems,
+  );
+  const nextDeep = Math.min(
+    20,
+    cfg.deepAnalysisBatchSize + cfg.concCapDeepBoostItems,
+  );
+  const nextDupGroups = Math.min(
+    20,
+    cfg.duplicateGroupBatchSize + cfg.concCapDupBoostGroups,
+  );
+  const nextDupMaxItems = Math.min(
+    72,
+    cfg.dupMaxItemsPerBatch + cfg.concCapDupBoostGroups * 4,
+  );
+  const nextDescMaxChars = Math.max(cfg.descMaxChars, cfg.concCapDescMaxChars);
+  const nextOutputWeightBudget = Math.min(
+    13_800,
+    Math.max(cfg.batchOutputWeightBudget, 13_600),
+  );
+  const backfillPreSplitTargetMax = Math.max(
+    cfg.backfillPreSplitTargetMs,
+    cfg.longTailPreSplitTargetMs - 3_000,
+  );
+  const nextBackfillPreSplitTargetMs = Math.min(
+    backfillPreSplitTargetMax,
+    cfg.backfillPreSplitTargetMs + 6_000,
+  );
+  const nextBackfillOutputTarget = Math.min(
+    9_200,
+    cfg.backfillPredictedOutputTokenTarget + 1_200,
+  );
+  const reason =
+    params.learnedConcurrencyCap !== null && params.learnedConcurrencyCap <= 2
+      ? "learned_concurrency_cap_2"
+      : "effective_bg_concurrency_2";
+
+  return {
+    enabled: true,
+    batchBoostActive: true,
+    reason,
+    blockedReason: null,
+    effectiveBgConcurrency: params.effectiveBgConcurrency,
+    learnedConcurrencyCap: params.learnedConcurrencyCap,
+    appliedBoosts: {
+      backfillItemsDelta: Math.max(0, nextBackfill - cfg.backfillBatchSize),
+      deepItemsDelta: Math.max(0, nextDeep - cfg.deepAnalysisBatchSize),
+      dupGroupsDelta: Math.max(0, nextDupGroups - cfg.duplicateGroupBatchSize),
+      dupMaxItemsDelta: Math.max(0, nextDupMaxItems - cfg.dupMaxItemsPerBatch),
+      descMaxChars: nextDescMaxChars,
+      dupSnippetMaxChars: cfg.richInputContextEnabled
+        ? DEFAULT_FILLER_CONC_CAP_DUP_SNIPPET_MAX_CHARS
+        : 180,
+      backfillPreSplitTargetDeltaMs: Math.max(
+        0,
+        nextBackfillPreSplitTargetMs - cfg.backfillPreSplitTargetMs,
+      ),
+      backfillOutputTargetDeltaTokens: Math.max(
+        0,
+        nextBackfillOutputTarget - cfg.backfillPredictedOutputTokenTarget,
+      ),
+      outputWeightBudget: nextOutputWeightBudget,
+    },
+    effectiveBatchSizes: {
+      backfill: nextBackfill,
+      deep_analysis: nextDeep,
+      duplicate_detection: nextDupGroups,
+      dupMaxItemsPerBatch: nextDupMaxItems,
+    },
+    safetyObserved,
+  };
+}
+
+export function applyConcurrencyCapBatchBoostToConfig(
+  cfg: FillerConfig,
+  decision: ConcurrencyCapBatchBoostDecision,
+): FillerConfig {
+  if (!decision.batchBoostActive) {
+    return cfg.batchBoostActive ? { ...cfg, batchBoostActive: false } : cfg;
+  }
+  const b = decision.appliedBoosts;
+  const mediumBackfillDelta = Math.min(2, b.backfillItemsDelta);
+  const mediumDeepDelta = Math.min(2, b.deepItemsDelta);
+  return {
+    ...cfg,
+    batchBoostActive: true,
+    backfillBatchSize: decision.effectiveBatchSizes.backfill,
+    shortBatchMax: Math.min(20, cfg.shortBatchMax + b.backfillItemsDelta),
+    mediumBatchMax: Math.min(16, cfg.mediumBatchMax + mediumBackfillDelta),
+    deepAnalysisBatchSize: decision.effectiveBatchSizes.deep_analysis,
+    deepShortBatchMax: Math.min(20, cfg.deepShortBatchMax + b.deepItemsDelta),
+    deepMediumBatchMax: Math.min(16, cfg.deepMediumBatchMax + mediumDeepDelta),
+    duplicateGroupBatchSize: decision.effectiveBatchSizes.duplicate_detection,
+    dupMaxItemsPerBatch: decision.effectiveBatchSizes.dupMaxItemsPerBatch,
+    descMaxChars: b.descMaxChars,
+    batchOutputWeightBudget: b.outputWeightBudget,
+    backfillPreSplitTargetMs:
+      cfg.backfillPreSplitTargetMs + b.backfillPreSplitTargetDeltaMs,
+    backfillPredictedOutputTokenTarget:
+      cfg.backfillPredictedOutputTokenTarget +
+      b.backfillOutputTargetDeltaTokens,
+    // Keep anti-resonance stagger alive ([0, -1]) without shaving -2 items on 2-slot mode.
+    batchStaggerSizeDelta: Math.min(cfg.batchStaggerSizeDelta, 1),
+  };
+}
 
 export type SustainedGuardDegradeReason =
   | "rate_below_threshold"
@@ -1208,22 +1454,33 @@ export function estimateEnrichmentOutputWeight(
   riskTier: "high" | "normal",
   richness: FillerOutputRichness = DEFAULT_FILLER_OUTPUT_RICHNESS,
   mode: "backfill" | "deep_analysis" = "backfill",
+  boostMode = false,
 ): number {
   const isDeep = mode === "deep_analysis";
-  // R15: Calibrated deep_analysis weights against production telemetry
+  // R15/R16b: Calibrated output token weights against production telemetry
   // (12-item deep batches finished in ~30.7s with ~4.2k output tokens vs
-  // 16,384 cap), allowing deep short=16 / medium=12 / long=8 safely while
-  // preserving conservative backfill weights (14 / 12 / 8).
+  // 16,384 cap). When effBg=2 batch compensation (`boostMode`) is active and
+  // all health gates pass (splitRate<0.08, sr>=0.99, p95<=125s), allow
+  // backfill short=16/medium=14 and deep short=19/medium=14 while keeping
+  // long/ultra_long conservative and staying strictly inside 16,384 output budget.
   const base =
     richness === "compact"
       ? bucket === "short"
         ? isDeep
-          ? 640
-          : 680
+          ? boostMode
+            ? 560
+            : 640
+          : boostMode
+            ? 620
+            : 680
         : bucket === "medium"
           ? isDeep
-            ? 820
-            : 840
+            ? boostMode
+              ? 740
+              : 820
+            : boostMode
+              ? 780
+              : 840
           : bucket === "long"
             ? isDeep
               ? 1_220
@@ -1233,12 +1490,20 @@ export function estimateEnrichmentOutputWeight(
               : 2_000
       : bucket === "short"
         ? isDeep
-          ? 760
-          : 880
+          ? boostMode
+            ? 660
+            : 760
+          : boostMode
+            ? 760
+            : 880
         : bucket === "medium"
           ? isDeep
-            ? 980
-            : 1_020
+            ? boostMode
+              ? 880
+              : 980
+            : boostMode
+              ? 900
+              : 1_020
           : bucket === "long"
             ? isDeep
               ? 1_480
@@ -1252,7 +1517,7 @@ export function estimateEnrichmentOutputWeight(
 }
 
 /**
- * R12/R15: Reverse-derives the maximum safe item count per (mode, sizeBucket, riskTier)
+ * R12/R15/R16b: Reverse-derives the maximum safe item count per (mode, sizeBucket, riskTier)
  * from the MegaSeek 16,384 output token ceiling (shared by DeepSeek reasoning +
  * structured JSON output). Calibrated separately for backfill vs deep_analysis so
  * short batches stay cleanly below 16,384 without artificial under-packing on deep.
@@ -1263,6 +1528,7 @@ export function deriveEnrichmentBucketCapFromOutputBudget(params: {
   riskTier: "high" | "normal";
   outputTokenBudget?: number;
   richness?: FillerOutputRichness;
+  boostMode?: boolean;
 }): {
   maxItems: number;
   usableOutputBudget: number;
@@ -1277,7 +1543,7 @@ export function deriveEnrichmentBucketCapFromOutputBudget(params: {
     ),
   );
   const safetyHeadroom = Math.ceil(budget * 0.1);
-  const baseReasoningOverhead = 2_400;
+  const baseReasoningOverhead = params.boostMode ? 2_000 : 2_400;
   const usableOutputBudget = Math.max(
     2_048,
     budget - safetyHeadroom - baseReasoningOverhead,
@@ -1287,6 +1553,7 @@ export function deriveEnrichmentBucketCapFromOutputBudget(params: {
     params.riskTier,
     params.richness ?? DEFAULT_FILLER_OUTPUT_RICHNESS,
     params.mode,
+    Boolean(params.boostMode),
   );
   const maxItems = Math.max(
     1,
@@ -1405,6 +1672,7 @@ export function bucketMaxItemsForEnrichment(params: {
         | "outputBudgetSizingEnabled"
         | "outputTokenBudget"
         | "outputRichness"
+        | "batchBoostActive"
       >
     >;
 }): number {
@@ -1472,6 +1740,7 @@ export function bucketMaxItemsForEnrichment(params: {
       riskTier,
       outputTokenBudget: cfg.outputTokenBudget,
       richness: cfg.outputRichness,
+      boostMode: Boolean(cfg.batchBoostActive),
     });
     resolved = Math.max(1, Math.min(resolved, derived.maxItems));
   }
@@ -1915,6 +2184,39 @@ export function fillerConfigFromEnv(
       DEFAULT_FILLER_BATCH_STAGGER_TARGET_JITTER_MS,
       0,
       20_000,
+    ),
+    concCapBatchBoostEnabled: envFlag(
+      env,
+      "AI_FILLER_CONC_CAP_BATCH_BOOST_ENABLED",
+      true,
+    ),
+    concCapBackfillBoostItems: envPositiveInt(
+      env,
+      "AI_FILLER_CONC_CAP_BACKFILL_BOOST_ITEMS",
+      DEFAULT_FILLER_CONC_CAP_BACKFILL_BOOST_ITEMS,
+      0,
+      4,
+    ),
+    concCapDeepBoostItems: envPositiveInt(
+      env,
+      "AI_FILLER_CONC_CAP_DEEP_BOOST_ITEMS",
+      DEFAULT_FILLER_CONC_CAP_DEEP_BOOST_ITEMS,
+      0,
+      4,
+    ),
+    concCapDupBoostGroups: envPositiveInt(
+      env,
+      "AI_FILLER_CONC_CAP_DUP_BOOST_GROUPS",
+      DEFAULT_FILLER_CONC_CAP_DUP_BOOST_GROUPS,
+      0,
+      6,
+    ),
+    concCapDescMaxChars: envPositiveInt(
+      env,
+      "AI_FILLER_CONC_CAP_DESC_MAX_CHARS",
+      DEFAULT_FILLER_CONC_CAP_DESC_MAX_CHARS,
+      900,
+      2_000,
     ),
   };
 }
@@ -3084,6 +3386,8 @@ type PrefetchedEnrichmentSnapshot = {
   priceHistories: Map<string, ItemPriceHistorySummary | null>;
   promptPayloads: EnrichmentPromptPayloadEntry[];
   reservedIds: string[];
+  descMaxChars: number;
+  batchBoostActive: boolean;
 };
 
 type PrefetchedDuplicateSnapshot = {
@@ -3301,6 +3605,10 @@ export class AiFillerService implements OnModuleInit {
   ): void {
     const admission = this.gateway.globalAdmission;
     if (!admission) return;
+    if (typeof admission.applyOpsSwitches === "function") {
+      admission.applyOpsSwitches(opsSwitches);
+      return;
+    }
     admission.setBackgroundMaxConcurrency?.(
       opsSwitches.backgroundMaxConcurrency,
     );
@@ -3324,6 +3632,16 @@ export class AiFillerService implements OnModuleInit {
     admission.setConcurrencyRampPolicy?.({
       enabled: opsSwitches.concurrencyRampEnabled,
       staggerMs: opsSwitches.concurrencyRampStaggerMs,
+    });
+    admission.setConcurrencyCapPolicy?.({
+      enabled: opsSwitches.concurrencyCapLearningEnabled,
+      holdMs: opsSwitches.concurrencyCapHoldMs,
+      maxHoldMs: opsSwitches.concurrencyCapMaxHoldMs,
+      cleanProbeMs: opsSwitches.concurrencyCapCleanProbeMs,
+    });
+    admission.setTpmPacingPolicy?.({
+      enabled: opsSwitches.tpmPacingEnabled,
+      budgetPerMin: opsSwitches.tpmPacingBudgetPerMin,
     });
   }
 
@@ -5015,6 +5333,36 @@ export class AiFillerService implements OnModuleInit {
     return evaluated.decision;
   }
 
+  private evaluateLiveConcurrencyCapBatchBoost(params: {
+    cfg: FillerConfig;
+    nowMs: number;
+    quotaState: GatewayQuotaState;
+    effectiveBgConcurrency: number;
+    learnedConcurrencyCap: number | null;
+    cooldownActive: boolean;
+    cycleTiming15m?: ReturnType<AiFillerService["buildCycleTiming15m"]>;
+  }): ConcurrencyCapBatchBoostDecision {
+    const cycleTiming =
+      params.cycleTiming15m ?? this.buildCycleTiming15m(params.nowMs, params.cfg);
+    const runStats = this.buildTodayRunStats(new Date(params.nowMs));
+    const attemptsToday =
+      runStats.todayRunStatsSummary.processed +
+      runStats.todayRunStatsSummary.failed;
+    return evaluateConcurrencyCapBatchBoost({
+      cfg: params.cfg,
+      effectiveBgConcurrency: params.effectiveBgConcurrency,
+      learnedConcurrencyCap: params.learnedConcurrencyCap,
+      quotaState: params.quotaState,
+      cooldownActive: params.cooldownActive,
+      splitRate15m: cycleTiming.splitRate15m,
+      requests15m: cycleTiming.requests15m,
+      successRate: runStats.todayRunStatsSummary.successRate,
+      attemptsToday,
+      upstreamP95Ms: cycleTiming.longTailLatency15m.upstreamLlmMs.p95,
+      latencySamples15m: cycleTiming.longTailLatency15m.upstreamLlmMs.count,
+    });
+  }
+
   private buildDispatchGateSnapshot(
     cfg: FillerConfig,
     nowMs: number,
@@ -5662,6 +6010,15 @@ export class AiFillerService implements OnModuleInit {
           NonNullable<AiGatewayService["globalAdmission"]>["effectiveLimits"]
         >["rampState"]
       | null = null;
+    let concurrencyCap:
+      | ReturnType<
+          NonNullable<AiGatewayService["globalAdmission"]>["effectiveLimits"]
+        >["concurrencyCap"]
+      | null = null;
+    let tpmPacing: ReturnType<
+      NonNullable<AiGatewayService["globalAdmission"]>["tpmPacingSnapshot"]
+    > | null = null;
+    let cooldownActive = false;
     let dispatchBurst15m: ReturnType<
       NonNullable<AiGatewayService["globalAdmission"]>["burstMetricsSnapshot"]
     > | null = null;
@@ -5683,6 +6040,8 @@ export class AiFillerService implements OnModuleInit {
       borrowBlockedReason = admissionLimits.borrowBlockedReason;
       rateLimitRecovery = admissionLimits.rateLimitRecovery ?? null;
       rampState = admissionLimits.rampState ?? null;
+      concurrencyCap = admissionLimits.concurrencyCap ?? null;
+      cooldownActive = rateLimitRecovery?.stage === "cooldown";
       if (
         typeof this.gateway.globalAdmission.slotUtilizationSnapshot ===
         "function"
@@ -5697,6 +6056,9 @@ export class AiFillerService implements OnModuleInit {
       ) {
         dispatchBurst15m =
           this.gateway.globalAdmission.burstMetricsSnapshot(nowMs);
+      }
+      if (typeof this.gateway.globalAdmission.tpmPacingSnapshot === "function") {
+        tpmPacing = this.gateway.globalAdmission.tpmPacingSnapshot(nowMs);
       }
     }
     const gatewayDeadlineBudget =
@@ -5751,6 +6113,15 @@ export class AiFillerService implements OnModuleInit {
       hasPendingWork,
       longWindow60m,
     });
+    const batchBoost = this.evaluateLiveConcurrencyCapBatchBoost({
+      cfg,
+      nowMs,
+      quotaState: currentQuotaStateForGate,
+      effectiveBgConcurrency,
+      learnedConcurrencyCap: concurrencyCap?.learnedConcurrencyCap ?? null,
+      cooldownActive,
+      cycleTiming15m,
+    });
     const fillerWarmupMs =
       this.firstDispatchAtMs > 0
         ? Math.max(0, this.firstDispatchAtMs - this.processStartedAtMs)
@@ -5794,6 +6165,14 @@ export class AiFillerService implements OnModuleInit {
       effectiveBgConcurrency,
       borrowedSlot,
       borrowBlockedReason,
+      learnedConcurrencyCap: concurrencyCap?.learnedConcurrencyCap ?? null,
+      capReason: concurrencyCap?.capReason ?? null,
+      capUntil: concurrencyCap?.capUntil ?? null,
+      probeState: concurrencyCap?.probeState ?? "inactive",
+      concurrencyCap,
+      tpmPacing,
+      batchBoostActive: batchBoost.batchBoostActive,
+      batchBoost,
       rateLimitRecovery,
       rampState,
       dispatchBurst15m,
@@ -6196,17 +6575,29 @@ export class AiFillerService implements OnModuleInit {
       };
     }
 
-    // R15: Evaluate 60m sustained throughput guard. Only when sustained below
-    // threshold >=30m AND all safety checks pass (normal quota, 0 recent 429s,
-    // splitRate < 0.08, successRate >= 0.99), apply bounded pre-split & deep
-    // batch boost without touching RPM ceilings or egress guards.
+    // R15/R16b: Evaluate 60m sustained throughput guard + effBg=2 batch compensation.
+    const cycleEvalNowMs = currentNow().getTime();
     const sustainedGuard = this.evaluateLiveSustainedGuard({
       cfg,
-      nowMs: currentNow().getTime(),
+      nowMs: cycleEvalNowMs,
       quotaState,
       hasPendingWork: true,
     });
-    const effectiveCfg: FillerConfig = sustainedGuard.boostActive
+    const liveLimitsForBoost =
+      typeof this.gateway.globalAdmission?.effectiveLimits === "function"
+        ? this.gateway.globalAdmission.effectiveLimits(quotaState, cycleEvalNowMs)
+        : null;
+    const batchBoost = this.evaluateLiveConcurrencyCapBatchBoost({
+      cfg,
+      nowMs: cycleEvalNowMs,
+      quotaState,
+      effectiveBgConcurrency: entryDispatchGate.liveEffectiveBg,
+      learnedConcurrencyCap:
+        liveLimitsForBoost?.concurrencyCap?.learnedConcurrencyCap ?? null,
+      // Reaching here means the entry gate passed, i.e. no admission cooldown deferral.
+      cooldownActive: entryDispatchGate.reason === "cooldown_active",
+    });
+    const sustainedCfg: FillerConfig = sustainedGuard.boostActive
       ? {
           ...cfg,
           backfillPreSplitTargetMs: Math.min(
@@ -6232,6 +6623,10 @@ export class AiFillerService implements OnModuleInit {
           ),
         }
       : cfg;
+    const effectiveCfg: FillerConfig = applyConcurrencyCapBatchBoostToConfig(
+      sustainedCfg,
+      batchBoost,
+    );
 
     const effectiveBatchConcurrency = Math.max(
       1,
@@ -6707,7 +7102,7 @@ export class AiFillerService implements OnModuleInit {
         : null;
       const redactedDesc = redactPublicListingText(prunedDescription?.text);
       const redactedCondition = redactPublicListingText(
-        item.conditionRaw?.slice(0, 140),
+        item.conditionRaw?.slice(0, cfg.batchBoostActive ? 200 : 140),
       );
       const knownCls: Record<string, unknown> = {};
       if (item.categoryIp !== CategoryIp.unknown)
@@ -6745,9 +7140,14 @@ export class AiFillerService implements OnModuleInit {
               ...structured.functionality.evidence,
               ...structured.shipping.evidence,
             ]
-              .map((snippet) => redactPublicListingText(snippet)?.slice(0, 72))
+              .map((snippet) =>
+                redactPublicListingText(snippet)?.slice(
+                  0,
+                  cfg.batchBoostActive ? 100 : 72,
+                ),
+              )
               .filter((snippet): snippet is string => Boolean(snippet))
-              .slice(0, 6)
+              .slice(0, cfg.batchBoostActive ? 10 : 6)
           : [];
 
       const compactFacts = structured
@@ -7237,6 +7637,8 @@ export class AiFillerService implements OnModuleInit {
             priceHistories: fetched.priceHistories,
             promptPayloads,
             reservedIds,
+            descMaxChars: cfg.descMaxChars,
+            batchBoostActive: Boolean(cfg.batchBoostActive),
           });
           if (this.startupPrefetchTriggered && this.startupPrefetchReadyAtMs === 0) {
             this.startupPrefetchReadyAtMs = completedAt.getTime();
@@ -7492,10 +7894,25 @@ export class AiFillerService implements OnModuleInit {
     let priceHistories: Map<string, ItemPriceHistorySummary | null>;
     if (prefetched) {
       prefetchHit = true;
-      preassembledPayloads = prefetched.promptPayloads.slice(0, fetchLimit);
-      items = preassembledPayloads.map((entry) => entry.item);
       peerContexts = prefetched.peerContexts;
       priceHistories = prefetched.priceHistories;
+      const slicedRows = prefetched.rows.slice(0, fetchLimit);
+      if (
+        prefetched.descMaxChars !== cfg.descMaxChars ||
+        prefetched.batchBoostActive !== Boolean(cfg.batchBoostActive)
+      ) {
+        items = slicedRows;
+        preassembledPayloads = this.buildEnrichmentPromptPayloads(
+          slicedRows,
+          peerContexts,
+          priceHistories,
+          cfg,
+          now,
+        );
+      } else {
+        preassembledPayloads = prefetched.promptPayloads.slice(0, fetchLimit);
+        items = preassembledPayloads.map((entry) => entry.item);
+      }
     } else {
       const fetched = await this.fetchEnrichmentCandidates(
         mode,
@@ -7683,6 +8100,7 @@ export class AiFillerService implements OnModuleInit {
                   group.riskTier,
                   cfg.outputRichness,
                   mode,
+                  Boolean(cfg.batchBoostActive),
                 )
               : Math.ceil(
                   (cfg.outputRichness === "compact"
@@ -7715,6 +8133,7 @@ export class AiFillerService implements OnModuleInit {
                     riskTier: group.riskTier,
                     outputTokenBudget: cfg.outputTokenBudget,
                     richness: cfg.outputRichness,
+                    boostMode: Boolean(cfg.batchBoostActive),
                   }).usableOutputBudget,
                 )
               : cfg.batchOutputWeightBudget;
@@ -9107,7 +9526,11 @@ export class AiFillerService implements OnModuleInit {
         configuredDupBatchSize,
         now.getTime(),
       );
-      const dupSnippetCap = cfg.richInputContextEnabled ? 480 : 180;
+      const dupSnippetCap = cfg.richInputContextEnabled
+        ? cfg.batchBoostActive
+          ? DEFAULT_FILLER_CONC_CAP_DUP_SNIPPET_MAX_CHARS
+          : 480
+        : 180;
       const extractionCfgForDup = cfg.richInputContextEnabled
         ? productExtractionConfigFromEnv()
         : null;

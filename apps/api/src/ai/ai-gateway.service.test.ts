@@ -183,6 +183,12 @@ function clearProviderEnvironment() {
     "AI_DISPATCH_MIN_SPACING_MS",
     "AI_CONCURRENCY_RAMP_ENABLED",
     "AI_CONCURRENCY_RAMP_STAGGER_MS",
+    "AI_CONCURRENCY_CAP_LEARNING_ENABLED",
+    "AI_CONCURRENCY_CAP_HOLD_MS",
+    "AI_CONCURRENCY_CAP_MAX_HOLD_MS",
+    "AI_CONCURRENCY_CAP_CLEAN_PROBE_MS",
+    "AI_TPM_PACING_ENABLED",
+    "AI_TPM_PACING_BUDGET_PER_MIN",
   ])
     delete process.env[name];
 }
@@ -2038,6 +2044,67 @@ describe("AI task timeout budgets", () => {
       });
       expect(status.dispatchBurst15m.pacingWaitMs15m).toBeGreaterThanOrEqual(4_400);
       expect(status.dispatchBurst15m.minDispatchGapMs15m).toBeGreaterThanOrEqual(0);
+    }
+  });
+
+  it("R16b: resourceStatus surfaces learnedConcurrencyCap, capReason, capUntil, probeState, concurrencyCap & tpmPacing, and tracks settled token usage", async () => {
+    vi.useFakeTimers();
+    const startMs = Date.UTC(2026, 11, 31, 11, 0, 0);
+    vi.setSystemTime(startMs);
+    // Hermetic: earlier tests in this file may leave concurrency/ramp env behind.
+    clearProviderEnvironment();
+    process.env.MEGASEEK_API_KEY = "ms-r16b-key";
+    process.env.AI_CONCURRENCY_RAMP_ENABLED = "false";
+    process.env.AI_PROVIDER_ORDER = "megaseek";
+
+    const prisma = prismaMock();
+    const gateway = new AiGatewayService(prisma as never);
+    // Simulate 3 concurrent background leases followed by 429 at peakConcurrency=3
+    vi.advanceTimersByTime(15_000);
+    const l1 = await gateway.globalAdmission.tryAcquire({
+      priority: "background",
+      estimatedTokens: 15_000,
+    });
+    vi.advanceTimersByTime(4_600);
+    const l2 = await gateway.globalAdmission.tryAcquire({
+      priority: "background",
+      estimatedTokens: 15_000,
+    });
+    vi.advanceTimersByTime(10_000);
+    const l3 = await gateway.globalAdmission.tryAcquire({
+      priority: "background",
+      estimatedTokens: 15_000,
+    });
+    expect(l1.granted && l2.granted && l3.granted).toBe(true);
+    await gateway.globalAdmission.recordRateLimitBackoff({
+      cooldownUntilMs: Date.now() + 60_000,
+      throttleMultiplier: 0.8,
+      dropBackgroundSlot: true,
+    });
+    if (l1.granted) await l1.lease.release();
+    if (l2.granted) await l2.lease.release();
+    if (l3.granted) await l3.lease.release();
+
+    const status = await gateway.resourceStatus();
+    expect(status.provider).toBe("megaseek");
+    if (status.provider === "megaseek") {
+      expect(status.learnedConcurrencyCap).toBe(2);
+      expect(status.capReason).toBe("rate_limit_429_at_peak_concurrency_3");
+      expect(status.capUntil).toBeTruthy();
+      expect(status.probeState).toBe("capped");
+      expect(status.concurrencyCap).toMatchObject({
+        enabled: true,
+        learnedConcurrencyCap: 2,
+        probeState: "capped",
+      });
+      expect(status.tpmPacing).toMatchObject({
+        enabled: false,
+        budgetPerMin: 50_000,
+      });
+      expect(status.tpmPacing.rollingTpm60s).toBeGreaterThanOrEqual(45_000);
+      expect(status.switches.concurrencyCapLearningEnabled).toBe(true);
+      expect(status.switches.concurrencyCapHoldMs).toBe(5_400_000);
+      expect(status.switches.concurrencyCapCleanProbeMs).toBe(1_800_000);
     }
   });
 });

@@ -81,13 +81,52 @@ export class AiController {
       });
       return {
         ...status,
+        learnedConcurrencyCap:
+          "learnedConcurrencyCap" in status
+            ? status.learnedConcurrencyCap
+            : (filler.learnedConcurrencyCap ?? null),
+        capReason:
+          "capReason" in status
+            ? status.capReason
+            : (filler.capReason ?? null),
+        capUntil:
+          "capUntil" in status
+            ? status.capUntil
+            : (filler.capUntil ?? null),
+        probeState:
+          "probeState" in status
+            ? status.probeState
+            : (filler.probeState ?? "inactive"),
+        batchBoostActive: filler.batchBoostActive ?? false,
+        batchBoost: filler.batchBoost ?? null,
         filler,
         sprintForecast: enriched.sprintForecast ?? status.sprintForecast,
         sprintGate: enriched.sprintGate ?? status.sprintGate,
         dashboards: enriched.dashboards ?? status.dashboards,
       };
     }
-    return { ...status, filler };
+    return {
+      ...status,
+      learnedConcurrencyCap:
+        "learnedConcurrencyCap" in status
+          ? status.learnedConcurrencyCap
+          : (filler.learnedConcurrencyCap ?? null),
+      capReason:
+        "capReason" in status
+          ? status.capReason
+          : (filler.capReason ?? null),
+      capUntil:
+        "capUntil" in status
+          ? status.capUntil
+          : (filler.capUntil ?? null),
+      probeState:
+        "probeState" in status
+          ? status.probeState
+          : (filler.probeState ?? "inactive"),
+      batchBoostActive: filler.batchBoostActive ?? false,
+      batchBoost: filler.batchBoost ?? null,
+      filler,
+    };
   }
 
   @Get("dashboards")
@@ -141,6 +180,32 @@ export class AiController {
         "borrowBlockedReason" in resources
           ? resources.borrowBlockedReason
           : (filler?.borrowBlockedReason ?? null),
+      learnedConcurrencyCap:
+        "learnedConcurrencyCap" in resources
+          ? resources.learnedConcurrencyCap
+          : (filler?.learnedConcurrencyCap ?? null),
+      capReason:
+        "capReason" in resources
+          ? resources.capReason
+          : (filler?.capReason ?? null),
+      capUntil:
+        "capUntil" in resources
+          ? resources.capUntil
+          : (filler?.capUntil ?? null),
+      probeState:
+        "probeState" in resources
+          ? resources.probeState
+          : (filler?.probeState ?? "inactive"),
+      concurrencyCap:
+        "concurrencyCap" in resources
+          ? resources.concurrencyCap
+          : (filler?.concurrencyCap ?? null),
+      tpmPacing:
+        "tpmPacing" in resources
+          ? resources.tpmPacing
+          : (filler?.tpmPacing ?? null),
+      batchBoostActive: filler?.batchBoostActive ?? false,
+      batchBoost: filler?.batchBoost ?? null,
       rateLimitRecovery:
         "rateLimitRecovery" in resources
           ? resources.rateLimitRecovery
