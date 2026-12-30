@@ -141,6 +141,9 @@ export type TpmPacingSnapshot = {
   tpmBudgetAdjustCount: number;
   tpmBudgetLastAdjustAt: string | null;
   tpmBudgetProbeState: "inactive" | "holding" | "probing_up" | "at_ceiling";
+  // R22 persistence observability
+  tpmBudgetNextProbeAt: string | null;
+  learnedTpmTriggeredAtRestored: boolean;
 };
 
 export type RateLimit429BurstSnapshot = {
@@ -711,6 +714,7 @@ export class GlobalAiAdmissionController {
   private tpmBudgetProbeUpEnabled = true;
   private learnedTpmAdjustCount = 0;
   private learnedTpmLastAdjustAtMs = 0;
+  private learnedTpmTriggeredAtRestored = false;
   private learnedCapFailures = 0;
   private learnedCapProbeLeaseId: string | null = null;
   private learnedCapProbeStartedAtMs = 0;
@@ -954,8 +958,14 @@ export class GlobalAiAdmissionController {
 
   // R19: learned cap survives api/worker restarts via Redis (TTL = cap hold).
   private async persistLearnedCap(): Promise<void> {
-    if (!this.redis || this.learnedConcurrencyCap === null) return;
-    const ttlMs = Math.max(1, this.learnedCapUntilMs - this.now());
+    if (!this.redis) return;
+    if (this.learnedConcurrencyCap === null && this.learnedTpmBudgetPerMin === null) return;
+    // R22: TPM learning state must outlive the concurrency cap so a deploy
+    // after cap expiry does not reset the probe-up clean-window anchor.
+    const ttlMs = Math.max(
+      24 * 60 * 60_000,
+      this.learnedCapUntilMs - this.now(),
+    );
     try {
       await this.redis.eval(
         "return redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])",
@@ -967,6 +977,10 @@ export class GlobalAiAdmissionController {
           untilMs: this.learnedCapUntilMs,
           failures: this.learnedCapFailures,
           tpmBudgetPerMin: this.learnedTpmBudgetPerMin,
+          tpmTriggeredAtMs: this.learnedTpmTriggeredAtMs || null,
+          tpmLastAdjustAtMs: this.learnedTpmLastAdjustAtMs || null,
+          tpmAdjustCount: this.learnedTpmAdjustCount,
+          lastRateLimitAtMs: this.lastRateLimitAtMs || null,
         }),
         ttlMs,
       );
@@ -987,11 +1001,13 @@ export class GlobalAiAdmissionController {
       this.capRestoreAttempted = true;
       if (typeof raw !== "string" || !raw) return;
       const parsed = JSON.parse(raw) as Record<string, unknown>;
+      const nowMs = this.now();
       const untilMs = Number(parsed.untilMs);
       const cap = Number(parsed.cap);
-      if (!Number.isFinite(untilMs) || untilMs <= this.now()) return;
-      if (!Number.isFinite(cap) || cap < 1 || cap > 2) return;
-      if (this.learnedConcurrencyCap === null) {
+      const capValid =
+        Number.isFinite(untilMs) && untilMs > nowMs &&
+        Number.isFinite(cap) && cap >= 1 && cap <= 2;
+      if (capValid && this.learnedConcurrencyCap === null) {
         this.learnedConcurrencyCap = cap;
         this.learnedCapReason =
           parsed.reason === "probe_429_at_concurrency_3"
@@ -999,15 +1015,48 @@ export class GlobalAiAdmissionController {
             : "rate_limit_429_at_peak_concurrency_3";
         this.learnedCapUntilMs = untilMs;
         this.learnedCapFailures = Math.min(3, Math.max(1, Number(parsed.failures) || 1));
-        this.learnedCapCleanWindowAnchorMs = this.now();
-        this.capRestoredAtMs = this.now();
+        this.learnedCapCleanWindowAnchorMs = nowMs;
+        this.capRestoredAtMs = nowMs;
         this.restoredCapValue = cap;
         this.capPersisted = true;
       }
+      // R22: restore TPM learning state independently of cap expiry, with
+      // its original triggeredAt anchor (no 30m probe delay after deploys).
       const tpm = Number(parsed.tpmBudgetPerMin);
       if (Number.isFinite(tpm) && tpm >= 40_000 && tpm <= 90_000) {
         this.learnedTpmBudgetPerMin = tpm;
-        if (this.learnedTpmTriggeredAtMs === 0) this.learnedTpmTriggeredAtMs = this.now();
+        const validTs = (v: unknown): number => {
+          const n = Number(v);
+          return Number.isFinite(n) && n > 0 && n <= nowMs + 60_000 &&
+            nowMs - n <= 7 * 24 * 60 * 60_000
+            ? n
+            : 0;
+        };
+        const triggeredAt = validTs(parsed.tpmTriggeredAtMs);
+        if (triggeredAt > 0) {
+          if (this.learnedTpmTriggeredAtMs === 0) {
+            this.learnedTpmTriggeredAtMs = triggeredAt;
+            this.learnedTpmTriggeredAtRestored = true;
+          }
+        } else if (this.learnedTpmTriggeredAtMs === 0) {
+          // Legacy payload: anchor at restore once, then upgrade-persist so
+          // the next restart preserves it.
+          this.learnedTpmTriggeredAtMs = nowMs;
+          void this.persistLearnedCap();
+        }
+        const lastAdjustAt = validTs(parsed.tpmLastAdjustAtMs);
+        if (lastAdjustAt > this.learnedTpmLastAdjustAtMs) {
+          this.learnedTpmLastAdjustAtMs = lastAdjustAt;
+        }
+        const adjustCount = Number(parsed.tpmAdjustCount);
+        if (Number.isFinite(adjustCount) && adjustCount > this.learnedTpmAdjustCount) {
+          this.learnedTpmAdjustCount = Math.min(10_000, Math.floor(adjustCount));
+        }
+        const last429At = validTs(parsed.lastRateLimitAtMs);
+        if (last429At > this.lastRateLimitAtMs) {
+          this.lastRateLimitAtMs = last429At;
+        }
+        if (capValid) this.capPersisted = true;
       }
     } catch { /* corrupted/unavailable: memory state stands */ }
   }
@@ -1467,6 +1516,19 @@ export class GlobalAiAdmissionController {
         this.learnedTpmLastAdjustAtMs > 0
           ? new Date(this.learnedTpmLastAdjustAtMs).toISOString()
           : null,
+      tpmBudgetNextProbeAt: (() => {
+        if (this.learnedTpmBudgetPerMin === null || !this.tpmBudgetProbeUpEnabled) return null;
+        const ceiling = Math.max(this.tpmPacingBudgetPerMin, this.learnedTpmBudgetPerMin);
+        if (this.learnedTpmBudgetPerMin >= ceiling) return null;
+        const cleanMs = 30 * 60_000;
+        const anchor = Math.max(
+          this.learnedTpmTriggeredAtMs,
+          this.learnedTpmLastAdjustAtMs,
+          this.lastRateLimitAtMs,
+        );
+        return anchor > 0 ? new Date(anchor + cleanMs).toISOString() : null;
+      })(),
+      learnedTpmTriggeredAtRestored: this.learnedTpmTriggeredAtRestored,
       tpmBudgetProbeState:
         this.learnedTpmBudgetPerMin === null
           ? "inactive"
