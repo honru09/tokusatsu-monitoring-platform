@@ -169,7 +169,7 @@ export const DEFAULT_FILLER_HIGH_RISK_BATCH_MAX = 10;
 export const DEFAULT_FILLER_DEEP_HIGH_RISK_BATCH_MAX = 10;
 export const DEFAULT_FILLER_OUTPUT_TOKEN_BUDGET = MEGASEEK_MAX_OUTPUT_TOKENS;
 export const DEFAULT_FILLER_BATCH_OUTPUT_WEIGHT_BUDGET = 12_800;
-export const DEFAULT_FILLER_DESC_MAX_CHARS = 900;
+export const DEFAULT_FILLER_DESC_MAX_CHARS = 1_200; // R17 input uplift (env AI_FILLER_DESC_MAX_CHARS rollback)
 export const DEFAULT_FILLER_DUP_MAX_ITEMS_PER_BATCH = 48;
 export const DEFAULT_FILLER_TIMEOUT_SHORT_MS = 120_000;
 export const DEFAULT_FILLER_TIMEOUT_MEDIUM_MS = 150_000;
@@ -7102,7 +7102,7 @@ export class AiFillerService implements OnModuleInit {
         : null;
       const redactedDesc = redactPublicListingText(prunedDescription?.text);
       const redactedCondition = redactPublicListingText(
-        item.conditionRaw?.slice(0, cfg.batchBoostActive ? 200 : 140),
+        item.conditionRaw?.slice(0, cfg.batchBoostActive ? 220 : 180),
       );
       const knownCls: Record<string, unknown> = {};
       if (item.categoryIp !== CategoryIp.unknown)
@@ -7143,11 +7143,11 @@ export class AiFillerService implements OnModuleInit {
               .map((snippet) =>
                 redactPublicListingText(snippet)?.slice(
                   0,
-                  cfg.batchBoostActive ? 100 : 72,
+                  cfg.batchBoostActive ? 110 : 90,
                 ),
               )
               .filter((snippet): snippet is string => Boolean(snippet))
-              .slice(0, cfg.batchBoostActive ? 10 : 6)
+              .slice(0, cfg.batchBoostActive ? 10 : 8)
           : [];
 
       const compactFacts = structured

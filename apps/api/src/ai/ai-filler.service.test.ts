@@ -2658,7 +2658,7 @@ describe("AiFillerService", () => {
       highRiskBatchMax: 10,
       deepHighRiskBatchMax: 10,
       batchOutputWeightBudget: 12_800,
-      descMaxChars: 900,
+      descMaxChars: 1200,
       dupMaxItemsPerBatch: 48,
       timeoutShortMs: 120_000,
       timeoutMediumMs: 150_000,
