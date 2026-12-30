@@ -113,6 +113,7 @@ export type LearnedConcurrencyCapSnapshot = {
   capUntilMs: number | null;
   capPersisted?: boolean;
   capRestoredAt?: string | null;
+  restoredCap?: number | null;
   capRemainingMs: number;
   probeState: LearnedConcurrencyCapProbeState;
   cleanWindowMs: number;
@@ -129,6 +130,8 @@ export type LearnedConcurrencyCapSnapshot = {
 
 export type TpmPacingSnapshot = {
   enabled: boolean;
+  learnedTpmBudgetPerMin: number | null;
+  learnedTpmTriggeredAt: string | null;
   budgetPerMin: number;
   rollingTpm60s: number;
   peakTpm15m: number;
@@ -695,6 +698,8 @@ export class GlobalAiAdmissionController {
   private learnedCapCleanWindowAnchorMs = 0;
   private capPersisted = false;
   private capRestoredAtMs = 0;
+  private restoredCapValue: number | null = null;
+  private learnedTpmTriggeredAtMs = 0;
   private capRestoreAttempted = false;
   private learnedTpmBudgetPerMin: number | null = null;
   private learnedCapFailures = 0;
@@ -984,11 +989,13 @@ export class GlobalAiAdmissionController {
         this.learnedCapFailures = Math.min(3, Math.max(1, Number(parsed.failures) || 1));
         this.learnedCapCleanWindowAnchorMs = this.now();
         this.capRestoredAtMs = this.now();
+        this.restoredCapValue = cap;
         this.capPersisted = true;
       }
       const tpm = Number(parsed.tpmBudgetPerMin);
       if (Number.isFinite(tpm) && tpm >= 40_000 && tpm <= 90_000) {
         this.learnedTpmBudgetPerMin = tpm;
+        if (this.learnedTpmTriggeredAtMs === 0) this.learnedTpmTriggeredAtMs = this.now();
       }
     } catch { /* corrupted/unavailable: memory state stands */ }
   }
@@ -1397,7 +1404,13 @@ export class GlobalAiAdmissionController {
       this.computePeakTpmInWindow(windowStart, nowMs),
     );
     return {
-      enabled: this.tpmPacingEnabled,
+      // R20: learned budget activates pacing even when env switch is off.
+      enabled: this.tpmPacingEnabled || this.learnedTpmBudgetPerMin !== null,
+      learnedTpmBudgetPerMin: this.learnedTpmBudgetPerMin,
+      learnedTpmTriggeredAt:
+        this.learnedTpmTriggeredAtMs > 0
+          ? new Date(this.learnedTpmTriggeredAtMs).toISOString()
+          : null,
       budgetPerMin: this.learnedTpmBudgetPerMin ?? this.tpmPacingBudgetPerMin,
       rollingTpm60s,
       peakTpm15m,
@@ -2268,6 +2281,7 @@ export class GlobalAiAdmissionController {
             this.learnedTpmBudgetPerMin === null
               ? learned
               : Math.min(this.learnedTpmBudgetPerMin, learned);
+          this.learnedTpmTriggeredAtMs = nowMs;
         }
         void this.persistLearnedCap();
         this.learnedCapProbeStartedAtMs = 0;
@@ -2658,6 +2672,7 @@ export class GlobalAiAdmissionController {
       capRemainingMs,
       capPersisted: this.capPersisted,
       capRestoredAt: this.capRestoredAtMs > 0 ? new Date(this.capRestoredAtMs).toISOString() : null,
+      restoredCap: this.restoredCapValue,
       probeState: learnedCapProbeState,
       cleanWindowMs: this.concurrencyCapCleanProbeMs,
       cleanElapsedMs,
@@ -2843,8 +2858,11 @@ export class GlobalAiAdmissionController {
     }
 
     // R16b optional TPM budget gate (default OFF; realtime bypasses)
+    const tpmGateActive =
+      (this.tpmPacingEnabled || this.learnedTpmBudgetPerMin !== null) &&
+      params.priority !== "realtime";
     const tpmWaitMs =
-      this.tpmPacingEnabled && params.priority !== "realtime"
+      tpmGateActive
         ? this.tpmPacingWaitMs(callNowMs, estimatedTokens ?? 13_500)
         : 0;
     if (tpmWaitMs > 0) {
@@ -2858,11 +2876,11 @@ export class GlobalAiAdmissionController {
       };
     }
     const tpmSmoothSpacingMs =
-      this.tpmPacingEnabled && params.priority !== "realtime"
+      tpmGateActive
         ? Math.min(
             30_000,
             Math.round(
-              ((estimatedTokens ?? 13_500) / this.tpmPacingBudgetPerMin) *
+              ((estimatedTokens ?? 13_500) / (this.learnedTpmBudgetPerMin ?? this.tpmPacingBudgetPerMin)) *
                 60_000,
             ),
           )
