@@ -35,6 +35,8 @@ export type MarketGuideViewProps = {
   onRetract?: (id: string) => void;
 };
 
+export type MarketGuideViewModel = NonNullable<MarketGuideViewProps["guide"]>;
+
 export function MarketGuideView({
   guide,
   isAuthenticated,
