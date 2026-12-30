@@ -1,9 +1,10 @@
 "use client";
 
 import React from "react";
+import styles from "./governance-panels.module.css";
 
 // Design Read: Operational dual-board AI resource dashboard for two partners,
-// restrained tabular telemetry style, dial ENERGY 1 / RHYTHM 2 / MOTION 1.
+// aligned with DESIGN.md rounded cards, dark numeric bricks, and tabular telemetry.
 
 export type AiResourceDashboardData = {
   provider: string;
@@ -84,15 +85,14 @@ export function AiResourceDashboard({
       <section
         aria-label="AI 资源与双看板"
         data-testid="ai-resource-dashboard-loading"
-        style={{
-          padding: "16px",
-          borderRadius: "12px",
-          border: "1px solid rgba(20, 23, 26, 0.12)",
-          background: "#ffffff",
-          color: "#1f2933",
-        }}
+        className={styles.panel}
       >
-        正在同步 AI 额度账、槽秒预测与双看板数据…
+        <div className={styles.emptyCard}>
+          <p className={styles.emptyTitle}>正在同步双看板数据…</p>
+          <p className={styles.emptyBody}>
+            正在向后端读取 AI 额度账、槽秒预测与业务产出快照，请稍候片刻。
+          </p>
+        </div>
       </section>
     );
   }
@@ -103,32 +103,21 @@ export function AiResourceDashboard({
         role="alert"
         aria-label="AI 资源与双看板错误"
         data-testid="ai-resource-dashboard-error"
-        style={{
-          padding: "16px",
-          borderRadius: "12px",
-          border: "1px solid #fecaca",
-          background: "#fef2f2",
-          color: "#991b1b",
-        }}
+        className={styles.panel}
       >
-        <div>资源看板加载失败: {error}</div>
+        <div className={`${styles.banner} ${styles.bannerDanger}`}>
+          <div>资源看板加载失败: {error}</div>
+        </div>
         {onRefresh && (
-          <button
-            type="button"
-            onClick={onRefresh}
-            style={{
-              marginTop: "8px",
-              minHeight: "44px",
-              padding: "0 14px",
-              borderRadius: "8px",
-              border: "1px solid #991b1b",
-              background: "#ffffff",
-              color: "#991b1b",
-              cursor: "pointer",
-            }}
-          >
-            重试加载
-          </button>
+          <div className={styles.actionsRow}>
+            <button
+              type="button"
+              onClick={onRefresh}
+              className={styles.dangerBtn}
+            >
+              重试加载
+            </button>
+          </div>
         )}
       </section>
     );
@@ -139,15 +128,25 @@ export function AiResourceDashboard({
       <section
         aria-label="AI 资源与双看板"
         data-testid="ai-resource-dashboard-empty"
-        style={{
-          padding: "16px",
-          borderRadius: "12px",
-          border: "1px solid rgba(20, 23, 26, 0.12)",
-          background: "#ffffff",
-          color: "#52606d",
-        }}
+        className={styles.panel}
       >
-        暂无可复算的 AI 额度与业务价值快照。
+        <div className={styles.emptyCard}>
+          <p className={styles.emptyTitle}>暂无可复算的 AI 额度与业务价值快照。</p>
+          <p className={styles.emptyBody}>
+            当前未读取到 MegaSeek 双看板指标，请确认后端 AI 网关已配置并产生调用记录后点击刷新重试。
+          </p>
+        </div>
+        {onRefresh && (
+          <div className={styles.actionsRow}>
+            <button
+              type="button"
+              onClick={onRefresh}
+              className={styles.secondaryBtn}
+            >
+              刷新双看板
+            </button>
+          </div>
+        )}
       </section>
     );
   }
@@ -161,48 +160,22 @@ export function AiResourceDashboard({
     <section
       aria-label="AI 条件冲刺与双看板 (K16)"
       data-testid="ai-resource-dashboard"
-      style={{
-        display: "flex",
-        flexDirection: "column",
-        gap: "14px",
-        padding: "16px",
-        borderRadius: "12px",
-        border: "1px solid rgba(20, 23, 26, 0.12)",
-        background: "#ffffff",
-        color: "#102a43",
-        fontVariantNumeric: "tabular-nums",
-      }}
+      className={styles.panel}
     >
-      <header
-        style={{
-          display: "flex",
-          flexWrap: "wrap",
-          justifyContent: "space-between",
-          alignItems: "center",
-          gap: "8px",
-        }}
-      >
-        <div>
-          <strong style={{ fontSize: "15px" }}>
+      <header className={styles.panelHeader}>
+        <div className={styles.panelTitleGroup}>
+          <h3 className={styles.panelTitle}>
             AI 资源监控与双看板 ({data.provider} / {data.model})
-          </strong>
-          <div style={{ fontSize: "12px", color: "#486581" }}>
+          </h3>
+          <p className={styles.panelSub}>
             UTC 零点重置: {data.resetAt ?? "每日 00:00 UTC"} · 80% 降速 / 95% 仅保留紧急实时
-          </div>
+          </p>
         </div>
         {onRefresh && (
           <button
             type="button"
             onClick={onRefresh}
-            style={{
-              minHeight: "44px",
-              padding: "0 14px",
-              borderRadius: "8px",
-              border: "1px solid rgba(20, 23, 26, 0.2)",
-              background: "#f8fafc",
-              color: "#102a43",
-              cursor: "pointer",
-            }}
+            className={styles.secondaryBtn}
           >
             刷新双看板
           </button>
@@ -212,14 +185,7 @@ export function AiResourceDashboard({
       {gate && (
         <div
           data-testid="k16-sprint-gate-banner"
-          style={{
-            padding: "10px 12px",
-            borderRadius: "8px",
-            background: gate.sprintAllowed ? "#ecfdf5" : "#fffbeb",
-            border: `1px solid ${gate.sprintAllowed ? "#a7f3d0" : "#fde68a"}`,
-            color: gate.sprintAllowed ? "#065f46" : "#78350f",
-            fontSize: "12px",
-          }}
+          className={`${styles.banner} ${gate.sprintAllowed ? styles.bannerSuccess : styles.bannerWarning}`}
         >
           <strong>
             冲刺闸门: {gate.sprintAllowed ? "条件放量已开启" : "已拦截放量"} (区间:{" "}
@@ -237,55 +203,43 @@ export function AiResourceDashboard({
       {forecast && (
         <div
           data-testid="k16-capacity-forecast"
-          style={{
-            display: "grid",
-            gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))",
-            gap: "8px",
-            fontSize: "12px",
-          }}
+          className={styles.brickGrid}
         >
-          <div style={{ padding: "8px", borderRadius: "8px", background: "#f8fafc" }}>
-            <div>剩余槽秒 / 槽位</div>
-            <strong>
-              {forecast.usableSlotSecondsRemaining.toLocaleString("zh-CN")}s (
-              {forecast.availableSlots} 槽 · {forecast.effectiveRpm} RPM)
+          <div className={styles.brick}>
+            <span className={styles.brickLabel}>剩余槽秒 / 槽位</span>
+            <strong className={styles.brickValue}>
+              {forecast.usableSlotSecondsRemaining.toLocaleString("zh-CN")}s
             </strong>
+            <span className={styles.brickMeta}>
+              {forecast.availableSlots} 槽 · {forecast.effectiveRpm} RPM
+            </span>
           </div>
-          <div style={{ padding: "8px", borderRadius: "8px", background: "#f8fafc" }}>
-            <div>合格库存请求 / 可达量</div>
-            <strong>
-              {forecast.eligibleRequestCount.toLocaleString("zh-CN")} 次 ·{" "}
-              {forecast.reachableTokens.toLocaleString("zh-CN")} tokens
+          <div className={styles.brick}>
+            <span className={styles.brickLabel}>合格库存请求 / 可达量</span>
+            <strong className={styles.brickValue}>
+              {forecast.eligibleRequestCount.toLocaleString("zh-CN")} 次
             </strong>
+            <span className={styles.brickMeta}>
+              可达 {forecast.reachableTokens.toLocaleString("zh-CN")} tokens
+            </span>
           </div>
-          <div style={{ padding: "8px", borderRadius: "8px", background: "#f8fafc" }}>
-            <div>瓶颈与闲置归因</div>
-            <strong>
-              {forecast.limitingFactor} / {forecast.unusedReason}
+          <div className={styles.brick}>
+            <span className={styles.brickLabel}>瓶颈与闲置归因</span>
+            <strong className={styles.brickValue}>
+              {forecast.limitingFactor}
             </strong>
+            <span className={styles.brickMeta}>{forecast.unusedReason}</span>
           </div>
         </div>
       )}
 
-      <div
-        style={{
-          display: "grid",
-          gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))",
-          gap: "12px",
-        }}
-      >
+      <div className={styles.dualGrid}>
         <div
           data-testid="k16-board-utilization-stability"
-          style={{
-            padding: "12px",
-            borderRadius: "10px",
-            border: "1px solid rgba(20, 23, 26, 0.1)",
-            background: "#f8fafc",
-            fontSize: "12px",
-          }}
+          className={styles.subCard}
         >
-          <strong style={{ fontSize: "13px" }}>看板一: 烧得满与烧得稳</strong>
-          <ul style={{ margin: "8px 0 0", paddingLeft: "18px", lineHeight: 1.7 }}>
+          <strong className={styles.subCardTitle}>看板一: 烧得满与烧得稳</strong>
+          <ul className={styles.metricList}>
             <li>
               已核实利用率: {u.utilizationPct}% ({u.verifiedDailyTokens.toLocaleString("zh-CN")} /{" "}
               {u.effectiveDailyLimit.toLocaleString("zh-CN")})
@@ -308,16 +262,10 @@ export function AiResourceDashboard({
 
         <div
           data-testid="k16-board-business-value"
-          style={{
-            padding: "12px",
-            borderRadius: "10px",
-            border: "1px solid rgba(20, 23, 26, 0.1)",
-            background: "#f8fafc",
-            fontSize: "12px",
-          }}
+          className={styles.subCard}
         >
-          <strong style={{ fontSize: "13px" }}>看板二: 烧得值 (业务产出)</strong>
-          <ul style={{ margin: "8px 0 0", paddingLeft: "18px", lineHeight: 1.7 }}>
+          <strong className={styles.subCardTitle}>看板二: 烧得值 (业务产出)</strong>
+          <ul className={styles.metricList}>
             <li>
               每百万 token 新增验收资产:{" "}
               {b.data.verifiedAssetsPerMillionTokens ?? "待样本"} · 合格率:{" "}

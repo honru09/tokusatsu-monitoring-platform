@@ -77,6 +77,34 @@ describe("DecisionCardsWorkspace (K13 UI contract)", () => {
     expect(html).toContain("n=12");
     expect(html).toContain("认领处理");
     expect(html).toContain("生成询价草稿");
+    expect(html).toContain("事实: 误并");
+    expect(html).toContain("事实: 已失效");
+    expect(html).toContain("事实: 可比不足");
+    expect(html).not.toContain("—");
+  });
+
+  it("renders a two-sentence empty state when no candidate matches", () => {
+    const html = renderToStaticMarkup(
+      <DecisionCardsWorkspace
+        apiBaseUrl="/backend"
+        accountId="wang"
+        accountName="王"
+        initialData={{
+          asOf: "2026-12-30T00:00:00Z",
+          shadowOnly: true,
+          aiMode: "local_only",
+          dedupedPhysicalUnitCount: 0,
+          droppedDuplicateListingCount: 0,
+          expiredExcludedCount: 0,
+          japanValueBoard: [],
+          resaleCandidateBoard: [],
+          needsFactsQueue: [],
+          expiredCards: [],
+        }}
+      />,
+    );
+    expect(html).toContain("decision-empty-state");
+    expect(html).toContain("刷新榜单");
     expect(html).not.toContain("—");
   });
 });

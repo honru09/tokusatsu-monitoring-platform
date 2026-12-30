@@ -27,6 +27,8 @@ export const TERMS = {
   intel: "市场情报",
   resale: "转售",
   monitoring: "监控设置",
+  decisionCards: "双人决策卡",
+  aiResources: "AI 资源与治理",
   disliked: "不感兴趣",
   push: "通知推送",
 

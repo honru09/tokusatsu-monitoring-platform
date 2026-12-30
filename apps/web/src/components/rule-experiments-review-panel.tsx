@@ -1,6 +1,7 @@
 "use client";
 
 import React from "react";
+import styles from "./governance-panels.module.css";
 
 export type RuleExperimentView = {
   ruleId: string;
@@ -65,70 +66,50 @@ export function RuleExperimentsReviewPanel({
     <section
       aria-label="规则实验审批与本地诊断"
       data-testid="rule-experiments-review-panel"
-      style={{
-        display: "flex",
-        flexDirection: "column",
-        gap: "16px",
-        padding: "14px",
-        borderRadius: "12px",
-        border: "1px solid rgba(20, 23, 26, 0.12)",
-        background: "#ffffff",
-      }}
+      className={styles.panel}
     >
-      <header
-        style={{
-          display: "flex",
-          flexWrap: "wrap",
-          justifyContent: "space-between",
-          gap: "8px",
-        }}
-      >
-        <div>
-          <strong>规则实验审批与本地诊断 (K15)</strong>
-          <div style={{ fontSize: "12px", color: "#52606d" }}>
+      <header className={styles.panelHeader}>
+        <div className={styles.panelTitleGroup}>
+          <h3 className={styles.panelTitle}>规则实验审批与本地诊断 (K15)</h3>
+          <p className={styles.panelSub}>
             纯本地归因与审查 (不经 MegaSeek · 不自动合并 main) ·{" "}
             {shadowOnly ? "默认影子运行" : "已批准灰度生效"}
-          </div>
+          </p>
         </div>
+        <span
+          className={`${styles.pill} ${shadowOnly ? styles.pillWarning : styles.pillPositive}`}
+        >
+          {shadowOnly ? "影子模式" : "灰度生效中"}
+        </span>
       </header>
 
-      <div>
-        <strong style={{ fontSize: "13px" }}>
+      <div className={styles.stack}>
+        <h4 className={styles.sectionHeading}>
           候选规则、反例、离线差异与撤销记录 (人审后才可灰度上线)
-        </strong>
+        </h4>
         {rules.length === 0 ? (
-          <p style={{ margin: "6px 0 0", fontSize: "12px", color: "#52606d" }}>
-            当前无待审或生效候选规则。
-          </p>
+          <div className={styles.emptyCard} data-testid="rule-experiments-empty">
+            <p className={styles.emptyTitle}>当前暂无待审或生效中的候选规则。</p>
+            <p className={styles.emptyBody}>
+              当系统从日常人工纠错中离线聚合出可验证规则提案时，会在这里展示正反例与历史影响供你人工批准。
+            </p>
+          </div>
         ) : (
-          <div style={{ display: "grid", gap: "10px", marginTop: "8px" }}>
+          <div className={styles.stack}>
             {rules.map((rule) => (
               <article
                 key={rule.ruleId}
                 data-testid={`rule-card-${rule.ruleId}`}
-                style={{
-                  padding: "10px",
-                  borderRadius: "10px",
-                  border: "1px solid rgba(20, 23, 26, 0.1)",
-                  background: "#f9fafb",
-                  fontSize: "12px",
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: "6px",
-                }}
+                className={styles.itemCard}
               >
-                <div
-                  style={{
-                    display: "flex",
-                    justifyContent: "space-between",
-                    gap: "8px",
-                    flexWrap: "wrap",
-                  }}
-                >
+                <div className={styles.itemRow}>
                   <strong>
                     {rule.name} (v{rule.version})
                   </strong>
-                  <span data-testid={`rule-status-${rule.ruleId}`}>
+                  <span
+                    data-testid={`rule-status-${rule.ruleId}`}
+                    className={styles.pill}
+                  >
                     状态: {rule.status} · 灰度 {rule.canaryPercent}%
                   </span>
                 </div>
@@ -160,12 +141,12 @@ export function RuleExperimentsReviewPanel({
                     {rule.revocationHistory.at(-1)?.reason})
                   </div>
                 )}
-                <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+                <div className={styles.actionsRow}>
                   {rule.status === "awaiting_human_approval" && onApproveRule && (
                     <button
                       type="button"
                       onClick={() => onApproveRule(rule.ruleId)}
-                      style={{ minHeight: "44px", padding: "6px 12px" }}
+                      className={styles.primaryBtn}
                     >
                       人工批准 (从 5% 灰度开始)
                     </button>
@@ -174,7 +155,7 @@ export function RuleExperimentsReviewPanel({
                     <button
                       type="button"
                       onClick={() => onRevokeRule(rule.ruleId)}
-                      style={{ minHeight: "44px", padding: "6px 12px" }}
+                      className={styles.dangerBtn}
                     >
                       立即撤销回退
                     </button>
@@ -186,45 +167,57 @@ export function RuleExperimentsReviewPanel({
         )}
       </div>
 
-      <div>
-        <strong style={{ fontSize: "13px" }}>
+      <div className={styles.stack}>
+        <h4 className={styles.sectionHeading}>
           本地爬虫诊断与按来源暂停控制
-        </strong>
-        <div style={{ display: "grid", gap: "8px", marginTop: "8px" }}>
-          {diagnostics.map((src) => (
-            <div
-              key={src.sourceKey}
-              data-testid={`diag-source-${src.sourceKey}`}
-              style={{
-                display: "flex",
-                flexWrap: "wrap",
-                justifyContent: "space-between",
-                alignItems: "center",
-                gap: "8px",
-                padding: "8px 10px",
-                borderRadius: "8px",
-                border: "1px solid rgba(20, 23, 26, 0.1)",
-                fontSize: "12px",
-              }}
-            >
-              <div>
-                <strong>
-                  {src.displayName} ({src.enabled ? "运行中" : "已暂停"})
-                </strong>{" "}
-                · [{CAUSE_LABELS[src.cause]}] {src.summary}
+        </h4>
+        {diagnostics.length === 0 ? (
+          <div className={styles.emptyCard} data-testid="diagnostics-empty">
+            <p className={styles.emptyTitle}>当前暂无本地来源诊断数据。</p>
+            <p className={styles.emptyBody}>
+              待各商品渠道产生最近 24 小时抓取记录后，这里会按来源展示健康状态与独立暂停开关。
+            </p>
+          </div>
+        ) : (
+          <div className={styles.stack}>
+            {diagnostics.map((src) => (
+              <div
+                key={src.sourceKey}
+                data-testid={`diag-source-${src.sourceKey}`}
+                className={styles.diagRow}
+              >
+                <div className={styles.diagInfo}>
+                  <div className={styles.pillRow}>
+                    <strong>
+                      {src.displayName} ({src.enabled ? "运行中" : "已暂停"})
+                    </strong>
+                    <span
+                      className={`${styles.pill} ${
+                        src.cause === "healthy"
+                          ? styles.pillPositive
+                          : src.shouldAutoPauseRecommendation
+                            ? styles.pillDanger
+                            : styles.pillWarning
+                      }`}
+                    >
+                      {CAUSE_LABELS[src.cause]}
+                    </span>
+                  </div>
+                  <div>{src.summary}</div>
+                </div>
+                {onToggleSourcePause && (
+                  <button
+                    type="button"
+                    onClick={() => onToggleSourcePause(src.sourceKey, src.enabled)}
+                    className={src.enabled ? styles.secondaryBtn : styles.primaryBtn}
+                  >
+                    {src.enabled ? "暂停此来源" : "恢复此来源"}
+                  </button>
+                )}
               </div>
-              {onToggleSourcePause && (
-                <button
-                  type="button"
-                  onClick={() => onToggleSourcePause(src.sourceKey, src.enabled)}
-                  style={{ minHeight: "44px", padding: "6px 12px" }}
-                >
-                  {src.enabled ? "暂停此来源" : "恢复此来源"}
-                </button>
-              )}
-            </div>
-          ))}
-        </div>
+            ))}
+          </div>
+        )}
       </div>
     </section>
   );
