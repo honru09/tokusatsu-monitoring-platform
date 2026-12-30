@@ -293,6 +293,23 @@ describe("classification rules", () => {
       true,
     );
   });
+  it("classifies S.H.Figuarts, Shinkocchou, S.I.C., Shokugan, Figure-rise, and CSM gear accurately (R6)", () => {
+    const shf = classifyText("S.H.Figuarts 真骨彫製法 仮面ライダークウガ マイティフォーム");
+    expect(shf.categoryIp).toBe("kamen_rider");
+    expect(shf.categoryToyType).toBe("figure");
+    expect(shf.manufacturer).toBe("bandai_spirits");
+
+    expect(classifyText("S.H.Figuarts 仮面ライダーギーツ マグナムブーストフォーム").categoryToyType).toBe("figure");
+    expect(classifyText("S.I.C. 仮面ライダー555 ファイズ").categoryToyType).toBe("figure");
+    expect(classifyText("S.H.MonsterArts ゴジラ 2023").categoryToyType).toBe("figure");
+    expect(classifyText("ULTRA-ACT ウルトラマンティガ").categoryToyType).toBe("figure");
+    expect(classifyText("Figure-rise Standard 仮面ライダーカブト").categoryToyType).toBe("model");
+    expect(classifyText("装動 仮面ライダーガッチャード →1←").categoryToyType).toBe("shokugan");
+    expect(classifyText("CONVERGE KAMEN RIDER 25").categoryToyType).toBe("shokugan");
+    expect(classifyText("CSM ファイズギア ver.2").categoryToyType).toBe("dx_belt");
+    expect(classifyText("DX プログライズキー ゼロワン").categoryToyType).toBe("henshin_item");
+    expect(classifyText("ウルトラ怪獣シリーズ バルタン星人").categoryToyType).toBe("sofubi");
+  });
 });
 
 describe("auction refresh cadence", () => {

@@ -22,6 +22,7 @@ import {
   MarkShareRoundCopiedDto,
   ManagerPresenceDto,
   MessageReactionDto,
+  RecordTelemetryEventsDto,
   RevokeDecisionClaimDto,
   SavePrivateCostOverlayDto,
   SendDirectMessageDto,
@@ -111,6 +112,24 @@ export class CollaborationController {
   @Post("decision-cards/alerts/evaluate")
   evaluateDecisionAlerts(@Body() body: EvaluateDecisionAlertsDto) {
     return this.decisionCards!.evaluateAlerts(body);
+  }
+
+  @Post("telemetry/events")
+  recordTelemetryEvents(@Body() body: RecordTelemetryEventsDto) {
+    return this.decisionCards!.recordTelemetryEvents(body);
+  }
+
+  @Get("telemetry/baseline")
+  telemetryBaseline(
+    @Query("windowDays") windowDays?: string,
+    @Query("surface") surface?: string,
+    @Query("searchExperimentId") searchExperimentId?: string,
+  ) {
+    return this.decisionCards!.telemetryBaseline({
+      windowDays: windowDays ? Number(windowDays) : undefined,
+      surface,
+      searchExperimentId,
+    });
   }
 
   @Post("share-rounds/:id/negotiation-script")

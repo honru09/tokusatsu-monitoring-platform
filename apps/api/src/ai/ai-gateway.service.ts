@@ -147,13 +147,13 @@ export type AiGatewayResult<T> = {
 };
 
 export function modelTimeoutForTask(task: AiTask) {
-  const translationOrClassification =
-    task === "translation" || task === "classification";
+  const translationOnly = task === "translation";
   const batchAnalysis =
+    task === "classification" ||
     task === "bulk_filter" ||
     task === "cross_validation" ||
     task === "market_analysis";
-  const background = translationOrClassification || batchAnalysis;
+  const background = translationOnly || batchAnalysis;
   const legacyTimeout = Number(process.env.AI_TIMEOUT_MS ?? 30_000);
   const defaultBg = batchAnalysis ? 90_000 : 45_000;
   const configured = Number(
@@ -166,6 +166,63 @@ export function modelTimeoutForTask(task: AiTask) {
   return Math.max(
     5_000,
     Math.min(Number.isFinite(configured) ? configured : fallback, ceiling),
+  );
+}
+
+const NON_BILLED_FAILURE_CODES = new Set([
+  "RATE_LIMIT",
+  "INSUFFICIENT_QUOTA",
+  "UNKNOWN_RATE_LIMIT",
+  "AUTH",
+  "CREDITS",
+  "MODEL_NOT_AVAILABLE",
+  "MODEL_CAPABILITY",
+  "AI_GATEWAY_DATA_POLICY_BLOCKED",
+  "AI_ADMISSION_REDIS_UNAVAILABLE",
+  "QUOTA_BACKGROUND_STOPPED",
+  "QUOTA_BACKGROUND_DEGRADED",
+  "FREE_QUOTA_BUDGET",
+  "FREE_RESOURCE_EXPIRED",
+  "CREDENTIAL_COOLDOWN",
+  "CATALOGUE_UNAVAILABLE",
+  "HTTP_400",
+  "HTTP_404",
+  "HTTP_405",
+  "HTTP_413",
+  "HTTP_422",
+]);
+
+/**
+ * Computes a realistic bounded uncertain token hold when an upstream request
+ * was dispatched to MegaSeek and timed out / errored without returning usage.
+ * Avoids the ~3x Japanese UTF-8 byte inflation of conservativeTextTokenReservation
+ * while staying safely above expected actual consumption.
+ */
+export function estimatedUncertainTokenHold(
+  messages: ReadonlyArray<{ content: string }>,
+  maxTokens: number,
+  fallbackReservation: number,
+): number {
+  const totalChars = messages.reduce(
+    (sum, msg) => sum + (typeof msg.content === "string" ? msg.content.length : 0),
+    0,
+  );
+  const inputUpperBound = Math.ceil(totalChars * 1.25);
+  const partialOutputBound = Math.min(
+    8_192,
+    Math.max(1_024, Math.ceil(Math.max(0, maxTokens) * 0.5)),
+  );
+  const estimated = inputUpperBound + partialOutputBound + 512;
+  return Math.max(1, Math.min(Math.max(1, Math.ceil(fallbackReservation)), estimated));
+}
+
+function isZhipuFreeResourceExpired(now = new Date()): boolean {
+  const policy = zhipuResourcePolicy();
+  return (
+    !Number.isFinite(policy.expiresAt.getTime()) ||
+    policy.expiresAt <= now ||
+    !policy.tokenLimit ||
+    !policy.dailyTokenLimit
   );
 }
 
@@ -1005,7 +1062,7 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
       typeof this.prisma.aiRun.groupBy === "function"
         ? this.prisma.aiRun
             .groupBy({
-              by: ["task"],
+              by: ["task", "status"],
               where: { quotaGroup: policy.group, startedAt: { gte: day } },
               _sum: {
                 quotaReservation: true,
@@ -1034,27 +1091,100 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
     this.lastKnownQuotaState = quotaState;
     const backgroundDegraded = quotaState !== "normal";
     const backgroundStopped = quotaState === "stopped";
-    const todayTokensByTask = Object.fromEntries(
-      (
-        byTaskRows as Array<{
-          task: string;
-          _sum?: {
-            quotaReservation?: number | null;
-            inputTokens?: number | null;
-            outputTokens?: number | null;
-          };
-          _count?: { _all?: number };
-        }>
-      ).map((row) => [
-        row.task,
-        {
-          tokens: Number(row._sum?.quotaReservation ?? 0),
-          inputTokens: Number(row._sum?.inputTokens ?? 0),
-          outputTokens: Number(row._sum?.outputTokens ?? 0),
-          requests: Number(row._count?._all ?? 0),
-        },
-      ]),
-    );
+    const taskBreakdown = new Map<
+      string,
+      {
+        tokens: number;
+        settledTokens: number;
+        uncertainTokens: number;
+        reservedTokens: number;
+        inputTokens: number;
+        outputTokens: number;
+        requests: number;
+        succeededRequests: number;
+        failedRequests: number;
+      }
+    >();
+    let todaySettledTokens = 0;
+    let todayReservedTokens = 0;
+    let todayUncertainTokens = 0;
+    let sawStatusBreakdown = false;
+
+    for (const row of byTaskRows as Array<{
+      task: string;
+      status?: string | null;
+      _sum?: {
+        quotaReservation?: number | null;
+        inputTokens?: number | null;
+        outputTokens?: number | null;
+      };
+      _count?: { _all?: number };
+    }>) {
+      const reserved = Number(row._sum?.quotaReservation ?? 0);
+      const inputTok = Number(row._sum?.inputTokens ?? 0);
+      const outputTok = Number(row._sum?.outputTokens ?? 0);
+      const reqCount = Number(row._count?._all ?? 0);
+      const rowStatus = row.status ?? "succeeded";
+      if (row.status != null) sawStatusBreakdown = true;
+
+      let settledDelta = 0;
+      let uncertainDelta = 0;
+      let inFlightDelta = 0;
+      let succeededDelta = 0;
+      let failedDelta = 0;
+
+      if (rowStatus === "running") {
+        inFlightDelta = reserved;
+      } else if (rowStatus === "failed") {
+        failedDelta = reqCount;
+        // Failed runs that received upstream usage (e.g. JSON parse failure after
+        // HTTP 200) have real settled input+output; runs without usage are uncertain.
+        const measured = inputTok + outputTok;
+        if (measured > 0) {
+          settledDelta = Math.min(reserved, measured);
+          uncertainDelta = Math.max(0, reserved - settledDelta);
+        } else {
+          uncertainDelta = reserved;
+        }
+      } else if (rowStatus === "cached") {
+        succeededDelta = reqCount;
+      } else {
+        succeededDelta = reqCount;
+        settledDelta = reserved;
+      }
+
+      todaySettledTokens += settledDelta;
+      todayReservedTokens += inFlightDelta;
+      todayUncertainTokens += uncertainDelta;
+
+      const existing = taskBreakdown.get(row.task) ?? {
+        tokens: 0,
+        settledTokens: 0,
+        uncertainTokens: 0,
+        reservedTokens: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        requests: 0,
+        succeededRequests: 0,
+        failedRequests: 0,
+      };
+      existing.tokens += reserved;
+      existing.settledTokens += settledDelta;
+      existing.uncertainTokens += uncertainDelta;
+      existing.reservedTokens += inFlightDelta;
+      existing.inputTokens += inputTok;
+      existing.outputTokens += outputTok;
+      existing.requests += reqCount;
+      existing.succeededRequests += succeededDelta;
+      existing.failedRequests += failedDelta;
+      taskBreakdown.set(row.task, existing);
+    }
+
+    if (!sawStatusBreakdown && taskBreakdown.size === 0 && todayTokens > 0) {
+      todaySettledTokens = todayTokens;
+    }
+
+    const todayTokensByTask = Object.fromEntries(taskBreakdown.entries());
     const elapsedSinceDayStartMs = Math.max(60_000, now.getTime() - day.getTime());
     const projectedDailyTokens = projectDailyTokenUsage(
       todayTokens,
@@ -1069,8 +1199,8 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
     const switches = readAiOpsSwitches();
     this.quotaLedger.syncFromDatabase({
       utcDay: utcDayKey(now),
-      settledTokens: todayTokens,
-      uncertainTokens: 0,
+      settledTokens: sawStatusBreakdown ? todaySettledTokens : todayTokens,
+      uncertainTokens: sawStatusBreakdown ? todayUncertainTokens : 0,
     });
     const ledger = this.quotaLedger.snapshot({ now });
     const exhausted = this.quotaLedger.isExhausted(now);
@@ -1094,6 +1224,9 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
       configured: this.configured(),
       accountedTokens: todayTokens,
       todayTokens,
+      todaySettledTokens,
+      todayReservedTokens,
+      todayUncertainTokens,
       remainingLocalBudget: remainingDailyBudget,
       remainingDailyBudget,
       dailyUsageRatio,
@@ -1427,9 +1560,22 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
         costPolicy,
       });
     }
-    const privacyEligible = configuredProviders.filter((provider) =>
+    const rawPrivacyEligible = configuredProviders.filter((provider) =>
       provider.allowsDataClass(dataClass),
     );
+    // R6: Remove expired Zhipu gift package (and never route background/filler
+    // tasks to Zhipu when a primary text provider is configured). Keeping an
+    // expired Zhipu fallback in the candidate list both halved MegaSeek's
+    // fairCandidateDeadline AND produced FREE_RESOURCE_EXPIRED on every timeout.
+    const nonZhipuEligible = rawPrivacyEligible.filter(
+      (provider) => provider.id !== "zhipu",
+    );
+    const zhipuDisallowedAsFallback =
+      nonZhipuEligible.length > 0 &&
+      (priority === "background" || isZhipuFreeResourceExpired());
+    const privacyEligible = zhipuDisallowedAsFallback
+      ? nonZhipuEligible
+      : rawPrivacyEligible;
     if (!privacyEligible.length)
       throw new ServiceUnavailableException({
         code: "AI_GATEWAY_DATA_POLICY_BLOCKED",
@@ -1806,6 +1952,7 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
           ? { ...sanitizedRequest, imageUrls: undefined }
           : sanitizedRequest;
       let requestDispatchedToUpstream = false;
+      let responseUsageSettled = false;
       try {
         const reserved = await this.reserveProviderBudget(
           provider,
@@ -1834,7 +1981,16 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
           const outputTokens = finiteNonnegative(
             response.usage?.completion_tokens,
           );
-          const usage = actualUsage ?? providerBudgetReservation;
+          const usage =
+            actualUsage ??
+            (provider.id === "megaseek"
+              ? estimatedUncertainTokenHold(
+                  candidateRequest.messages,
+                  candidateRequest.maxTokens,
+                  providerBudgetReservation,
+                )
+              : providerBudgetReservation);
+          if (actualUsage !== undefined) responseUsageSettled = true;
           if (provider.id === "megaseek") {
             this.quotaLedger.settle({
               attemptId: run.id,
@@ -1953,10 +2109,25 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
         };
       } catch (error) {
         const normalized = this.normalizeError(error);
-        if (provider.id === "megaseek" && providerBudgetReservation > 0) {
+        const nonBilledFailure =
+          !requestDispatchedToUpstream ||
+          NON_BILLED_FAILURE_CODES.has(normalized.code);
+        const settledFailureReservation =
+          providerBudgetReservation > 0 && !responseUsageSettled
+            ? nonBilledFailure
+              ? 0
+              : provider.id === "megaseek"
+                ? estimatedUncertainTokenHold(
+                    candidateRequest.messages,
+                    candidateRequest.maxTokens,
+                    providerBudgetReservation,
+                  )
+                : providerBudgetReservation
+            : undefined;
+        if (provider.id === "megaseek" && providerBudgetReservation > 0 && !responseUsageSettled) {
           this.quotaLedger.settle({
             attemptId: run.id,
-            failedBeforeSend: !requestDispatchedToUpstream,
+            failedBeforeSend: nonBilledFailure,
           });
         }
         errors.push({
@@ -1980,6 +2151,9 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
             where: { id: run.id },
             data: {
               status: "failed",
+              ...(settledFailureReservation !== undefined
+                ? { quotaReservation: settledFailureReservation }
+                : {}),
               latencyMs: Date.now() - startedAt,
               errorCode: normalized.code,
               errorMessage: normalized.message.slice(0, 500),
@@ -2724,7 +2898,13 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
               }
             } else {
               const isTransient5xx = normalized.code === "PROVIDER_ERROR";
+              // R6: Never repeat an identical oversized background batch after TIMEOUT;
+              // return TIMEOUT immediately so executeSplittableBatch splits it in half
+              // instead of burning 3x90s into GATEWAY_DEADLINE_EXCEEDED.
+              const skipBackgroundTimeoutRetry =
+                priority === "background" && normalized.code === "TIMEOUT";
               if (
+                skipBackgroundTimeoutRetry ||
                 !normalized.retryable ||
                 (!isTransient5xx && normalized.providerWide) ||
                 transientRetries >= retryPolicy.maxTransientRetries
@@ -3461,9 +3641,11 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
     error: ModelCallError,
   ) {
     const defaultCooldown =
-      error.code === "AUTH" || error.code === "CREDITS"
-        ? 30 * 60_000
-        : Number(process.env.AI_PROVIDER_CIRCUIT_COOLDOWN_MS ?? 60_000);
+      error.code === "FREE_RESOURCE_EXPIRED"
+        ? 24 * 60 * 60_000
+        : error.code === "AUTH" || error.code === "CREDITS"
+          ? 30 * 60_000
+          : Number(process.env.AI_PROVIDER_CIRCUIT_COOLDOWN_MS ?? 60_000);
     const cooldownUntil =
       error.rate.cooldownUntil ??
       new Date(Date.now() + Math.max(10_000, defaultCooldown));
@@ -3621,19 +3803,21 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
     // long cooldown, otherwise splittable batch retries and sibling workloads
     // immediately abort with AI_GATEWAY_CAPACITY_COOLDOWN.
     const fallbackCooldown =
-      error.code === "MODEL_NOT_AVAILABLE"
+      error.code === "FREE_RESOURCE_EXPIRED"
         ? 24 * 60 * 60_000
-        : error.code === "MODEL_CAPABILITY"
+        : error.code === "MODEL_NOT_AVAILABLE"
           ? 24 * 60 * 60_000
-          : error.code === "INVALID_PROVIDER_JSON"
-            ? 60_000
-            : error.code === "RATE_LIMIT"
-              ? 5 * 60_000
-              : error.code === "AUTH" || error.code === "CREDITS"
-                ? 30 * 60_000
-                : error.code === "PROVIDER_ERROR" || error.code === "NETWORK"
-                  ? 60_000
-                  : 0;
+          : error.code === "MODEL_CAPABILITY"
+            ? 24 * 60 * 60_000
+            : error.code === "INVALID_PROVIDER_JSON"
+              ? 60_000
+              : error.code === "RATE_LIMIT"
+                ? 5 * 60_000
+                : error.code === "AUTH" || error.code === "CREDITS"
+                  ? 30 * 60_000
+                  : error.code === "PROVIDER_ERROR" || error.code === "NETWORK"
+                    ? 60_000
+                    : 0;
     const cooldownUntil =
       error.rate.cooldownUntil ??
       (fallbackCooldown ? new Date(Date.now() + fallbackCooldown) : undefined);

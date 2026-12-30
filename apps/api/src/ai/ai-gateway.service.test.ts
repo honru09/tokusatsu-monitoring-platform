@@ -1168,7 +1168,7 @@ describe("AI task timeout budgets", () => {
     process.env.AI_MODEL_TIMEOUT_MS = "30000";
 
     expect(modelTimeoutForTask("translation")).toBe(45_000);
-    expect(modelTimeoutForTask("classification")).toBe(45_000);
+    expect(modelTimeoutForTask("classification")).toBe(90_000);
     expect(modelTimeoutForTask("bulk_filter")).toBe(90_000);
     expect(modelTimeoutForTask("cross_validation")).toBe(90_000);
     expect(modelTimeoutForTask("market_analysis")).toBe(90_000);
@@ -1209,5 +1209,124 @@ describe("AI task timeout budgets", () => {
       ([input]) => input.data?.lastErrorCode === "INVALID_JSON",
     )?.[0];
     expect(modelUpdate?.data.cooldownUntil).toBeUndefined();
+  });
+
+  it("R6: clears quotaReservation to 0 on non-billed/pre-dispatch failures and bounds uncertain timeout holds", async () => {
+    configure(megaseekCase, "free");
+    // 1) HTTP 400 non-billed failure -> quotaReservation must be cleared to 0
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response('{"error":{"message":"bad request"}}', { status: 400 })),
+    );
+    const { gateway, prisma } = service();
+    await expect(
+      gateway.executeJson({
+        ...request("non-billed-400"),
+        priority: "background",
+      }),
+    ).rejects.toThrow();
+
+    const failedUpdate400 = prisma.aiRun.update.mock.calls.find(
+      ([arg]) => arg.data?.status === "failed",
+    )?.[0];
+    expect(failedUpdate400?.data.quotaReservation).toBe(0);
+
+    // 2) Background TIMEOUT -> skips identical in-gateway retries (only 1 fetch attempt)
+    // and saves bounded uncertain hold (smaller than raw 3x UTF-8 reservation)
+    const longJpText = "仮面ライダー変身ベルト".repeat(600); // 6,600 JP chars = 19,800 UTF-8 bytes
+    const fetchTimeout = vi.fn(async () => {
+      const err = new Error("aborted");
+      err.name = "AbortError";
+      throw err;
+    });
+    vi.stubGlobal("fetch", fetchTimeout);
+    const { gateway: gw2, prisma: prisma2 } = service();
+    await expect(
+      gw2.executeJson({
+        task: "classification",
+        priority: "background",
+        dataClass: "public_market",
+        costPolicy: "free_only",
+        maxTokens: 16_384,
+        messages: [{ role: "user", content: longJpText }],
+        responseSchema: TEST_RESPONSE_SCHEMA,
+      }),
+    ).rejects.toThrow();
+
+    expect(fetchTimeout).toHaveBeenCalledTimes(1);
+    const reserveCall = prisma2.aiRun.update.mock.calls.find(
+      ([arg]) => arg.data?.quotaGroup === "megaseek-daily",
+    )?.[0];
+    const timeoutUpdate = prisma2.aiRun.update.mock.calls.find(
+      ([arg]) => arg.data?.status === "failed",
+    )?.[0];
+    expect(timeoutUpdate?.data.quotaReservation).toBeGreaterThan(0);
+    expect(timeoutUpdate?.data.quotaReservation).toBeLessThan(
+      reserveCall?.data.quotaReservation,
+    );
+  });
+
+  it("R6: excludes expired Zhipu from MegaSeek background/fallback path (no FREE_RESOURCE_EXPIRED)", async () => {
+    configure(megaseekCase, "free");
+    configure(zhipuCase, "promotion");
+    process.env.AI_PROVIDER_ORDER = "megaseek,zhipu";
+    process.env.ZHIPU_FREE_RESOURCE_EXPIRES_AT = "2026-11-09T00:00:00Z";
+
+    const fetchMock = vi.fn(async (url: string) => {
+      expect(String(url)).toContain("megaseek.dev");
+      const err = new Error("aborted");
+      err.name = "AbortError";
+      throw err;
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const { gateway } = service();
+
+    const err = await gateway
+      .executeJson({
+        ...request("no-expired-zhipu-fallback"),
+        task: "classification",
+        priority: "background",
+      })
+      .catch((v: unknown) => v);
+    const resp = (
+      err as { getResponse(): { attempts?: Array<{ provider: string; code: string }> } }
+    ).getResponse();
+    expect(resp.attempts?.every((a) => a.provider === "megaseek")).toBe(true);
+    expect(resp.attempts?.some((a) => a.code === "FREE_RESOURCE_EXPIRED")).toBe(false);
+  });
+
+  it("R6: separates settled vs uncertain tokens in resourceStatus() and syncs quotaLedger accurately", async () => {
+    configure(megaseekCase, "free");
+    const prisma = {
+      ...prismaMock(),
+      aiRun: {
+        ...prismaMock().aiRun,
+        aggregate: vi.fn().mockResolvedValue({
+          _sum: { quotaReservation: 1_500_000 },
+        }),
+        groupBy: vi.fn().mockResolvedValue([
+          {
+            task: "classification",
+            status: "succeeded",
+            _sum: { quotaReservation: 350_000, inputTokens: 200_000, outputTokens: 150_000 },
+            _count: { _all: 20 },
+          },
+          {
+            task: "classification",
+            status: "failed",
+            _sum: { quotaReservation: 1_150_000, inputTokens: 0, outputTokens: 0 },
+            _count: { _all: 30 },
+          },
+        ]),
+      },
+    };
+    const { gateway } = service(prisma as never);
+    const status = (await gateway.resourceStatus()) as Record<string, unknown>;
+    expect(status.todaySettledTokens).toBe(350_000);
+    expect(status.todayUncertainTokens).toBe(1_150_000);
+    expect(status.todayReservedTokens).toBe(0);
+    const ledger = status.ledger as { settledTokens: number; uncertainTokens: number };
+    expect(ledger.settledTokens).toBe(350_000);
+    expect(ledger.uncertainTokens).toBe(1_150_000);
   });
 });

@@ -40,9 +40,273 @@ import type {
   DecisionCardInquiryDraftDto,
   DecisionCardStatusDto,
   EvaluateDecisionAlertsDto,
+  RecordTelemetryEventsDto,
   RevokeDecisionClaimDto,
   SavePrivateCostOverlayDto,
 } from "./collaboration.dto.js";
+
+export type RecommendationTelemetryRow = {
+  eventType: string;
+  surface: string;
+  board: string | null;
+  itemId: string | null;
+  physicalUnitGroupId: string | null;
+  accountId: string | null;
+  rejectReason: string | null;
+  reviewDurationMs: number | null;
+  searchExperimentId: string | null;
+  rankPosition: number | null;
+  createdAt: Date;
+};
+
+export type RecommendationTelemetryBaseline = {
+  windowDays: number;
+  since: string;
+  until: string;
+  surface: string | null;
+  searchExperimentId: string | null;
+  impressions: number;
+  uniqueImpressedItems: number;
+  clicks: number;
+  uniqueClickedItems: number;
+  ctr: number | null;
+  rejects: number;
+  rejectRate: number | null;
+  rejectReasonBreakdown: Record<string, number>;
+  reviewCompletions: number;
+  reviewDurationMs: {
+    count: number;
+    avgMs: number | null;
+    p50Ms: number | null;
+    p95Ms: number | null;
+  };
+  recommendationHitRate: number | null;
+  byBoard: Record<
+    string,
+    {
+      impressions: number;
+      clicks: number;
+      rejects: number;
+      reviewCompletions: number;
+      ctr: number | null;
+      rejectRate: number | null;
+    }
+  >;
+  searchGainByExperiment: Array<{
+    experimentId: string;
+    impressions: number;
+    uniqueImpressedItems: number;
+    clicks: number;
+    uniqueClickedItems: number;
+    rejects: number;
+    reviewCompletions: number;
+    ctr: number | null;
+    rejectRate: number | null;
+    avgReviewDurationMs: number | null;
+  }>;
+};
+
+function computePercentile(sorted: readonly number[], ratio: number): number | null {
+  if (sorted.length === 0) return null;
+  const idx = Math.min(
+    sorted.length - 1,
+    Math.max(0, Math.ceil(sorted.length * ratio) - 1),
+  );
+  return sorted[idx]!;
+}
+
+export function computeRecommendationTelemetryBaseline(
+  rows: readonly RecommendationTelemetryRow[],
+  options: {
+    windowDays: number;
+    since: Date;
+    until: Date;
+    surface?: string | null;
+    searchExperimentId?: string | null;
+  },
+): RecommendationTelemetryBaseline {
+  let impressions = 0;
+  let clicks = 0;
+  let rejects = 0;
+  let reviewCompletions = 0;
+  const uniqueImpressed = new Set<string>();
+  const uniqueClicked = new Set<string>();
+  const uniqueHit = new Set<string>();
+  const rejectReasonBreakdown: Record<string, number> = {};
+  const reviewDurations: number[] = [];
+
+  const boardMap = new Map<
+    string,
+    { impressions: number; clicks: number; rejects: number; reviewCompletions: number }
+  >();
+  const expMap = new Map<
+    string,
+    {
+      impressions: number;
+      uniqueImpressed: Set<string>;
+      clicks: number;
+      uniqueClicked: Set<string>;
+      rejects: number;
+      reviewCompletions: number;
+      durations: number[];
+    }
+  >();
+
+  for (const row of rows) {
+    const boardKey = row.board || "unspecified";
+    const boardEntry = boardMap.get(boardKey) ?? {
+      impressions: 0,
+      clicks: 0,
+      rejects: 0,
+      reviewCompletions: 0,
+    };
+    const itemKey = row.physicalUnitGroupId || row.itemId;
+
+    if (row.eventType === "impression") {
+      impressions += 1;
+      boardEntry.impressions += 1;
+      if (itemKey) uniqueImpressed.add(itemKey);
+    } else if (row.eventType === "click") {
+      clicks += 1;
+      boardEntry.clicks += 1;
+      if (itemKey) {
+        uniqueClicked.add(itemKey);
+        uniqueHit.add(itemKey);
+      }
+    } else if (row.eventType === "reject") {
+      rejects += 1;
+      boardEntry.rejects += 1;
+      const reason = (row.rejectReason || "unspecified").trim() || "unspecified";
+      rejectReasonBreakdown[reason] = (rejectReasonBreakdown[reason] ?? 0) + 1;
+    } else if (row.eventType === "review_complete") {
+      reviewCompletions += 1;
+      boardEntry.reviewCompletions += 1;
+      if (
+        typeof row.reviewDurationMs === "number" &&
+        Number.isFinite(row.reviewDurationMs) &&
+        row.reviewDurationMs >= 0
+      ) {
+        reviewDurations.push(Math.round(row.reviewDurationMs));
+      }
+      if (itemKey && !row.rejectReason) {
+        uniqueHit.add(itemKey);
+      }
+    }
+    boardMap.set(boardKey, boardEntry);
+
+    if (row.searchExperimentId) {
+      const exp = expMap.get(row.searchExperimentId) ?? {
+        impressions: 0,
+        uniqueImpressed: new Set<string>(),
+        clicks: 0,
+        uniqueClicked: new Set<string>(),
+        rejects: 0,
+        reviewCompletions: 0,
+        durations: [],
+      };
+      if (row.eventType === "impression") {
+        exp.impressions += 1;
+        if (itemKey) exp.uniqueImpressed.add(itemKey);
+      } else if (row.eventType === "click") {
+        exp.clicks += 1;
+        if (itemKey) exp.uniqueClicked.add(itemKey);
+      } else if (row.eventType === "reject") {
+        exp.rejects += 1;
+      } else if (row.eventType === "review_complete") {
+        exp.reviewCompletions += 1;
+        if (
+          typeof row.reviewDurationMs === "number" &&
+          Number.isFinite(row.reviewDurationMs) &&
+          row.reviewDurationMs >= 0
+        ) {
+          exp.durations.push(Math.round(row.reviewDurationMs));
+        }
+      }
+      expMap.set(row.searchExperimentId, exp);
+    }
+  }
+
+  reviewDurations.sort((a, b) => a - b);
+  const avgDuration =
+    reviewDurations.length > 0
+      ? Math.round(
+          reviewDurations.reduce((sum, v) => sum + v, 0) / reviewDurations.length,
+        )
+      : null;
+
+  const byBoard = Object.fromEntries(
+    [...boardMap.entries()].map(([board, entry]) => [
+      board,
+      {
+        ...entry,
+        ctr:
+          entry.impressions > 0
+            ? Number((entry.clicks / entry.impressions).toFixed(4))
+            : null,
+        rejectRate:
+          entry.impressions > 0
+            ? Number((entry.rejects / entry.impressions).toFixed(4))
+            : null,
+      },
+    ]),
+  );
+
+  const searchGainByExperiment = [...expMap.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([experimentId, exp]) => ({
+      experimentId,
+      impressions: exp.impressions,
+      uniqueImpressedItems: exp.uniqueImpressed.size,
+      clicks: exp.clicks,
+      uniqueClickedItems: exp.uniqueClicked.size,
+      rejects: exp.rejects,
+      reviewCompletions: exp.reviewCompletions,
+      ctr:
+        exp.impressions > 0
+          ? Number((exp.clicks / exp.impressions).toFixed(4))
+          : null,
+      rejectRate:
+        exp.impressions > 0
+          ? Number((exp.rejects / exp.impressions).toFixed(4))
+          : null,
+      avgReviewDurationMs:
+        exp.durations.length > 0
+          ? Math.round(
+              exp.durations.reduce((s, v) => s + v, 0) / exp.durations.length,
+            )
+          : null,
+    }));
+
+  const denomItems = uniqueImpressed.size > 0 ? uniqueImpressed.size : impressions;
+
+  return {
+    windowDays: options.windowDays,
+    since: options.since.toISOString(),
+    until: options.until.toISOString(),
+    surface: options.surface ?? null,
+    searchExperimentId: options.searchExperimentId ?? null,
+    impressions,
+    uniqueImpressedItems: uniqueImpressed.size,
+    clicks,
+    uniqueClickedItems: uniqueClicked.size,
+    ctr: impressions > 0 ? Number((clicks / impressions).toFixed(4)) : null,
+    rejects,
+    rejectRate:
+      impressions > 0 ? Number((rejects / impressions).toFixed(4)) : null,
+    rejectReasonBreakdown,
+    reviewCompletions,
+    reviewDurationMs: {
+      count: reviewDurations.length,
+      avgMs: avgDuration,
+      p50Ms: computePercentile(reviewDurations, 0.5),
+      p95Ms: computePercentile(reviewDurations, 0.95),
+    },
+    recommendationHitRate:
+      denomItems > 0 ? Number((uniqueHit.size / denomItems).toFixed(4)) : null,
+    byBoard,
+    searchGainByExperiment,
+  };
+}
 
 type PublicBoardCacheEntry = {
   cachedAtMs: number;
@@ -916,5 +1180,109 @@ export class DecisionCardService {
     }
 
     return evaluation;
+  }
+
+  async recordTelemetryEvents(body: RecordTelemetryEventsDto) {
+    const events = Array.isArray(body.events) ? body.events.slice(0, 50) : [];
+    if (events.length === 0) {
+      return { recorded: 0 };
+    }
+    const allowedTypes = new Set([
+      "impression",
+      "click",
+      "reject",
+      "review_complete",
+    ]);
+    const rows = events
+      .filter((entry) => entry && allowedTypes.has(entry.eventType))
+      .map((entry) => {
+        const duration =
+          typeof entry.reviewDurationMs === "number" &&
+          Number.isFinite(entry.reviewDurationMs) &&
+          entry.reviewDurationMs >= 0
+            ? Math.min(86_400_000, Math.round(entry.reviewDurationMs))
+            : null;
+        const rank =
+          typeof entry.rankPosition === "number" &&
+          Number.isFinite(entry.rankPosition) &&
+          entry.rankPosition >= 1
+            ? Math.min(10_000, Math.floor(entry.rankPosition))
+            : null;
+        return {
+          eventType: entry.eventType,
+          surface: (entry.surface || "decision_card").trim().slice(0, 64),
+          board: entry.board?.trim().slice(0, 64) || null,
+          itemId: entry.itemId?.trim().slice(0, 128) || null,
+          physicalUnitGroupId:
+            entry.physicalUnitGroupId?.trim().slice(0, 128) || null,
+          accountId: body.accountId?.trim().slice(0, 128) || null,
+          rejectReason: entry.rejectReason?.trim().slice(0, 80) || null,
+          reviewDurationMs: duration,
+          searchExperimentId:
+            entry.searchExperimentId?.trim().slice(0, 128) || null,
+          rankPosition: rank,
+          metadata: (entry.metadata ?? undefined) as never,
+        };
+      });
+
+    if (rows.length === 0) {
+      return { recorded: 0 };
+    }
+
+    const result = await this.prisma.recommendationTelemetryEvent.createMany({
+      data: rows,
+    });
+    return { recorded: result.count };
+  }
+
+  async telemetryBaseline(params: {
+    windowDays?: number;
+    surface?: string;
+    searchExperimentId?: string;
+    now?: Date;
+  } = {}): Promise<RecommendationTelemetryBaseline> {
+    const windowDays = Math.max(
+      1,
+      Math.min(
+        90,
+        Number.isFinite(params.windowDays)
+          ? Math.floor(params.windowDays!)
+          : 7,
+      ),
+    );
+    const until = params.now ?? new Date();
+    const since = new Date(until.getTime() - windowDays * 86_400_000);
+    const rows = (await this.prisma.recommendationTelemetryEvent.findMany({
+      where: {
+        createdAt: { gte: since, lte: until },
+        ...(params.surface?.trim() ? { surface: params.surface.trim() } : {}),
+        ...(params.searchExperimentId?.trim()
+          ? { searchExperimentId: params.searchExperimentId.trim() }
+          : {}),
+      },
+      select: {
+        eventType: true,
+        surface: true,
+        board: true,
+        itemId: true,
+        physicalUnitGroupId: true,
+        accountId: true,
+        rejectReason: true,
+        reviewDurationMs: true,
+        searchExperimentId: true,
+        rankPosition: true,
+        createdAt: true,
+      },
+      orderBy: { createdAt: "desc" },
+      take: 20_000,
+    })) as RecommendationTelemetryRow[];
+
+    return computeRecommendationTelemetryBaseline(rows, {
+      windowDays,
+      since,
+      until,
+      surface: params.surface?.trim() || null,
+      searchExperimentId: params.searchExperimentId?.trim() || null,
+    });
   }
 }

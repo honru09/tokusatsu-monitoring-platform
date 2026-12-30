@@ -15,10 +15,24 @@ import {
   type LocalSourceDiagnosticView,
   type RuleExperimentView,
 } from "./rule-experiments-review-panel";
+import {
+  MarketGuideView,
+  type MarketGuideViewModel,
+} from "./market-guide-view";
 import { readWebMountFlags, type WebMountFlags } from "../lib/mount-flags";
 import styles from "./governance-panels.module.css";
 
-export type GovernanceTab = "dashboard" | "truth" | "rules";
+export type GovernanceTab = "dashboard" | "truth" | "rules" | "guides";
+
+export type RawContentDraftsResponse = {
+  config?: {
+    enabled?: boolean;
+    shadow?: boolean;
+    publishDisabled?: boolean;
+  };
+  robotsHeader?: string;
+  items?: MarketGuideViewModel[];
+};
 
 export type RawAiResourcesResponse = AiResourceDashboardData & {
   todayTokens?: number;
@@ -121,6 +135,7 @@ export function AiResourcesWorkspace({
     if (flags.aiDashboard) list.push({ id: "dashboard", label: "双看板" });
     if (flags.truthEvaluation) list.push({ id: "truth", label: "真值集" });
     if (flags.ruleExperiments) list.push({ id: "rules", label: "规则实验" });
+    if (list.length > 0) list.push({ id: "guides", label: "内容草稿" });
     return list;
   }, [flags.aiDashboard, flags.ruleExperiments, flags.truthEvaluation]);
 
@@ -154,6 +169,67 @@ export function AiResourcesWorkspace({
   );
   const [rulesError, setRulesError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
+
+  // K18: Controlled Content Drafts (human approval required, AI_PUBLISH_DISABLED locked by default)
+  const [draftsState, setDraftsState] =
+    useState<RawContentDraftsResponse | null>(null);
+  const [draftsLoading, setDraftsLoading] = useState(false);
+  const [draftsError, setDraftsError] = useState<string | null>(null);
+
+  const loadContentDrafts = useCallback(async () => {
+    if (!accountId) return;
+    setDraftsLoading(true);
+    setDraftsError(null);
+    try {
+      const res = await fetch(
+        `${apiBaseUrl}/content-guides/drafts?accountId=${encodeURIComponent(accountId)}`,
+        { cache: "no-store" },
+      );
+      if (!res.ok) throw new Error(`读取内容草稿失败 (${res.status})`);
+      const payload = (await res.json()) as RawContentDraftsResponse;
+      setDraftsState(payload);
+    } catch (reason) {
+      setDraftsError(
+        reason instanceof Error ? reason.message : "读取内容草稿失败",
+      );
+    } finally {
+      setDraftsLoading(false);
+    }
+  }, [accountId, apiBaseUrl]);
+
+  useEffect(() => {
+    if (activeTab === "guides" && accountId && !draftsState && !draftsLoading) {
+      void loadContentDrafts();
+    }
+  }, [accountId, activeTab, draftsLoading, draftsState, loadContentDrafts]);
+
+  async function handleApproveDraftSitePublish(guideId: string) {
+    if (!accountId) return;
+    setActionNotice(null);
+    try {
+      const res = await fetch(
+        `${apiBaseUrl}/content-guides/drafts/${encodeURIComponent(guideId)}/approve-publish`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ accountId }),
+        },
+      );
+      const body = (await res.json().catch(() => ({}))) as {
+        message?: string;
+      };
+      if (!res.ok) {
+        setActionNotice(body.message || `审批失败 (${res.status})`);
+        return;
+      }
+      setActionNotice(
+        "已记录站内发布人工批准（不自动发布、不含外部推送）；发布需显式解锁 AI_PUBLISH_DISABLED。",
+      );
+      await loadContentDrafts();
+    } catch (reason) {
+      setActionNotice(reason instanceof Error ? reason.message : "审批失败");
+    }
+  }
 
   const loadResources = useCallback(
     async (signal?: AbortSignal) => {
@@ -638,6 +714,58 @@ export function AiResourcesWorkspace({
             </section>
           )}
         </>
+      )}
+
+      {activeTab === "guides" && (
+        <section
+          className={styles.panel}
+          data-testid="content-guides-review-panel"
+        >
+          <div className={styles.emptyCard}>
+            <p className={styles.emptyTitle}>
+              内容草稿与人工审批（K18 · 禁止自动发布）
+            </p>
+            <p className={styles.emptyBody}>
+              未批准草稿默认标记 noindex 且仅已登录管理员可见；站内发布与外部推送严格分离并受{" "}
+              AI_PUBLISH_DISABLED{" "}
+              {draftsState?.config?.publishDisabled === false
+                ? "（已解锁，仍需人工审批）"
+                : "（已锁定，仅内部审核）"}{" "}
+              保护。
+            </p>
+          </div>
+          {draftsLoading && <p className={styles.emptyBody}>正在同步内部草稿…</p>}
+          {draftsError && (
+            <div role="alert" className={`${styles.banner} ${styles.bannerDanger}`}>
+              {draftsError}
+            </div>
+          )}
+          {!draftsLoading &&
+            !draftsError &&
+            (draftsState?.items?.length ?? 0) === 0 && (
+              <div className={styles.emptyCard}>
+                <p className={styles.emptyBody}>
+                  暂无待审内容草稿。filler 市场简报落库后可通过受控草稿接口转为快照绑定草稿进行人工审阅。
+                </p>
+              </div>
+            )}
+          {(draftsState?.items ?? []).map((guide) => (
+            <div key={guide.id}>
+              <MarketGuideView guide={guide} isAuthenticated={Boolean(accountId)} />
+              {guide.status === "draft" && accountId && (
+                <div className={styles.actionsRow}>
+                  <button
+                    type="button"
+                    className={styles.heroBtn}
+                    onClick={() => void handleApproveDraftSitePublish(guide.id)}
+                  >
+                    人工批准站内发布（不自动外推）
+                  </button>
+                </div>
+              )}
+            </div>
+          ))}
+        </section>
       )}
     </section>
   );

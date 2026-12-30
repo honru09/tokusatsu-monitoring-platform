@@ -73,7 +73,7 @@ export function decisionCardSwitchesFromEnv(
 ): DecisionCardSwitches {
   return {
     enabled: parseBoolEnv(env, "DECISION_CARDS_ENABLED", true),
-    shadowMode: parseBoolEnv(env, "DECISION_CARDS_SHADOW", true),
+    shadowMode: parseBoolEnv(env, "DECISION_CARDS_SHADOW", false),
     leaseDurationMs: parseIntEnv(
       env,
       "DECISION_CARD_LEASE_MS",

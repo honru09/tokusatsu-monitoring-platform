@@ -1,7 +1,36 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import styles from "./decision-cards-workspace.module.css";
+
+export type TelemetryEventPayload = {
+  eventType: "impression" | "click" | "reject" | "review_complete";
+  surface: "decision_card" | "search_result" | "review_queue";
+  board?: DecisionBoardKind;
+  itemId?: string;
+  physicalUnitGroupId?: string;
+  rejectReason?: string;
+  reviewDurationMs?: number;
+  searchExperimentId?: string;
+  rankPosition?: number;
+};
+
+export function sendDecisionTelemetryEvents(
+  apiBaseUrl: string,
+  accountId: string,
+  events: readonly TelemetryEventPayload[],
+  fetcher: typeof fetch = fetch,
+): Promise<void> {
+  if (!accountId || events.length === 0) return Promise.resolve();
+  return fetcher(`${apiBaseUrl}/collaboration/telemetry/events`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ accountId, events }),
+    keepalive: true,
+  })
+    .then(() => undefined)
+    .catch(() => undefined);
+}
 
 export type DecisionBoardKind =
   | "japan_value"
@@ -156,6 +185,21 @@ export function DecisionCardsWorkspace({
     Record<string, string>
   >({});
   const [privateFeedback, setPrivateFeedback] = useState<string>("");
+  const reportedImpressionsRef = useRef<Set<string>>(new Set());
+  const cardFirstSeenAtRef = useRef<Map<string, number>>(new Map());
+
+  const emitTelemetry = useCallback(
+    (events: readonly TelemetryEventPayload[]) => {
+      void sendDecisionTelemetryEvents(apiBaseUrl, accountId, events);
+    },
+    [accountId, apiBaseUrl],
+  );
+
+  const measureReviewDurationMs = useCallback((itemId: string): number => {
+    const started = cardFirstSeenAtRef.current.get(itemId);
+    if (!started) return 0;
+    return Math.max(0, Math.round(Date.now() - started));
+  }, []);
 
   const loadBoards = useCallback(async () => {
     if (!accountId) {
@@ -187,12 +231,22 @@ export function DecisionCardsWorkspace({
     }
   }, [initialData, loadBoards]);
 
-  async function handleClaim(itemId: string) {
-    setBusyItemId(itemId);
+  async function handleClaim(card: DecisionCard, rankPosition: number) {
+    emitTelemetry([
+      {
+        eventType: "click",
+        surface: "decision_card",
+        board: card.board,
+        itemId: card.itemId,
+        physicalUnitGroupId: card.physicalUnitGroupId,
+        rankPosition,
+      },
+    ]);
+    setBusyItemId(card.itemId);
     setConflictBanner("");
     try {
       const response = await fetch(
-        `${apiBaseUrl}/collaboration/decision-cards/${encodeURIComponent(itemId)}/claim`,
+        `${apiBaseUrl}/collaboration/decision-cards/${encodeURIComponent(card.itemId)}/claim`,
         {
           method: "POST",
           headers: { "content-type": "application/json" },
@@ -211,6 +265,17 @@ export function DecisionCardsWorkspace({
       if (!response.ok) {
         throw new Error(`认领失败 (${response.status})`);
       }
+      emitTelemetry([
+        {
+          eventType: "review_complete",
+          surface: "decision_card",
+          board: card.board,
+          itemId: card.itemId,
+          physicalUnitGroupId: card.physicalUnitGroupId,
+          reviewDurationMs: measureReviewDurationMs(card.itemId),
+          rankPosition,
+        },
+      ]);
       await loadBoards();
     } catch (reason) {
       setConflictBanner(reason instanceof Error ? reason.message : "认领失败");
@@ -219,12 +284,15 @@ export function DecisionCardsWorkspace({
     }
   }
 
-  async function handleRevokeClaim(itemId: string, returnToNeedsFacts: boolean) {
-    setBusyItemId(itemId);
+  async function handleRevokeClaim(
+    card: DecisionCard,
+    returnToNeedsFacts: boolean,
+  ) {
+    setBusyItemId(card.itemId);
     setConflictBanner("");
     try {
       const response = await fetch(
-        `${apiBaseUrl}/collaboration/decision-cards/${encodeURIComponent(itemId)}/revoke-claim`,
+        `${apiBaseUrl}/collaboration/decision-cards/${encodeURIComponent(card.itemId)}/revoke-claim`,
         {
           method: "POST",
           headers: { "content-type": "application/json" },
@@ -242,17 +310,33 @@ export function DecisionCardsWorkspace({
         setConflictBanner(body.message || "撤销认领失败");
         return;
       }
+      emitTelemetry([
+        {
+          eventType: "reject",
+          surface: "decision_card",
+          board: card.board,
+          itemId: card.itemId,
+          physicalUnitGroupId: card.physicalUnitGroupId,
+          rejectReason: returnToNeedsFacts
+            ? "revoke_needs_facts"
+            : "revoke_claim",
+        },
+      ]);
       await loadBoards();
     } finally {
       setBusyItemId(null);
     }
   }
 
-  async function handleFeedback(itemId: string, code: DecisionFeedbackCode) {
-    setBusyItemId(itemId);
+  async function handleFeedback(
+    card: DecisionCard,
+    code: DecisionFeedbackCode,
+    rankPosition: number,
+  ) {
+    setBusyItemId(card.itemId);
     try {
       const response = await fetch(
-        `${apiBaseUrl}/collaboration/decision-cards/${encodeURIComponent(itemId)}/feedback`,
+        `${apiBaseUrl}/collaboration/decision-cards/${encodeURIComponent(card.itemId)}/feedback`,
         {
           method: "POST",
           headers: { "content-type": "application/json" },
@@ -262,6 +346,28 @@ export function DecisionCardsWorkspace({
       if (!response.ok) {
         throw new Error(`提交反馈失败 (${response.status})`);
       }
+      const durationMs = measureReviewDurationMs(card.itemId);
+      emitTelemetry([
+        {
+          eventType: "reject",
+          surface: "decision_card",
+          board: card.board,
+          itemId: card.itemId,
+          physicalUnitGroupId: card.physicalUnitGroupId,
+          rejectReason: code,
+          rankPosition,
+        },
+        {
+          eventType: "review_complete",
+          surface: "decision_card",
+          board: card.board,
+          itemId: card.itemId,
+          physicalUnitGroupId: card.physicalUnitGroupId,
+          rejectReason: code,
+          reviewDurationMs: durationMs,
+          rankPosition,
+        },
+      ]);
       await loadBoards();
     } catch (reason) {
       setConflictBanner(
@@ -272,13 +378,23 @@ export function DecisionCardsWorkspace({
     }
   }
 
-  async function handleGenerateDraft(itemId: string) {
-    setBusyItemId(itemId);
+  async function handleGenerateDraft(card: DecisionCard, rankPosition: number) {
+    emitTelemetry([
+      {
+        eventType: "click",
+        surface: "decision_card",
+        board: card.board,
+        itemId: card.itemId,
+        physicalUnitGroupId: card.physicalUnitGroupId,
+        rankPosition,
+      },
+    ]);
+    setBusyItemId(card.itemId);
     try {
-      const localTargetRaw = privateTargetByItem[itemId]?.trim();
+      const localTargetRaw = privateTargetByItem[card.itemId]?.trim();
       const parsedTarget = localTargetRaw ? Number(localTargetRaw) : null;
       const response = await fetch(
-        `${apiBaseUrl}/collaboration/decision-cards/${encodeURIComponent(itemId)}/inquiry-draft`,
+        `${apiBaseUrl}/collaboration/decision-cards/${encodeURIComponent(card.itemId)}/inquiry-draft`,
         {
           method: "POST",
           headers: { "content-type": "application/json" },
@@ -295,7 +411,7 @@ export function DecisionCardsWorkspace({
         throw new Error(`生成草稿失败 (${response.status})`);
       }
       const draft = (await response.json()) as InquiryDraftResponse;
-      setDraftsByItem((prev) => ({ ...prev, [itemId]: draft }));
+      setDraftsByItem((prev) => ({ ...prev, [card.itemId]: draft }));
     } catch (reason) {
       setConflictBanner(
         reason instanceof Error ? reason.message : "生成草稿失败",
@@ -344,6 +460,32 @@ export function DecisionCardsWorkspace({
       : activeBoard === "resale_candidate"
         ? data.resaleCandidateBoard
         : data.needsFactsQueue;
+
+  useEffect(() => {
+    if (!accountId || activeList.length === 0) return;
+    const nowMs = Date.now();
+    const pendingImpressions: TelemetryEventPayload[] = [];
+    activeList.forEach((card, index) => {
+      if (!cardFirstSeenAtRef.current.has(card.itemId)) {
+        cardFirstSeenAtRef.current.set(card.itemId, nowMs);
+      }
+      const key = `${activeBoard}:${card.itemId}`;
+      if (!reportedImpressionsRef.current.has(key)) {
+        reportedImpressionsRef.current.add(key);
+        pendingImpressions.push({
+          eventType: "impression",
+          surface: "decision_card",
+          board: card.board,
+          itemId: card.itemId,
+          physicalUnitGroupId: card.physicalUnitGroupId,
+          rankPosition: index + 1,
+        });
+      }
+    });
+    if (pendingImpressions.length > 0) {
+      emitTelemetry(pendingImpressions);
+    }
+  }, [accountId, activeBoard, activeList, emitTelemetry]);
 
   return (
     <section
@@ -477,7 +619,8 @@ export function DecisionCardsWorkspace({
       )}
 
       <div className={styles.grid}>
-        {activeList.map((card) => {
+        {activeList.map((card, cardIndex) => {
+          const rankPosition = cardIndex + 1;
           const isClaimedByMe =
             card.claim?.status === "active" &&
             card.claim.claimedById === accountId;
@@ -609,7 +752,7 @@ export function DecisionCardsWorkspace({
                     className={styles.primaryBtn}
                     data-testid={`claim-btn-${card.itemId}`}
                     disabled={busyItemId === card.itemId || card.isExpired}
-                    onClick={() => void handleClaim(card.itemId)}
+                    onClick={() => void handleClaim(card, rankPosition)}
                   >
                     {isClaimedByOther
                       ? `已被 ${card.claim?.claimedByName} 认领 (尝试抢认)`
@@ -625,7 +768,7 @@ export function DecisionCardsWorkspace({
                     disabled={busyItemId === card.itemId}
                     onClick={() =>
                       void handleRevokeClaim(
-                        card.itemId,
+                        card,
                         card.board === "needs_facts",
                       )
                     }
@@ -639,7 +782,7 @@ export function DecisionCardsWorkspace({
                   className={styles.actionBtn}
                   data-testid={`draft-btn-${card.itemId}`}
                   disabled={busyItemId === card.itemId}
-                  onClick={() => void handleGenerateDraft(card.itemId)}
+                  onClick={() => void handleGenerateDraft(card, rankPosition)}
                 >
                   生成询价草稿
                 </button>
@@ -710,7 +853,9 @@ export function DecisionCardsWorkspace({
                       type="button"
                       className={styles.feedbackChip}
                       data-testid={`fb-${card.itemId}-${entry.code}`}
-                      onClick={() => void handleFeedback(card.itemId, entry.code)}
+                      onClick={() =>
+                        void handleFeedback(card, entry.code, rankPosition)
+                      }
                     >
                       事实: {entry.label}
                     </button>
@@ -721,7 +866,9 @@ export function DecisionCardsWorkspace({
                       type="button"
                       className={styles.feedbackChip}
                       data-testid={`fb-${card.itemId}-${entry.code}`}
-                      onClick={() => void handleFeedback(card.itemId, entry.code)}
+                      onClick={() =>
+                        void handleFeedback(card, entry.code, rankPosition)
+                      }
                     >
                       偏好: {entry.label}
                     </button>

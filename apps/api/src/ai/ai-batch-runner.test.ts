@@ -224,4 +224,20 @@ describe("extractPrismaErrorSummary (R5)", () => {
     expect(details.reason.length).toBeLessThanOrEqual(200);
     expect(extractGatewayErrorDetails(new Error("")).reason).toBe("Error");
   });
+
+  it("R6: treats AI_GATEWAY_DEADLINE_EXCEEDED with GATEWAY_DEADLINE attempt as splittable", () => {
+    const deadlineErr = new ServiceUnavailableException({
+      code: "AI_GATEWAY_DEADLINE_EXCEEDED",
+      message: "AI 模型池已达到本轮时间上限，请重试",
+      attempts: [
+        {
+          provider: "megaseek",
+          model: "deepseek-v4.1-flash",
+          attempt: 1,
+          code: "GATEWAY_DEADLINE",
+        },
+      ],
+    });
+    expect(isSplittableBatchError(deadlineErr)).toBe(true);
+  });
 });

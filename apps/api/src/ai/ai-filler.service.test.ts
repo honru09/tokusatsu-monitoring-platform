@@ -1,4 +1,10 @@
 import { ServiceUnavailableException } from "@nestjs/common";
+import {
+  CategoryIp,
+  ConditionGrade,
+  Manufacturer,
+  ToyType,
+} from "@tokusatsu/db";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   AiFillerService,
@@ -19,6 +25,7 @@ import {
   sanitizeJsonValueForPrisma,
   sanitizeMarketBriefModel,
   sanitizeMarketBriefResult,
+  selectNarrowPeerPrices,
   summarizePrices,
 } from "./ai-filler.service.js";
 
@@ -758,7 +765,10 @@ describe("AiFillerService", () => {
     prisma.aiBrief.findUnique.mockResolvedValue({ id: "already-generated" });
     prisma.item.findMany.mockImplementation(async (args?: { where?: Record<string, unknown>; select?: Record<string, unknown> }) => {
       const selectKeys = Object.keys(args?.select ?? {});
-      if (selectKeys.length === 1 && selectKeys[0] === "priceCurrent") {
+      if (
+        selectKeys.length === 1 && selectKeys[0] === "priceCurrent" ||
+        (selectKeys.includes("priceCurrent") && !selectKeys.includes("source"))
+      ) {
         return [{ priceCurrent: 4000 }];
       }
       const where = args?.where as {
@@ -801,9 +811,9 @@ describe("AiFillerService", () => {
     const defaults = fillerConfigFromEnv({});
     expect(defaults).toMatchObject({
       enabled: true,
-      backfillBatchSize: 24,
-      deepAnalysisBatchSize: 24,
-      duplicateGroupBatchSize: 20,
+      backfillBatchSize: 12,
+      deepAnalysisBatchSize: 12,
+      duplicateGroupBatchSize: 12,
       marketSegmentsPerCycle: 2,
       batchCharBudget: 120_000,
       maxBatchesPerCycle: 2,
@@ -969,10 +979,14 @@ describe("AiFillerService", () => {
           };
         };
       }) => {
-        if (Object.keys(args?.select ?? {}).length === 1 && args?.select?.priceCurrent) {
+        if (
+          (Object.keys(args?.select ?? {}).length === 1 && args?.select?.priceCurrent) ||
+          (args?.select?.priceCurrent && !("source" in (args?.select ?? {})))
+        ) {
           return [{ priceCurrent: 4000 }];
         }
         const doneType = args?.where?.classifications?.none?.classifierType;
+        if (!doneType) return [];
         const failFilter = args?.where?.NOT?.classifications?.some;
         return store.filter((item) => {
           const hasDone = classifications.some(
@@ -1842,5 +1856,94 @@ describe("AiFillerService", () => {
       expect(err.reason).not.toContain("postgres://");
       expect(err.reason).not.toContain("/app/apps");
     }
+  });
+
+  it("R6: narrows peer price buckets by same_product > same_model_series > same_series_line and excludes empty-box/junk outliers", () => {
+    const csmTarget = {
+      id: "target-csm",
+      productId: null,
+      titleRaw: "CSM ファイズドライバー ver.2 仮面ライダー555",
+      normalizedTitle: "CSM ファイズドライバー ver.2",
+      conditionGrade: ConditionGrade.like_new,
+      categoryIp: CategoryIp.kamen_rider,
+      categoryToyType: ToyType.dx_belt,
+    };
+    const peers = [
+      { id: "p1", productId: null, titleRaw: "CSM ファイズドライバー ver.2 美中古", normalizedTitle: "CSM ファイズドライバー ver.2", conditionGrade: ConditionGrade.like_new, priceCurrent: 38_000 },
+      { id: "p2", productId: null, titleRaw: "CSM ファイズドライバー ver.2 未開封", normalizedTitle: "CSM ファイズドライバー ver.2", conditionGrade: ConditionGrade.new_sealed, priceCurrent: 42_000 },
+      { id: "p3", productId: null, titleRaw: "CSM ファイズドライバー ver.2 完品", normalizedTitle: "CSM ファイズドライバー ver.2", conditionGrade: ConditionGrade.used, priceCurrent: 40_000 },
+      { id: "p4", productId: null, titleRaw: "CSM ファイズドライバー 箱のみ 空箱", normalizedTitle: null, conditionGrade: ConditionGrade.used, priceCurrent: 1_500 },
+      { id: "p5", productId: null, titleRaw: "DX ビルドドライバー ジャンク 変身ベルト", normalizedTitle: null, conditionGrade: ConditionGrade.junk, priceCurrent: 900 },
+      { id: "p6", productId: null, titleRaw: "DX ジオウ ジクウドライバー 変身ベルト", normalizedTitle: null, conditionGrade: ConditionGrade.used, priceCurrent: 2_800 },
+    ];
+    const narrowed = selectNarrowPeerPrices(csmTarget, peers);
+    expect(narrowed?.bucketScope).toBe("same_model_series");
+    expect(narrowed?.count).toBe(3);
+    expect(narrowed?.medianJpy).toBe(40_000);
+    expect(narrowed?.minJpy).toBe(38_000);
+
+    const productTarget = { ...csmTarget, productId: "prod-faiz-v2" };
+    const withProd = [
+      { id: "pp1", productId: "prod-faiz-v2", titleRaw: "ファイズ", conditionGrade: ConditionGrade.used, priceCurrent: 35_000 },
+      { id: "pp2", productId: "prod-faiz-v2", titleRaw: "ファイズ", conditionGrade: ConditionGrade.used, priceCurrent: 36_000 },
+      { id: "pp3", productId: "prod-faiz-v2", titleRaw: "ファイズ", conditionGrade: ConditionGrade.used, priceCurrent: 37_000 },
+      ...peers,
+    ];
+    const prodBucket = selectNarrowPeerPrices(productTarget, withProd);
+    expect(prodBucket?.bucketScope).toBe("same_product");
+    expect(prodBucket?.medianJpy).toBe(36_000);
+  });
+
+  it("R6: backfills missing titleZh (even in legacy backfill recovery) and deterministically upgrades S.H.Figuarts unknown categoryToyType", async () => {
+    const prisma = createPrismaMock();
+    const shfItem = makePublicItem({
+      id: "shf-no-title-1",
+      titleRaw: "S.H.Figuarts 真骨彫製法 仮面ライダークウガ マイティフォーム",
+      titleZh: "",
+      categoryIp: CategoryIp.kamen_rider,
+      categoryToyType: ToyType.unknown,
+      manufacturer: Manufacturer.unknown,
+      confidence: 0.85,
+    });
+    prisma.item.findMany
+      .mockResolvedValueOnce([]) // primary backfill empty
+      .mockResolvedValueOnce([shfItem]) // recovery query finds missing titleZh item
+      .mockResolvedValueOnce([{ id: "peer-1", priceCurrent: 9500 }]); // peer query
+    const gateway = {
+      resourceStatus: vi.fn().mockResolvedValue({
+        configured: true,
+        available: true,
+        quotaState: "normal",
+      }),
+      executeJson: vi.fn(),
+    };
+    const productAi = {
+      execute: vi.fn().mockResolvedValue({
+        model: "deepseek-v4.1-flash",
+        data: {
+          items: [
+            {
+              ...makeEnrichment("shf-no-title-1"),
+              titleZh: "S.H.Figuarts 真骨雕 假面骑士空我 全能形态",
+              categoryToyType: ToyType.unknown,
+              confidence: 0.72,
+            },
+          ],
+        },
+      }),
+    };
+    const service = new AiFillerService(
+      prisma as never,
+      gateway as never,
+      productAi as never,
+    );
+    const result = await service.runFillerCycle({ kind: "backfill" });
+    expect(result.processed).toBe(1);
+    const updateCall = prisma.item.update.mock.calls[0]?.[0];
+    expect(updateCall?.data?.titleZh).toBe(
+      "S.H.Figuarts 真骨雕 假面骑士空我 全能形态",
+    );
+    expect(updateCall?.data?.translationStatus).toBe("completed");
+    expect(updateCall?.data?.categoryToyType).toBe(ToyType.figure);
   });
 });

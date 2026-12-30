@@ -10,8 +10,10 @@ import {
   ForbiddenException,
   Injectable,
   NotFoundException,
+  Optional,
   UnauthorizedException,
 } from "@nestjs/common";
+import { PrismaService } from "../prisma.service.js";
 import {
   buildPublishedSitemapXml,
   contentPublishingConfigFromEnv,
@@ -67,6 +69,8 @@ export class ContentPublishingService {
   >();
   private sitemapCache: { xml: string; urls: string[]; builtAt: string } | null =
     null;
+
+  constructor(@Optional() private readonly prisma?: PrismaService) {}
 
   private config() {
     return contentPublishingConfigFromEnv();
@@ -139,6 +143,164 @@ export class ContentPublishingService {
       robotsHeader: "noindex, nofollow, noarchive",
       items: [...this.guides.values()],
     };
+  }
+
+  /**
+   * Lists recent filler-generated market briefs (`AiBrief` with `period='system'`)
+   * eligible to be promoted into internal review drafts. Never auto-publishes.
+   */
+  async listMarketBriefCandidates(accountId?: string) {
+    this.assertAuthorizedActor(accountId);
+    if (!this.prisma || typeof this.prisma.aiBrief?.findMany !== "function") {
+      return { items: [], config: this.config() };
+    }
+    const briefs = await this.prisma.aiBrief.findMany({
+      where: { period: "system" },
+      orderBy: { createdAt: "desc" },
+      take: 32,
+      select: {
+        id: true,
+        periodStart: true,
+        periodEnd: true,
+        model: true,
+        createdAt: true,
+        result: true,
+      },
+    });
+    return {
+      config: this.config(),
+      items: briefs.map((b) => {
+        const res =
+          b.result && typeof b.result === "object" && !Array.isArray(b.result)
+            ? (b.result as Record<string, unknown>)
+            : {};
+        return {
+          briefId: b.id,
+          targetKey: typeof res.targetKey === "string" ? res.targetKey : b.id,
+          kind:
+            res.kind === "weekly_report" ? "weekly_report" : "price_guide",
+          segmentKey:
+            typeof res.segmentKey === "string" ? res.segmentKey : "unknown",
+          titleZh:
+            typeof res.titleZh === "string" ? res.titleZh : "未命名市场简报",
+          summaryZh: typeof res.summaryZh === "string" ? res.summaryZh : "",
+          sampleCount:
+            typeof res.sampleCount === "number" ? res.sampleCount : 0,
+          generatedAt: b.createdAt.toISOString(),
+        };
+      }),
+    };
+  }
+
+  /**
+   * Converts a filler-generated `AiBrief` into an internal snapshot-bound draft
+   * (`status: "draft"`, `noindex`). Human review + `approve-publish` + explicit
+   * `AI_PUBLISH_DISABLED=false` remain mandatory before any live publication.
+   */
+  async createDraftFromMarketBrief(
+    briefId: string,
+    accountId?: string,
+    now = new Date(),
+  ) {
+    const actor = this.assertAuthorizedActor(accountId);
+    if (!this.prisma || typeof this.prisma.aiBrief?.findUnique !== "function") {
+      throw new NotFoundException("市场简报数据源不可用");
+    }
+    const brief = await this.prisma.aiBrief.findUnique({
+      where: { id: briefId },
+      select: {
+        id: true,
+        period: true,
+        periodStart: true,
+        createdAt: true,
+        result: true,
+      },
+    });
+    if (!brief) {
+      throw new NotFoundException(`市场简报 ${briefId} 不存在`);
+    }
+    const res =
+      brief.result && typeof brief.result === "object" && !Array.isArray(brief.result)
+        ? (brief.result as Record<string, unknown>)
+        : {};
+    const stats =
+      res.overallPriceStatsJpy &&
+      typeof res.overallPriceStatsJpy === "object" &&
+      !Array.isArray(res.overallPriceStatsJpy)
+        ? (res.overallPriceStatsJpy as Record<string, unknown>)
+        : {};
+    const kind: ContentGuideKind =
+      res.kind === "weekly_report" ? "weekly_report" : "price_guide";
+    const segmentKey =
+      typeof res.segmentKey === "string" && res.segmentKey.trim()
+        ? res.segmentKey.trim()
+        : brief.id;
+    const titleZh =
+      typeof res.titleZh === "string" && res.titleZh.trim()
+        ? res.titleZh.trim()
+        : `特摄行情简报 (${segmentKey})`;
+    const summaryZh =
+      typeof res.summaryZh === "string" && res.summaryZh.trim()
+        ? res.summaryZh.trim()
+        : `基于公开在售样本整理的 ${segmentKey} 市场参考。`;
+    const highlights = Array.isArray(res.weeklyHighlightsZh)
+      ? res.weeklyHighlightsZh.map(String).filter(Boolean)
+      : [];
+    const risks = Array.isArray(res.risksZh)
+      ? res.risksZh.map(String).filter(Boolean)
+      : [];
+    const bodyZh = [
+      summaryZh,
+      highlights.length > 0 ? `重点观察：${highlights.join("；")}` : "",
+      risks.length > 0 ? `风险提示：${risks.join("；")}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+
+    const sampleCount = Math.max(
+      0,
+      Math.floor(Number(res.sampleCount ?? stats.count ?? 0) || 0),
+    );
+    const medianJpy = Math.max(1, Math.round(Number(stats.medianJpy ?? 1) || 1));
+    const p25Jpy = Math.max(1, Math.round(Number(stats.p25Jpy ?? medianJpy) || medianJpy));
+    const p75Jpy = Math.max(p25Jpy, Math.round(Number(stats.p75Jpy ?? medianJpy) || medianJpy));
+    const dateSlug = brief.periodStart.toISOString().slice(0, 10);
+
+    return this.createDraft(
+      {
+        accountId: actor,
+        canonicalSlug: `${kind.replace("_", "-")}/${segmentKey}-${dateSlug}`,
+        kind,
+        titleZh,
+        summaryZh,
+        bodyZh,
+        evidenceCitations: [`ai_brief:${brief.id}`],
+        containsPrivateOrSellerAssets: false,
+        snapshot: {
+          snapshotId: `brief-${brief.id}`,
+          frozenAt: brief.createdAt.toISOString(),
+          feeBasis: "mixed_explicit",
+          currentPeriodSampleCount: sampleCount,
+          priorPeriodSampleCount: null,
+          medianJpy,
+          p25Jpy,
+          p75Jpy,
+          priorMedianJpy: null,
+          sourceCoverageStable: sampleCount >= 20,
+          singleSourceOnly: false,
+          sources: [
+            {
+              sourceKey: "public_market_aggregate",
+              derivedPublishAllowed: true,
+              rightsExpiresAt: new Date(
+                now.getTime() + 30 * 86_400_000,
+              ).toISOString(),
+            },
+          ],
+        },
+      },
+      now,
+    );
   }
 
   getDraft(id: string, accountId?: string) {

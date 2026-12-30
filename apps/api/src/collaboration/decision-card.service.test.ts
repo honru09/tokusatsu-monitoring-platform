@@ -337,4 +337,76 @@ describe("K13 DecisionCardService", () => {
     // Zero outbound HTTP calls to any seller messaging / bidding / purchase endpoints
     expect(fetchSpy).not.toHaveBeenCalled();
   });
+
+  it("R6: records recommendation telemetry (impressions/clicks/reject reasons/review duration) and computes K17 search-gain baseline", async () => {
+    const telemetryStore: Array<Record<string, unknown>> = [];
+    const prisma = {
+      recommendationTelemetryEvent: {
+        createMany: vi.fn(async ({ data }: { data: Array<Record<string, unknown>> }) => {
+          const now = new Date("2026-12-30T08:00:00Z");
+          for (const row of data) {
+            telemetryStore.push({ ...row, createdAt: now });
+          }
+          return { count: data.length };
+        }),
+        findMany: vi.fn(async () => telemetryStore),
+      },
+    };
+    const service = new DecisionCardService(prisma as never);
+
+    const rec = await service.recordTelemetryEvents({
+      accountId: "wang",
+      events: [
+        { eventType: "impression", surface: "decision_card", board: "japan_value", itemId: "item-1", physicalUnitGroupId: "grp-1", searchExperimentId: "k17-exp-a", rankPosition: 1 },
+        { eventType: "impression", surface: "decision_card", board: "japan_value", itemId: "item-2", physicalUnitGroupId: "grp-2", searchExperimentId: "k17-exp-a", rankPosition: 2 },
+        { eventType: "impression", surface: "decision_card", board: "needs_facts", itemId: "item-3", physicalUnitGroupId: "grp-3", searchExperimentId: "k17-exp-b", rankPosition: 1 },
+        { eventType: "click", surface: "decision_card", board: "japan_value", itemId: "item-1", physicalUnitGroupId: "grp-1", searchExperimentId: "k17-exp-a", rankPosition: 1 },
+        { eventType: "review_complete", surface: "decision_card", board: "japan_value", itemId: "item-1", physicalUnitGroupId: "grp-1", reviewDurationMs: 12_500, searchExperimentId: "k17-exp-a" },
+        { eventType: "reject", surface: "decision_card", board: "japan_value", itemId: "item-2", physicalUnitGroupId: "grp-2", rejectReason: "parts_as_complete", searchExperimentId: "k17-exp-a" },
+        { eventType: "review_complete", surface: "decision_card", board: "japan_value", itemId: "item-2", physicalUnitGroupId: "grp-2", rejectReason: "parts_as_complete", reviewDurationMs: 4_500, searchExperimentId: "k17-exp-a" },
+      ],
+    });
+    expect(rec.recorded).toBe(7);
+
+    const baseline = await service.telemetryBaseline({
+      windowDays: 7,
+      now: new Date("2026-12-30T09:00:00Z"),
+    });
+    expect(baseline.impressions).toBe(3);
+    expect(baseline.uniqueImpressedItems).toBe(3);
+    expect(baseline.clicks).toBe(1);
+    expect(baseline.ctr).toBeCloseTo(1 / 3, 3);
+    expect(baseline.rejects).toBe(1);
+    expect(baseline.rejectReasonBreakdown).toEqual({ parts_as_complete: 1 });
+    expect(baseline.reviewCompletions).toBe(2);
+    expect(baseline.reviewDurationMs).toMatchObject({
+      count: 2,
+      avgMs: 8_500,
+      p50Ms: 4_500,
+      p95Ms: 12_500,
+    });
+    expect(baseline.byBoard.japan_value).toMatchObject({
+      impressions: 2,
+      clicks: 1,
+      rejects: 1,
+      ctr: 0.5,
+    });
+    expect(baseline.searchGainByExperiment).toEqual([
+      expect.objectContaining({
+        experimentId: "k17-exp-a",
+        impressions: 2,
+        uniqueImpressedItems: 2,
+        clicks: 1,
+        rejects: 1,
+        ctr: 0.5,
+        avgReviewDurationMs: 8_500,
+      }),
+      expect.objectContaining({
+        experimentId: "k17-exp-b",
+        impressions: 1,
+        clicks: 0,
+        ctr: 0,
+      }),
+    ]);
+  });
 });
