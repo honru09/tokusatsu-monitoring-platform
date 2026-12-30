@@ -938,6 +938,18 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
   private cleanWindowRecoveryTimer?: ReturnType<typeof setInterval>;
   private lastKnownQuotaState: GatewayQuotaState = "normal";
   private lastUncertainReconcileAtMs = 0;
+  private fillerQuotaCache:
+    | {
+        expiresAtMs: number;
+        value: {
+          configured: boolean;
+          available: boolean;
+          quotaState: GatewayQuotaState;
+          resetAt: string;
+          ledger: ReturnType<AccountQuotaLedger["snapshot"]>;
+        };
+      }
+    | undefined;
   private uncertainReconciliationStats = {
     reconciledCount: 0,
     releasedTokens: 0,
@@ -1158,6 +1170,75 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
 
   configured() {
     return this.providers().length > 0;
+  }
+
+  /**
+   * R10: Lightweight quota/state snapshot for filler cycle pre-checks. Avoids
+   * running the full 7-query resourceStatus + K16 dashboard build on every
+   * cycle start while keeping a short 5s TTL cache and exact UTC day boundaries.
+   */
+  async fillerQuotaSnapshot(now = new Date()) {
+    const nowMs = now.getTime();
+    if (this.fillerQuotaCache && this.fillerQuotaCache.expiresAtMs > nowMs) {
+      return this.fillerQuotaCache.value;
+    }
+    const activePrimary = this.providers()[0]?.id ?? primaryProvider();
+    if (activePrimary !== "megaseek") {
+      const full = await this.resourceStatus();
+      return {
+        configured: full.configured,
+        available: full.available,
+        quotaState: (
+          "quotaState" in full &&
+          (full.quotaState === "normal" ||
+            full.quotaState === "degraded" ||
+            full.quotaState === "stopped")
+            ? full.quotaState
+            : full.available
+              ? "normal"
+              : "stopped"
+        ) as GatewayQuotaState,
+        resetAt: "resetAt" in full ? String(full.resetAt ?? "") : nextUtcDay(now).toISOString(),
+        ledger: this.quotaLedger.snapshot({ now }),
+      };
+    }
+    const policy = megaseekResourcePolicy();
+    const day = new Date(
+      Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()),
+    );
+    const today = await this.prisma.aiRun
+      .aggregate({
+        where: { quotaGroup: policy.group, startedAt: { gte: day } },
+        _sum: { quotaReservation: true },
+      })
+      .catch(() => ({ _sum: { quotaReservation: 0 } }));
+    const todayTokens = Number(today._sum.quotaReservation ?? 0);
+    const quotaState = resolveDailyQuotaState(
+      todayTokens,
+      policy.dailyTokenLimit,
+      policy.backgroundDegradeThresholdRatio,
+      policy.backgroundStopThresholdRatio,
+    );
+    this.lastKnownQuotaState = quotaState;
+    const ledger = this.quotaLedger.snapshot({ now });
+    const exhausted = this.quotaLedger.isExhausted(now);
+    const effectiveQuotaState = exhausted.exhausted
+      ? ("stopped" as const)
+      : quotaState;
+    const switches = readAiOpsSwitches();
+    const value = {
+      configured: this.configured(),
+      available:
+        this.configured() &&
+        !switches.egressDisabled &&
+        !exhausted.exhausted &&
+        todayTokens < policy.dailyTokenLimit,
+      quotaState: effectiveQuotaState,
+      resetAt: nextUtcDay(now).toISOString(),
+      ledger,
+    };
+    this.fillerQuotaCache = { expiresAtMs: nowMs + 5_000, value };
+    return value;
   }
 
   configuredProviderIds() {
@@ -1639,6 +1720,7 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
       effectiveBgConcurrency: admission.limits.effectiveBgConcurrency,
       borrowedSlot: admission.limits.borrowedSlot,
       borrowBlockedReason: admission.limits.borrowBlockedReason,
+      slotUtilization15m: admission.slotUtilization15m,
       remainingLocalBudget: remainingDailyBudget,
       remainingDailyBudget,
       dailyUsageRatio,
@@ -1760,12 +1842,18 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
         requestsByBucket,
         totalAttempts: totalRequests,
         uniqueTasks: totalRequests,
-        rollingRpmPeak: tokenBucket.recentWindowRequests,
-        inFlightSlotSeconds: totalRequests * 15,
-        totalAvailableSlotSeconds: Math.max(
-          1,
-          admission.limits.maxConcurrency * 86_400,
+        rollingRpmPeak: Math.max(
+          tokenBucket.recentWindowRequests,
+          admission.recentWindowCount,
         ),
+        inFlightSlotSeconds:
+          admission.slotUtilization15m.inFlightSlotSeconds > 0
+            ? admission.slotUtilization15m.inFlightSlotSeconds
+            : totalRequests * 15,
+        totalAvailableSlotSeconds:
+          admission.slotUtilization15m.inFlightSlotSeconds > 0
+            ? Math.max(1, admission.slotUtilization15m.availableSlotSeconds)
+            : Math.max(1, admission.limits.maxConcurrency * 86_400),
         nonEmptyQueueMinutes: totalRequests > 0 ? Math.min(1440, totalRequests) : 0,
         reachableTokens: todayTokens + forecast.reachableTokens,
         unusedQuotaBreakdown: {

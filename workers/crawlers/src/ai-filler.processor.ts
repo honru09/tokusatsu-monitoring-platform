@@ -154,7 +154,7 @@ export async function processAiFiller(
   const timeoutMs = Math.max(
     60_000,
     Math.min(
-      Number(process.env.AI_GATEWAY_CLIENT_TIMEOUT_MS ?? 270_000),
+      Number(process.env.AI_GATEWAY_CLIENT_TIMEOUT_MS ?? 300_000),
       420_000,
     ),
   );
@@ -194,6 +194,27 @@ export async function processAiFiller(
         skipped: error.reason,
         deferred: true,
         retryAfter: error.retryAt.toISOString(),
+      } as const;
+    }
+    const isCycleTimeout =
+      error instanceof Error &&
+      (error.name === "TimeoutError" ||
+        error.name === "AbortError" ||
+        /\b(?:timeout|aborted)\b/i.test(error.message));
+    if (isCycleTimeout) {
+      // R10: A single slow filler cycle HTTP timeout must NOT globally freeze
+      // all 3 concurrent worker slots for 60s. Return deferred without setting
+      // global fillerPausedUntilMs so sibling slots keep feeding MegaSeek.
+      console.warn(
+        JSON.stringify({
+          event: "ai_filler_cycle_timeout_deferred",
+          timeoutMs,
+          error: String(error).slice(0, 300),
+        }),
+      );
+      return {
+        skipped: "ai_filler_cycle_timeout",
+        deferred: true,
       } as const;
     }
     fillerPausedUntilMs = nowFn() + 60_000;

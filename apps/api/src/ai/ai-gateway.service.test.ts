@@ -1615,7 +1615,21 @@ describe("AI task timeout budgets", () => {
         expect(rolledBack.effectiveBgConcurrency).toBe(2);
         expect(rolledBack.borrowedSlot).toBe(false);
         expect(rolledBack.borrowBlockedReason).toBe("disabled");
+        // R10: slotUtilization15m is exposed both top-level and inside admission
+        expect(rolledBack.slotUtilization15m).toBeDefined();
+        expect(rolledBack.slotUtilization15m).toEqual(
+          rolledBack.admission.slotUtilization15m,
+        );
+        expect(rolledBack.slotUtilization15m.windowSeconds).toBe(900);
       }
+
+      // R10: lightweight fillerQuotaSnapshot caches for 5s and avoids full resourceStatus queries
+      prisma.aiRun.aggregate.mockClear();
+      const snap1 = await gateway.fillerQuotaSnapshot(new Date());
+      const snap2 = await gateway.fillerQuotaSnapshot(new Date());
+      expect(snap1.quotaState).toBe("normal");
+      expect(snap2.quotaState).toBe("normal");
+      expect(prisma.aiRun.aggregate).toHaveBeenCalledTimes(1);
     } finally {
       vi.useRealTimers();
     }

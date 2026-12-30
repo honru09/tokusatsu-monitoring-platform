@@ -141,6 +141,10 @@ export class AiController {
         "borrowBlockedReason" in resources
           ? resources.borrowBlockedReason
           : (filler?.borrowBlockedReason ?? null),
+      slotUtilization15m:
+        "slotUtilization15m" in resources
+          ? resources.slotUtilization15m
+          : (filler?.slotUtilization15m ?? null),
       tokenBucket:
         "tokenBucket" in resources ? resources.tokenBucket : null,
       filler,

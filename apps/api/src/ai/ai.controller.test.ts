@@ -271,6 +271,11 @@ describe("AiController internal endpoints", () => {
         effectiveBgConcurrency: 3,
         borrowedSlot: true,
         borrowBlockedReason: null,
+        slotUtilization15m: {
+          windowSeconds: 900,
+          utilizationRatio: 0.91,
+          avgConcurrency: 2.73,
+        },
         tokenBucket: { effectiveBackgroundRpm: 8 },
       }),
     };
@@ -296,6 +301,10 @@ describe("AiController internal endpoints", () => {
       effectiveBgConcurrency: 3,
       borrowedSlot: true,
       borrowBlockedReason: null,
+      slotUtilization15m: expect.objectContaining({
+        windowSeconds: 900,
+        utilizationRatio: 0.91,
+      }),
       recentHourSettledTokens: 2_700_000,
       recentHourSettledRatePerDay: 64_800_000,
       filler: expect.objectContaining({

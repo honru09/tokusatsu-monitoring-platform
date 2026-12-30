@@ -564,4 +564,72 @@ describe("K05 Global Concurrency, Rolling-Window Pacing & Redis Fail-Closed", ()
     controller.setBackgroundRpmLimit(7);
     expect(controller.effectiveLimits("normal", nowMs).backgroundRpmLimit).toBe(7);
   });
+
+  it("R10: tracks true activeCount/recentWindowCount in Redis mode and computes exact 15-minute in-flight slot-second utilization", async () => {
+    let nowMs = Date.UTC(2026, 11, 30, 13, 0, 0);
+    const redis = new MockAdmissionRedis(nowMs);
+    const controller = new GlobalAiAdmissionController({
+      redis,
+      redisRequired: true,
+      backgroundMaxConcurrency: 2,
+      idleSlotBorrowEnabled: true,
+      idleSlotBorrowIdleMs: 60_000,
+      leaseMs: 60_000,
+      now: () => nowMs,
+    });
+
+    // Advance 60s so 3rd slot borrow is active (createdAtMs = 13:00:00, now = 13:01:00)
+    nowMs += 60_000;
+    redis.serverNowMs = nowMs;
+
+    // Acquire 3 concurrent background leases in Redis mode
+    const a1 = await controller.tryAcquire({ priority: "background" });
+    const a2 = await controller.tryAcquire({ priority: "background" });
+    const a3 = await controller.tryAcquire({ priority: "background" });
+    expect(a1.granted && a2.granted && a3.granted).toBe(true);
+
+    // Redis-mode diagnostics MUST reflect real activeCount=3, activeBackgroundCount=3 (no longer stuck at 0!)
+    const midDiag = controller.localDiagnostics(nowMs, "normal");
+    expect(midDiag.mode).toBe("redis");
+    expect(midDiag.activeCount).toBe(3);
+    expect(midDiag.activeBackgroundCount).toBe(3);
+    expect(midDiag.recentWindowCount).toBe(3);
+    expect(midDiag.recentBackgroundCount).toBe(3);
+
+    // Hold all 3 slots for 30s -> 90 slot-seconds of full 3-slot saturation
+    nowMs += 30_000;
+    redis.serverNowMs = nowMs;
+    if (a1.granted && a2.granted && a3.granted) {
+      await a1.lease.release();
+      // Hold remaining 2 slots for another 10s -> +20 slot-seconds
+      nowMs += 10_000;
+      redis.serverNowMs = nowMs;
+      await a2.lease.release();
+      await a3.lease.release();
+    }
+
+    // Leave 20s idle after release -> total elapsed since createdAt = 120s
+    // (60s warmup idle + 30s @ 3 slots + 10s @ 2 slots + 20s idle = 110 slot-sec out of 360 available)
+    nowMs += 20_000;
+    redis.serverNowMs = nowMs;
+    const afterDiag = controller.localDiagnostics(nowMs, "normal");
+    expect(afterDiag.activeCount).toBe(0);
+    expect(afterDiag.activeBackgroundCount).toBe(0);
+    expect(afterDiag.slotUtilization15m).toMatchObject({
+      windowSeconds: 900,
+      effectiveWindowSeconds: 120,
+      inFlightSlotSeconds: 110,
+      bgInFlightSlotSeconds: 110,
+      availableSlotSeconds: 360,
+      effectiveBgAvailableSlotSeconds: 360,
+      fullSaturationSeconds: 30,
+      activeBusySeconds: 40,
+      zeroActiveIdleSeconds: 80,
+      completedRequests: 3,
+    });
+    expect(afterDiag.slotUtilization15m.utilizationRatio).toBeCloseTo(110 / 360, 3);
+    expect(afterDiag.slotUtilization15m.avgConcurrency).toBeCloseTo(110 / 120, 2);
+    expect(afterDiag.slotUtilization15m.avgServiceSeconds).toBeCloseTo(110 / 3, 1);
+    expect(afterDiag.slotUtilization15m.effectiveRpm).toBeCloseTo(1.5, 2);
+  });
 });
