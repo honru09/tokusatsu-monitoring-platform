@@ -110,9 +110,15 @@ services:
       - key: AI_MODEL_TIMEOUT_MS
         value: "60000"
       - key: AI_BACKGROUND_MODEL_TIMEOUT_MS
-        value: "90000"
+        value: "120000"
+      - key: AI_BACKGROUND_MODEL_TIMEOUT_CEILING_MS
+        value: "180000"
       - key: AI_GATEWAY_DEADLINE_MS
         value: "240000"
+      - key: AI_UNCERTAIN_SETTLE_AFTER_MS
+        value: "600000"
+      - key: AI_UNCERTAIN_TIMEOUT_SETTLE_RATIO
+        value: "0.35"
       - key: AI_HTTP_RETRIES
         value: "2"
       - key: AI_FILLER_ENABLED
@@ -126,23 +132,25 @@ services:
       - key: AI_FILLER_MARKET_CONTENT_ENABLED
         value: "true"
       - key: AI_FILLER_BACKFILL_BATCH_SIZE
-        value: "12"
+        value: "6"
       - key: AI_FILLER_DEEP_ANALYSIS_BATCH_SIZE
-        value: "12"
+        value: "6"
       - key: AI_FILLER_DUPLICATE_GROUP_BATCH_SIZE
-        value: "12"
+        value: "8"
       - key: AI_FILLER_MARKET_SEGMENTS_PER_CYCLE
         value: "2"
       - key: AI_FILLER_BATCH_CHAR_BUDGET
         value: "120000"
       - key: AI_FILLER_MAX_BATCHES_PER_CYCLE
-        value: "2"
+        value: "4"
       - key: AI_FILLER_BATCH_CONCURRENCY
         value: "2"
       - key: AI_FILLER_CYCLE_TIME_BUDGET_MS
         value: "180000"
       - key: AI_FILLER_FAILURE_COOLDOWN_MS
         value: "21600000"
+      - key: AI_FILLER_MARKET_RETRY_COOLDOWN_MS
+        value: "900000"
       - key: BACKGROUND_AI_MAX_CONCURRENCY
         value: "2"
       - key: AI_CHAT_PLANNER_ENABLED
@@ -286,7 +294,7 @@ services:
       - key: AI_FILLER_IDLE_BACKOFF_MS
         value: "60000"
       - key: AI_FILLER_MAX_BATCHES_PER_CYCLE
-        value: "2"
+        value: "4"
       - key: AI_FILLER_RPM
         value: "9"
       - key: AI_FILLER_CONCURRENCY

@@ -79,9 +79,12 @@ import {
   type ProviderRuntime,
 } from "./ai-provider-registry.js";
 import {
-  AiSdkHttpError,
   isSafeExternalImageUrl,
 } from "./ai-sdk-model.client.js";
+import {
+  computeRecommendationTelemetryBaseline,
+  type RecommendationTelemetryRow,
+} from "../collaboration/decision-card.service.js";
 import {
   responseSchemaIdentity,
   responseSchemaIdentityHash,
@@ -146,6 +149,21 @@ export type AiGatewayResult<T> = {
   confidence: number | null;
 };
 
+export function backgroundModelTimeoutCeilingMs(
+  env: Record<string, string | undefined> = process.env,
+) {
+  const configured = Number(
+    env.AI_BACKGROUND_MODEL_TIMEOUT_CEILING_MS ?? 180_000,
+  );
+  return Math.max(
+    60_000,
+    Math.min(
+      Number.isFinite(configured) ? Math.floor(configured) : 180_000,
+      240_000,
+    ),
+  );
+}
+
 export function modelTimeoutForTask(task: AiTask) {
   const translationOnly = task === "translation";
   const batchAnalysis =
@@ -162,7 +180,7 @@ export function modelTimeoutForTask(task: AiTask) {
       : (process.env.AI_MODEL_TIMEOUT_MS ?? legacyTimeout),
   );
   const fallback = background ? defaultBg : 30_000;
-  const ceiling = background ? 120_000 : 30_000;
+  const ceiling = background ? backgroundModelTimeoutCeilingMs() : 30_000;
   return Math.max(
     5_000,
     Math.min(Number.isFinite(configured) ? configured : fallback, ceiling),
@@ -195,25 +213,49 @@ const NON_BILLED_FAILURE_CODES = new Set([
 /**
  * Computes a realistic bounded uncertain token hold when an upstream request
  * was dispatched to MegaSeek and timed out / errored without returning usage.
- * Avoids the ~3x Japanese UTF-8 byte inflation of conservativeTextTokenReservation
- * while staying safely above expected actual consumption.
+ * Distinguishes ASCII JSON (~0.35 tok/char) from CJK/non-ASCII (~1.0 tok/char)
+ * to avoid both UTF-8 3x inflation and ASCII 2x over-counting while bounding
+ * partial output for aborted timeouts.
  */
 export function estimatedUncertainTokenHold(
   messages: ReadonlyArray<{ content: string }>,
   maxTokens: number,
   fallbackReservation: number,
 ): number {
-  const totalChars = messages.reduce(
-    (sum, msg) => sum + (typeof msg.content === "string" ? msg.content.length : 0),
-    0,
-  );
-  const inputUpperBound = Math.ceil(totalChars * 1.25);
+  let asciiChars = 0;
+  let nonAsciiChars = 0;
+  for (const msg of messages) {
+    if (typeof msg.content !== "string") continue;
+    for (let i = 0; i < msg.content.length; i += 1) {
+      if (msg.content.charCodeAt(i) <= 0x7f) asciiChars += 1;
+      else nonAsciiChars += 1;
+    }
+  }
+  const inputBound = Math.ceil(asciiChars * 0.35 + nonAsciiChars * 1.0);
   const partialOutputBound = Math.min(
-    8_192,
-    Math.max(1_024, Math.ceil(Math.max(0, maxTokens) * 0.5)),
+    4_096,
+    Math.max(512, Math.ceil(Math.max(0, maxTokens) * 0.35)),
   );
-  const estimated = inputUpperBound + partialOutputBound + 512;
+  const estimated = inputBound + partialOutputBound + 256;
   return Math.max(1, Math.min(Math.max(1, Math.ceil(fallbackReservation)), estimated));
+}
+
+export function uncertainReconcilePolicy(
+  env: Record<string, string | undefined> = process.env,
+) {
+  const rawAfterMs = Number(env.AI_UNCERTAIN_SETTLE_AFTER_MS ?? 600_000);
+  const settleAfterMs = Math.max(
+    60_000,
+    Math.min(
+      Number.isFinite(rawAfterMs) ? Math.floor(rawAfterMs) : 600_000,
+      3_600_000,
+    ),
+  );
+  const rawRatio = Number(env.AI_UNCERTAIN_TIMEOUT_SETTLE_RATIO ?? 0.35);
+  const timeoutSettleRatio = Number.isFinite(rawRatio)
+    ? Math.max(0, Math.min(1, rawRatio))
+    : 0.35;
+  return { settleAfterMs, timeoutSettleRatio };
 }
 
 function isZhipuFreeResourceExpired(now = new Date()): boolean {
@@ -651,8 +693,6 @@ class ModelCallError extends Error {
   }
 }
 
-// cleanJson removed in K06: replaced by strict single-JSON extractor extractSingleJsonObject().
-
 /**
  * OpenAI-compatible providers do not agree on the shape of message content.
  * Keep only actual textual content; reasoning-only responses are deliberately
@@ -894,6 +934,13 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
   private admissionRedis?: Redis;
   private cleanWindowRecoveryTimer?: ReturnType<typeof setInterval>;
   private lastKnownQuotaState: GatewayQuotaState = "normal";
+  private lastUncertainReconcileAtMs = 0;
+  private uncertainReconciliationStats = {
+    reconciledCount: 0,
+    releasedTokens: 0,
+    settledEstimatedTokens: 0,
+    lastReconciledAt: null as string | null,
+  };
   constructor(private readonly prisma: PrismaService) {}
 
   setAdmissionRedisClient(
@@ -951,7 +998,7 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
 
   async reconcileInterruptedRuns(now = new Date()) {
     const graceMs = Math.max(5 * 60_000, this.gatewayDeadlineMs() + 60_000);
-    return this.prisma.aiRun.updateMany({
+    const recovered = await this.prisma.aiRun.updateMany({
       where: {
         status: "running",
         startedAt: { lt: new Date(now.getTime() - graceMs) },
@@ -963,6 +1010,147 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
         completedAt: now,
       },
     });
+    await this.reconcileAgedUncertainRuns(now, { force: true }).catch(
+      () => undefined,
+    );
+    return recovered;
+  }
+
+  /**
+   * R7: Reconciles aged uncertain timeout/interrupted holds for today's UTC day
+   * so timed-out pre-reservations never linger indefinitely and inflate booked
+   * usage 7x above real settled tokens.
+   * - Non-billed codes / immediate interrupts (latency < 2s) release to 0.
+   * - Dispatched timeouts (TIMEOUT / GATEWAY_DEADLINE / NETWORK) settle a
+   *   realistic prompt-processing ratio into inputTokens/quotaReservation and
+   *   release the excess hold.
+   */
+  async reconcileAgedUncertainRuns(
+    now = new Date(),
+    options: { force?: boolean } = {},
+  ): Promise<{
+    reconciledCount: number;
+    releasedTokens: number;
+    settledEstimatedTokens: number;
+  }> {
+    const nowMs = now.getTime();
+    if (!options.force && nowMs - this.lastUncertainReconcileAtMs < 30_000) {
+      return {
+        reconciledCount: 0,
+        releasedTokens: 0,
+        settledEstimatedTokens: 0,
+      };
+    }
+    if (
+      typeof this.prisma.aiRun?.findMany !== "function" ||
+      typeof this.prisma.aiRun?.update !== "function"
+    ) {
+      return {
+        reconciledCount: 0,
+        releasedTokens: 0,
+        settledEstimatedTokens: 0,
+      };
+    }
+    this.lastUncertainReconcileAtMs = nowMs;
+
+    const policy = megaseekResourcePolicy();
+    const { settleAfterMs, timeoutSettleRatio } = uncertainReconcilePolicy();
+    const day = new Date(
+      Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()),
+    );
+    const cutoff = new Date(nowMs - settleAfterMs);
+
+    const agedRuns = (await this.prisma.aiRun
+      .findMany({
+        where: {
+          quotaGroup: policy.group,
+          status: "failed",
+          quotaReservation: { gt: 0 },
+          inputTokens: null,
+          outputTokens: null,
+          startedAt: { gte: day },
+          OR: [
+            { completedAt: { lt: cutoff } },
+            { completedAt: null, startedAt: { lt: cutoff } },
+          ],
+        },
+        select: {
+          id: true,
+          errorCode: true,
+          latencyMs: true,
+          quotaReservation: true,
+        },
+        orderBy: { startedAt: "asc" },
+        take: 500,
+      })
+      .catch(() => [])) as Array<{
+      id: string;
+      errorCode?: string | null;
+      latencyMs?: number | null;
+      quotaReservation?: number | null;
+    }>;
+
+    if (agedRuns.length === 0) {
+      return {
+        reconciledCount: 0,
+        releasedTokens: 0,
+        settledEstimatedTokens: 0,
+      };
+    }
+
+    let reconciledCount = 0;
+    let releasedTokens = 0;
+    let settledEstimatedTokens = 0;
+
+    for (const row of agedRuns) {
+      const reserved = Math.max(0, Math.floor(Number(row.quotaReservation ?? 0)));
+      if (reserved <= 0) continue;
+      const errCode = row.errorCode ?? "";
+      const pureRelease =
+        NON_BILLED_FAILURE_CODES.has(errCode) ||
+        (errCode === "PROCESS_INTERRUPTED" &&
+          (row.latencyMs == null || row.latencyMs < 2_000));
+      const estimatedSettled = pureRelease
+        ? 0
+        : Math.round(reserved * timeoutSettleRatio);
+      const released = Math.max(0, reserved - estimatedSettled);
+
+      try {
+        await this.prisma.aiRun.update({
+          where: { id: row.id },
+          data:
+            estimatedSettled > 0
+              ? {
+                  quotaReservation: estimatedSettled,
+                  inputTokens: estimatedSettled,
+                  outputTokens: 0,
+                }
+              : {
+                  quotaReservation: 0,
+                },
+        });
+        reconciledCount += 1;
+        releasedTokens += released;
+        settledEstimatedTokens += estimatedSettled;
+      } catch {
+        // Best-effort per-row reconciliation; continue with remaining rows.
+      }
+    }
+
+    if (reconciledCount > 0) {
+      this.uncertainReconciliationStats = {
+        reconciledCount:
+          this.uncertainReconciliationStats.reconciledCount + reconciledCount,
+        releasedTokens:
+          this.uncertainReconciliationStats.releasedTokens + releasedTokens,
+        settledEstimatedTokens:
+          this.uncertainReconciliationStats.settledEstimatedTokens +
+          settledEstimatedTokens,
+        lastReconciledAt: now.toISOString(),
+      };
+    }
+
+    return { reconciledCount, releasedTokens, settledEstimatedTokens };
   }
 
   configured() {
@@ -1045,35 +1233,69 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
 
     const policy = megaseekResourcePolicy();
     const now = new Date();
+    await this.reconcileAgedUncertainRuns(now).catch(() => undefined);
     const oneHourAgo = new Date(now.getTime() - 3_600_000);
     const recentWindowStart = oneHourAgo > day ? oneHourAgo : day;
-    const [today, recentHour, byTaskRows] = await Promise.all([
-      this.prisma.aiRun.aggregate({
-        where: { quotaGroup: policy.group, startedAt: { gte: day } },
-        _sum: { quotaReservation: true },
-      }),
-      this.prisma.aiRun.aggregate({
-        where: {
-          quotaGroup: policy.group,
-          startedAt: { gte: recentWindowStart },
-        },
-        _sum: { quotaReservation: true },
-      }),
-      typeof this.prisma.aiRun.groupBy === "function"
-        ? this.prisma.aiRun
-            .groupBy({
-              by: ["task", "status"],
-              where: { quotaGroup: policy.group, startedAt: { gte: day } },
-              _sum: {
-                quotaReservation: true,
-                inputTokens: true,
-                outputTokens: true,
-              },
-              _count: { _all: true },
-            })
-            .catch(() => [])
-        : Promise.resolve([]),
-    ]);
+    const canGroupBy = typeof this.prisma.aiRun.groupBy === "function";
+    const [today, recentHour, byTaskRows, recentByStatusRows, todayErrorRows] =
+      await Promise.all([
+        this.prisma.aiRun.aggregate({
+          where: { quotaGroup: policy.group, startedAt: { gte: day } },
+          _sum: { quotaReservation: true },
+        }),
+        this.prisma.aiRun.aggregate({
+          where: {
+            quotaGroup: policy.group,
+            startedAt: { gte: recentWindowStart },
+          },
+          _sum: { quotaReservation: true },
+        }),
+        canGroupBy
+          ? this.prisma.aiRun
+              .groupBy({
+                by: ["task", "status"],
+                where: { quotaGroup: policy.group, startedAt: { gte: day } },
+                _sum: {
+                  quotaReservation: true,
+                  inputTokens: true,
+                  outputTokens: true,
+                },
+                _count: { _all: true },
+              })
+              .catch(() => [])
+          : Promise.resolve([]),
+        canGroupBy
+          ? this.prisma.aiRun
+              .groupBy({
+                by: ["status"],
+                where: {
+                  quotaGroup: policy.group,
+                  startedAt: { gte: recentWindowStart },
+                },
+                _sum: {
+                  quotaReservation: true,
+                  inputTokens: true,
+                  outputTokens: true,
+                },
+                _count: { _all: true },
+              })
+              .catch(() => [])
+          : Promise.resolve([]),
+        canGroupBy
+          ? this.prisma.aiRun
+              .groupBy({
+                by: ["errorCode"],
+                where: {
+                  quotaGroup: policy.group,
+                  startedAt: { gte: day },
+                  status: "failed",
+                  errorCode: { not: null },
+                },
+                _count: { _all: true },
+              })
+              .catch(() => [])
+          : Promise.resolve([]),
+      ]);
     const todayTokens = Number(today._sum.quotaReservation ?? 0);
     const recentHourTokens = Number(recentHour._sum.quotaReservation ?? 0);
     const remainingDailyBudget = Math.max(
@@ -1103,11 +1325,15 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
         requests: number;
         succeededRequests: number;
         failedRequests: number;
+        successRate: number | null;
       }
     >();
     let todaySettledTokens = 0;
     let todayReservedTokens = 0;
     let todayUncertainTokens = 0;
+    let todaySucceededRequests = 0;
+    let todayFailedRequests = 0;
+    let todayCachedRequests = 0;
     let sawStatusBreakdown = false;
 
     for (const row of byTaskRows as Array<{
@@ -1137,8 +1363,9 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
         inFlightDelta = reserved;
       } else if (rowStatus === "failed") {
         failedDelta = reqCount;
+        todayFailedRequests += reqCount;
         // Failed runs that received upstream usage (e.g. JSON parse failure after
-        // HTTP 200) have real settled input+output; runs without usage are uncertain.
+        // HTTP 200) or aged timeout reconciliation have settled tokens; remaining hold is uncertain.
         const measured = inputTok + outputTok;
         if (measured > 0) {
           settledDelta = Math.min(reserved, measured);
@@ -1147,9 +1374,10 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
           uncertainDelta = reserved;
         }
       } else if (rowStatus === "cached") {
-        succeededDelta = reqCount;
+        todayCachedRequests += reqCount;
       } else {
         succeededDelta = reqCount;
+        todaySucceededRequests += reqCount;
         settledDelta = reserved;
       }
 
@@ -1167,6 +1395,7 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
         requests: 0,
         succeededRequests: 0,
         failedRequests: 0,
+        successRate: null,
       };
       existing.tokens += reserved;
       existing.settledTokens += settledDelta;
@@ -1177,6 +1406,11 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
       existing.requests += reqCount;
       existing.succeededRequests += succeededDelta;
       existing.failedRequests += failedDelta;
+      const taskAttempts = existing.succeededRequests + existing.failedRequests;
+      existing.successRate =
+        taskAttempts > 0
+          ? Number((existing.succeededRequests / taskAttempts).toFixed(4))
+          : null;
       taskBreakdown.set(row.task, existing);
     }
 
@@ -1184,8 +1418,72 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
       todaySettledTokens = todayTokens;
     }
 
+    let recentHourSettledTokens = 0;
+    let sawRecentStatus = false;
+    for (const row of recentByStatusRows as Array<{
+      status?: string | null;
+      _sum?: {
+        quotaReservation?: number | null;
+        inputTokens?: number | null;
+        outputTokens?: number | null;
+      };
+    }>) {
+      if (row.status == null) continue;
+      sawRecentStatus = true;
+      const reserved = Number(row._sum?.quotaReservation ?? 0);
+      const measured =
+        Number(row._sum?.inputTokens ?? 0) + Number(row._sum?.outputTokens ?? 0);
+      if (row.status === "failed") {
+        if (measured > 0) recentHourSettledTokens += Math.min(reserved, measured);
+      } else if (row.status !== "running" && row.status !== "cached") {
+        recentHourSettledTokens += reserved;
+      }
+    }
+    if (!sawRecentStatus) {
+      recentHourSettledTokens = todaySettledTokens;
+    }
+
+    let todayTimeoutRequests = 0;
+    let todayRateLimit429Requests = 0;
+    for (const row of todayErrorRows as Array<{
+      errorCode?: string | null;
+      _count?: { _all?: number };
+    }>) {
+      const errCode = row.errorCode ?? "";
+      const cnt = Number(row._count?._all ?? 0);
+      if (errCode === "TIMEOUT" || errCode === "GATEWAY_DEADLINE") {
+        todayTimeoutRequests += cnt;
+      } else if (
+        errCode === "RATE_LIMIT" ||
+        errCode === "INSUFFICIENT_QUOTA" ||
+        errCode === "UNKNOWN_RATE_LIMIT"
+      ) {
+        todayRateLimit429Requests += cnt;
+      }
+    }
+
+    const todayUpstreamAttempts = todaySucceededRequests + todayFailedRequests;
+    const todaySuccessRate =
+      todayUpstreamAttempts > 0
+        ? Number((todaySucceededRequests / todayUpstreamAttempts).toFixed(4))
+        : null;
+    const todayTimeoutRate =
+      todayUpstreamAttempts > 0
+        ? Number((todayTimeoutRequests / todayUpstreamAttempts).toFixed(4))
+        : null;
+    const todayRateLimit429Rate =
+      todayUpstreamAttempts > 0
+        ? Number((todayRateLimit429Requests / todayUpstreamAttempts).toFixed(4))
+        : null;
+
     const todayTokensByTask = Object.fromEntries(taskBreakdown.entries());
     const elapsedSinceDayStartMs = Math.max(60_000, now.getTime() - day.getTime());
+    const elapsedHours = Math.max(1 / 60, elapsedSinceDayStartMs / 3_600_000);
+    const todaySettledTokensPerHour = Math.round(todaySettledTokens / elapsedHours);
+    const recentHourSettledTokensPerHour =
+      elapsedSinceDayStartMs >= 3_600_000
+        ? recentHourSettledTokens
+        : todaySettledTokensPerHour;
     const projectedDailyTokens = projectDailyTokenUsage(
       todayTokens,
       now,
@@ -1195,12 +1493,32 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
       policy.dailyTokenLimit > 0
         ? projectedDailyTokens / policy.dailyTokenLimit
         : 0;
+    const projectedSettledDailyTokens = projectDailyTokenUsage(
+      todaySettledTokens,
+      now,
+      elapsedSinceDayStartMs >= 3_600_000 && recentHourSettledTokens > 0
+        ? recentHourSettledTokens
+        : undefined,
+    );
+    const projectedSettledDailyRatio =
+      policy.dailyTokenLimit > 0
+        ? projectedSettledDailyTokens / policy.dailyTokenLimit
+        : 0;
+    const uncertainToSettledRatio =
+      todaySettledTokens > 0
+        ? Number((todayUncertainTokens / todaySettledTokens).toFixed(4))
+        : null;
+    const uncertainShareOfTodayTokens =
+      todayTokens > 0
+        ? Number((todayUncertainTokens / todayTokens).toFixed(4))
+        : 0;
     const tokenBucket = this.tokenBucket.snapshot(now.getTime(), quotaState);
     const switches = readAiOpsSwitches();
     this.quotaLedger.syncFromDatabase({
       utcDay: utcDayKey(now),
       settledTokens: sawStatusBreakdown ? todaySettledTokens : todayTokens,
       uncertainTokens: sawStatusBreakdown ? todayUncertainTokens : 0,
+      authoritativeUncertain: sawStatusBreakdown,
     });
     const ledger = this.quotaLedger.snapshot({ now });
     const exhausted = this.quotaLedger.isExhausted(now);
@@ -1210,12 +1528,13 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
     const k16Summary = this.buildSprintAndDashboards({
       now,
       policy,
-      todayTokens,
+      todayTokens: sawStatusBreakdown ? todaySettledTokens : todayTokens,
       todayTokensByTask,
       ledger,
       admission,
       switches,
       tokenBucket,
+      rate429CountLast15m: todayRateLimit429Requests,
     });
     return {
       ...policy,
@@ -1227,6 +1546,23 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
       todaySettledTokens,
       todayReservedTokens,
       todayUncertainTokens,
+      todayUpstreamAttempts,
+      todaySucceededRequests,
+      todayFailedRequests,
+      todayCachedRequests,
+      todayTimeoutRequests,
+      todayRateLimit429Requests,
+      todaySuccessRate,
+      todayTimeoutRate,
+      todayRateLimit429Rate,
+      todaySettledTokensPerHour,
+      recentHourSettledTokens,
+      recentHourSettledTokensPerHour,
+      projectedSettledDailyTokens,
+      projectedSettledDailyRatio,
+      uncertainToSettledRatio,
+      uncertainShareOfTodayTokens,
+      uncertainReconciliation: { ...this.uncertainReconciliationStats },
       remainingLocalBudget: remainingDailyBudget,
       remainingDailyBudget,
       dailyUsageRatio,
@@ -1454,7 +1790,7 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
     const rebuilt = this.buildSprintAndDashboards({
       now,
       policy,
-      todayTokens: status.todayTokens,
+      todayTokens: status.todaySettledTokens ?? status.todayTokens,
       todayTokensByTask: status.todayTokensByTask,
       ledger: status.ledger,
       admission: status.admission,
@@ -1465,7 +1801,8 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
       coreApiP95Ms: options.coreApiP95Ms,
       coreApiBaselineP95Ms: options.coreApiBaselineP95Ms,
       coreLatencyDegradedMinutes: options.coreLatencyDegradedMinutes,
-      rate429CountLast15m: options.rate429CountLast15m,
+      rate429CountLast15m:
+        options.rate429CountLast15m ?? status.todayRateLimit429Requests ?? 0,
       upstreamOutageOrCircuitOpen: options.upstreamOutageOrCircuitOpen,
     });
     return {
@@ -1500,12 +1837,40 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
     const day = new Date(
       Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()),
     );
-    const today = await this.prisma.aiRun
-      .aggregate({
-        where: { quotaGroup: policy.group, startedAt: { gte: day } },
-        _sum: { quotaReservation: true },
-      })
-      .catch(() => ({ _sum: { quotaReservation: 0 } }));
+    const telemetryWindowDays = 7;
+    const telemetrySince = new Date(
+      now.getTime() - telemetryWindowDays * 86_400_000,
+    );
+    const [today, telemetryRows] = await Promise.all([
+      this.prisma.aiRun
+        .aggregate({
+          where: { quotaGroup: policy.group, startedAt: { gte: day } },
+          _sum: { quotaReservation: true },
+        })
+        .catch(() => ({ _sum: { quotaReservation: 0 } })),
+      typeof this.prisma.recommendationTelemetryEvent?.findMany === "function"
+        ? (this.prisma.recommendationTelemetryEvent
+            .findMany({
+              where: { createdAt: { gte: telemetrySince, lte: now } },
+              select: {
+                eventType: true,
+                surface: true,
+                board: true,
+                itemId: true,
+                physicalUnitGroupId: true,
+                accountId: true,
+                rejectReason: true,
+                reviewDurationMs: true,
+                searchExperimentId: true,
+                rankPosition: true,
+                createdAt: true,
+              },
+              orderBy: { createdAt: "desc" },
+              take: 20_000,
+            })
+            .catch(() => []) as Promise<RecommendationTelemetryRow[]>)
+        : Promise.resolve([] as RecommendationTelemetryRow[]),
+    ]);
     const todayTokens = Number(today._sum.quotaReservation ?? 0);
     const baseline = buildRuntimeBaselineSummary(process.env, now);
     const funnel24h = await buildUsageFunnel24h(this.prisma as never, {
@@ -1514,9 +1879,17 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
       dailyUsedTokens: todayTokens,
       dailyTokenLimit: policy.dailyTokenLimit,
     });
+    const telemetry = computeRecommendationTelemetryBaseline(telemetryRows, {
+      windowDays: telemetryWindowDays,
+      since: telemetrySince,
+      until: now,
+      surface: null,
+      searchExperimentId: null,
+    });
     return {
       baseline,
       funnel24h,
+      telemetry,
       switches: baseline.switches,
       ledger: this.quotaLedger.snapshot({ now }),
       admission: this.globalAdmission.localDiagnostics(now.getTime()),
@@ -2128,6 +2501,7 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
           this.quotaLedger.settle({
             attemptId: run.id,
             failedBeforeSend: nonBilledFailure,
+            uncertainTokens: settledFailureReservation,
           });
         }
         errors.push({
@@ -2583,6 +2957,7 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
     priority: AiRequestPriority,
     quotaState: GatewayQuotaState,
     deadlineAt: number,
+    leaseMs?: number,
   ): Promise<GlobalAdmissionLease | undefined> {
     if (provider !== "megaseek") return undefined;
     const switches = readAiOpsSwitches();
@@ -2595,6 +2970,7 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
       const decision = await this.globalAdmission.tryAcquire({
         priority,
         quotaState,
+        ...(leaseMs !== undefined ? { leaseMs } : {}),
       });
       if (decision.granted) return decision.lease;
       if (decision.reason === "redis_unavailable") {
@@ -2690,13 +3066,30 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
         let releaseLocalSlot: (() => void) | undefined;
         let globalLease: GlobalAdmissionLease | undefined;
         let timeout: ReturnType<typeof setTimeout> | undefined;
+        let leaseRenewTimer: ReturnType<typeof setInterval> | undefined;
         try {
+          const perAttemptTimeoutMs = modelTimeoutForTask(request.task);
+          const admissionLeaseMs = Math.max(
+            65_000,
+            Math.min(240_000, perAttemptTimeoutMs + 15_000),
+          );
           globalLease = await this.acquireGlobalAdmissionLease(
             provider.id,
             priority,
             quotaState,
             deadlineAt,
+            admissionLeaseMs,
           );
+          if (globalLease) {
+            const renewEveryMs = Math.max(
+              15_000,
+              Math.floor(admissionLeaseMs / 2),
+            );
+            leaseRenewTimer = setInterval(() => {
+              void globalLease?.renew(admissionLeaseMs).catch(() => undefined);
+            }, renewEveryMs);
+            leaseRenewTimer.unref?.();
+          }
           releaseLocalSlot = await this.acquireProviderSlot(
             provider.id,
             priority,
@@ -2714,7 +3107,6 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
             throw gatewayDeadlineAt <= Date.now()
               ? this.deadlineError()
               : new ModelCallError("模型请求超时", "TIMEOUT", true);
-          const perAttemptTimeoutMs = modelTimeoutForTask(request.task);
           const timeoutMs = Math.max(
             1,
             Math.min(perAttemptTimeoutMs, remainingMs),
@@ -2855,20 +3247,7 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
             const normalized =
               Date.now() >= gatewayDeadlineAt || abortedAtGatewayBoundary
                 ? this.deadlineError()
-                : error instanceof AiSdkHttpError && error.statusCode
-                  ? error.statusCode >= 200 && error.statusCode < 300
-                    ? new ModelCallError(
-                        "模型返回了无法解析的响应体",
-                        "INVALID_PROVIDER_JSON",
-                        true,
-                      )
-                    : this.responseError(
-                        provider,
-                        error.statusCode,
-                        error.responseBody,
-                        error.responseHeaders,
-                      )
-                  : this.normalizeError(error);
+                : this.normalizeError(error);
             if (
               this.shouldFailoverCredential(
                 provider,
@@ -2922,6 +3301,7 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
           }
         } finally {
           if (timeout) clearTimeout(timeout);
+          if (leaseRenewTimer) clearInterval(leaseRenewTimer);
           releaseLocalSlot?.();
           await globalLease?.release();
         }

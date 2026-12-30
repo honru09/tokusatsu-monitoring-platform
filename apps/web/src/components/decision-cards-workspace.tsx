@@ -1,36 +1,17 @@
 "use client";
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import {
+  sendRecommendationTelemetryEvents,
+  type TelemetryEventPayload as SharedTelemetryEventPayload,
+} from "../lib/telemetry";
 import styles from "./decision-cards-workspace.module.css";
 
-export type TelemetryEventPayload = {
-  eventType: "impression" | "click" | "reject" | "review_complete";
-  surface: "decision_card" | "search_result" | "review_queue";
+export type TelemetryEventPayload = Omit<SharedTelemetryEventPayload, "board"> & {
   board?: DecisionBoardKind;
-  itemId?: string;
-  physicalUnitGroupId?: string;
-  rejectReason?: string;
-  reviewDurationMs?: number;
-  searchExperimentId?: string;
-  rankPosition?: number;
 };
 
-export function sendDecisionTelemetryEvents(
-  apiBaseUrl: string,
-  accountId: string,
-  events: readonly TelemetryEventPayload[],
-  fetcher: typeof fetch = fetch,
-): Promise<void> {
-  if (!accountId || events.length === 0) return Promise.resolve();
-  return fetcher(`${apiBaseUrl}/collaboration/telemetry/events`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ accountId, events }),
-    keepalive: true,
-  })
-    .then(() => undefined)
-    .catch(() => undefined);
-}
+export const sendDecisionTelemetryEvents = sendRecommendationTelemetryEvents;
 
 export type DecisionBoardKind =
   | "japan_value"

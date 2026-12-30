@@ -35,6 +35,7 @@ import {
   MEGASEEK_MAX_OUTPUT_TOKENS,
 } from "./ai-config.js";
 import {
+  estimateBatchOutputBudget,
   evaluateMegaseekSprintAllowance,
   megaseekSprintPolicy,
 } from "./megaseek.policy.js";
@@ -150,7 +151,10 @@ export const FILLER_FAILURE_CLASSIFIER_TYPES = {
 
 export const DEFAULT_FILLER_FAILURE_COOLDOWN_MS = 6 * 60 * 60_000;
 export const DEFAULT_FILLER_CYCLE_TIME_BUDGET_MS = 180_000;
+export const DEFAULT_FILLER_MARKET_RETRY_COOLDOWN_MS = 15 * 60_000;
 const MAX_LAST_ERRORS_PER_CATEGORY = 3;
+const ADAPTIVE_BATCH_CLEAN_RECOVERY_STREAK = 4;
+const ADAPTIVE_BATCH_STALE_RESET_MS = 60 * 60_000;
 
 const MARKET_HARD_STOP_CODES = new Set([
   "AI_GATEWAY_NOT_CONFIGURED",
@@ -278,6 +282,7 @@ export type FillerConfig = {
   batchConcurrency: number;
   cycleTimeBudgetMs: number;
   failureCooldownMs: number;
+  marketRetryCooldownMs: number;
   rotationWeights: Record<FillerWorkloadKind, number>;
 };
 
@@ -322,21 +327,21 @@ export function fillerConfigFromEnv(
     backfillBatchSize: envPositiveInt(
       env,
       "AI_FILLER_BACKFILL_BATCH_SIZE",
-      12,
+      6,
       1,
       80,
     ),
     deepAnalysisBatchSize: envPositiveInt(
       env,
       "AI_FILLER_DEEP_ANALYSIS_BATCH_SIZE",
-      12,
+      6,
       1,
       80,
     ),
     duplicateGroupBatchSize: envPositiveInt(
       env,
       "AI_FILLER_DUPLICATE_GROUP_BATCH_SIZE",
-      12,
+      8,
       1,
       60,
     ),
@@ -357,7 +362,7 @@ export function fillerConfigFromEnv(
     maxBatchesPerCycle: envPositiveInt(
       env,
       "AI_FILLER_MAX_BATCHES_PER_CYCLE",
-      2,
+      4,
       1,
       12,
     ),
@@ -373,7 +378,7 @@ export function fillerConfigFromEnv(
       "AI_FILLER_CYCLE_TIME_BUDGET_MS",
       DEFAULT_FILLER_CYCLE_TIME_BUDGET_MS,
       30_000,
-      240_000,
+      300_000,
     ),
     failureCooldownMs: envPositiveInt(
       env,
@@ -381,6 +386,13 @@ export function fillerConfigFromEnv(
       DEFAULT_FILLER_FAILURE_COOLDOWN_MS,
       60_000,
       24 * 60 * 60_000,
+    ),
+    marketRetryCooldownMs: envPositiveInt(
+      env,
+      "AI_FILLER_MARKET_RETRY_COOLDOWN_MS",
+      DEFAULT_FILLER_MARKET_RETRY_COOLDOWN_MS,
+      30_000,
+      60 * 60_000,
     ),
     rotationWeights: parseRotationWeightsEnv(env.AI_FILLER_ROTATION_WEIGHTS),
   };
@@ -1299,13 +1311,76 @@ export class AiFillerService {
     duplicate_detection: [],
     market_content: [],
   };
-  private readonly failedMarketTargetCooldowns = new Map<string, number>();
+  private readonly failedMarketTargetCooldowns = new Map<
+    string,
+    { until: number; failures: number }
+  >();
+  private readonly adaptiveBatchState: Partial<
+    Record<
+      "backfill" | "deep_analysis" | "duplicate_detection",
+      { limit: number; cleanStreak: number; shrunkAtMs: number }
+    >
+  > = {};
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly gateway: AiGatewayService,
     private readonly productAi: ProductAiService,
   ) {}
+
+  private effectiveBatchSizeFor(
+    kind: "backfill" | "deep_analysis" | "duplicate_detection",
+    configuredBatchSize: number,
+    nowMs: number,
+  ): number {
+    const state = this.adaptiveBatchState[kind];
+    if (!state) return configuredBatchSize;
+    if (nowMs - state.shrunkAtMs >= ADAPTIVE_BATCH_STALE_RESET_MS) {
+      delete this.adaptiveBatchState[kind];
+      return configuredBatchSize;
+    }
+    return Math.max(1, Math.min(configuredBatchSize, state.limit));
+  }
+
+  private recordBatchTimeoutShrink(
+    kind: "backfill" | "deep_analysis" | "duplicate_detection",
+    timedOutSliceSize: number,
+    configuredBatchSize: number,
+    nowMs: number,
+  ): void {
+    const nextLimit = Math.max(
+      2,
+      Math.min(configuredBatchSize, Math.floor(timedOutSliceSize / 2)),
+    );
+    const existing = this.adaptiveBatchState[kind];
+    this.adaptiveBatchState[kind] = {
+      limit: existing ? Math.min(existing.limit, nextLimit) : nextLimit,
+      cleanStreak: 0,
+      shrunkAtMs: nowMs,
+    };
+  }
+
+  private recordCleanBatchSuccess(
+    kind: "backfill" | "deep_analysis" | "duplicate_detection",
+    configuredBatchSize: number,
+    nowMs: number,
+  ): void {
+    const state = this.adaptiveBatchState[kind];
+    if (!state) return;
+    state.cleanStreak += 1;
+    if (state.cleanStreak >= ADAPTIVE_BATCH_CLEAN_RECOVERY_STREAK) {
+      const nextLimit = Math.min(configuredBatchSize, state.limit + 1);
+      if (nextLimit >= configuredBatchSize) {
+        delete this.adaptiveBatchState[kind];
+      } else {
+        this.adaptiveBatchState[kind] = {
+          limit: nextLimit,
+          cleanStreak: 0,
+          shrunkAtMs: nowMs,
+        };
+      }
+    }
+  }
 
   private ensureStatsDay(now: Date) {
     const dayKey = now.toISOString().slice(0, 10);
@@ -1602,10 +1677,29 @@ export class AiFillerService {
     ).reduce((sum, value) => sum + value, 0);
 
     const runStats = this.buildTodayRunStats(now);
+    const nowMs = now.getTime();
+    let marketRetryBackoffCount = 0;
+    for (const entry of this.failedMarketTargetCooldowns.values()) {
+      if (entry.until > nowMs) marketRetryBackoffCount += 1;
+    }
 
     return {
       enabled: cfg.enabled,
       switches: cfg.switches,
+      adaptiveBatchSizes: {
+        backfill: this.effectiveBatchSizeFor("backfill", cfg.backfillBatchSize, nowMs),
+        deep_analysis: this.effectiveBatchSizeFor(
+          "deep_analysis",
+          cfg.deepAnalysisBatchSize,
+          nowMs,
+        ),
+        duplicate_detection: this.effectiveBatchSizeFor(
+          "duplicate_detection",
+          cfg.duplicateGroupBatchSize,
+          nowMs,
+        ),
+      },
+      marketRetryBackoffCount,
       queues: {
         backfill: {
           enabled: cfg.switches.backfill,
@@ -2167,8 +2261,13 @@ export class AiFillerService {
     now = new Date(),
     currentNow: () => Date = () => now,
   ): Promise<FillerRunResult> {
-    const batchSize =
+    const configuredBatchSize =
       mode === "backfill" ? cfg.backfillBatchSize : cfg.deepAnalysisBatchSize;
+    const batchSize = this.effectiveBatchSizeFor(
+      mode,
+      configuredBatchSize,
+      now.getTime(),
+    );
     const takeLimit = batchSize * maxBatches;
     const failureClassifierType = FILLER_FAILURE_CLASSIFIER_TYPES[mode];
     const cooldownCutoff = new Date(now.getTime() - cfg.failureCooldownMs);
@@ -2289,7 +2388,7 @@ export class AiFillerService {
     const batcherCfg = unifiedBatcherConfigFromEnv();
     const promptPayloads = items.map((item) => {
       const prunedDescription = item.descriptionRaw
-        ? pruneDetailTextForBatch(item.descriptionRaw, 1_400)
+        ? pruneDetailTextForBatch(item.descriptionRaw, 800)
         : null;
       const structured = extractionCfg.enabled
         ? extractStructuredProductFacts({
@@ -2309,9 +2408,10 @@ export class AiFillerService {
           itemId: item.id,
           titleRaw: redactPublicListingText(item.titleRaw) ?? item.titleRaw,
           descriptionRaw: redactPublicListingText(prunedDescription?.text),
-          descriptionIncompleteRiskEvidence:
-            prunedDescription?.incompleteRiskEvidence ?? false,
-          conditionRaw: redactPublicListingText(item.conditionRaw?.slice(0, 300)),
+          ...(prunedDescription?.incompleteRiskEvidence
+            ? { descriptionIncompleteRiskEvidence: true }
+            : {}),
+          conditionRaw: redactPublicListingText(item.conditionRaw?.slice(0, 160)),
           priceCurrentJpy: item.priceCurrent,
           shippingFeeJpy: item.shippingFee,
           priceTotalEstJpy: item.priceTotalEst,
@@ -2445,9 +2545,11 @@ export class AiFillerService {
       }
     }
 
-    // Strictly cap batches executed per cycle so one filler HTTP cycle stays short
-    // and never explodes into 20+ sequential batches.
-    const batches = rawBatches.slice(0, maxBatches);
+    // Strictly cap batches executed per cycle and schedule smaller batches first
+    // so fast completions bank settled tokens early before heavier batches.
+    const batches = rawBatches
+      .slice(0, maxBatches)
+      .sort((left, right) => left.entries.length - right.entries.length);
 
     const recorder = new BatchTelemetryRecorder();
     const persistedIds = new Set<string>();
@@ -2489,6 +2591,16 @@ export class AiFillerService {
                 mode === "backfill"
                   ? "automatic_classification"
                   : "procurement_filter";
+              const userContent = JSON.stringify({
+                mode,
+                items: pendingSlice.map((entry) => entry.payload),
+              });
+              const outputBudget = estimateBatchOutputBudget({
+                task: "enrichment",
+                itemCount: pendingSlice.length,
+                totalInputChars: userContent.length,
+                riskTier: batch.riskTier,
+              });
               const execution = await this.productAi.execute<{
                 items?: unknown;
               }>(operation, {
@@ -2496,19 +2608,16 @@ export class AiFillerService {
                 dataClass: "public_market",
                 costPolicy: "free_only",
                 priority: "background",
-                maxTokens: MEGASEEK_MAX_OUTPUT_TOKENS,
+                maxTokens: outputBudget,
                 messages: [
                   {
                     role: "system",
                     content:
-                      '你是日本特摄中古商品批量翻译与深度采购分析引擎。一次请求内对输入的全部公开商品逐条完成：1) 简明中文翻译（titleZh 必填且准确完整，不可为空或照抄未译日文；descriptionZh 提炼关键事实/缺件/瑕疵<=180字；conditionZh/shippingZh 简短）；2) 规范化名称 normalizedTitle 与枚举分类（categoryIp: kamen_rider|ultraman|super_sentai|godzilla|other|unknown；categoryToyType: figure[含S.H.Figuarts/SHF/真骨彫/S.I.C./可動人偶]|dx_belt[含変身ベルト/ドライバー/CSM腰带]|henshin_item[含锁种/表盘/印章/核心币/变身道具]|shokugan[含食玩/装动/掌动/SHODO/CONVERGE]|sofubi[含软胶/怪兽系列]|model[含Figure-rise/拼装模型]|gashapon|medal|finger_puppet|set|other|unknown；manufacturer: bandai_spirits|bandai|banpresto|megahouse|plex|other|unknown；conditionGrade: new_sealed|like_new|used|stained_or_damaged|junk|unknown；quantityEst）；3) 简明深度分析（sellingPointsZh/jianlouRationaleZh/priceComparisonZh/conditionSummaryZh 每项<=80字，严格依据输入 peerPriceStatsJpy 及其 bucketScope，为 null 或 count<3 时明确写“同类样本不足”）。严禁编造输入中不存在的价格、数量、运费或配件；若 deterministicFacts 提示空箱/本体缺失/任选其一/ジャンク，绝不可写为完整品捡漏。必须覆盖全部 itemId 且顺序一致，只输出严格 JSON：{"items":[{"itemId":"...","titleZh":"...","descriptionZh":"...|null","conditionZh":"...|null","shippingZh":"...|null","normalizedTitle":"...|null","categoryIp":"...","categoryToyType":"...","manufacturer":"...","conditionGrade":"...","quantityEst":整数或null,"sellingPointsZh":"...","jianlouRationaleZh":"...","priceComparisonZh":"...","conditionSummaryZh":"...","confidence":0到1}]}。',
+                      '你是日本特摄中古商品批量翻译与极简采购分析引擎。保持极简输出（勿赘述）完成：1) 中文翻译：titleZh 必填准确完整不可照抄日文；descriptionZh 提炼缺件/瑕疵/配件<=100字；conditionZh/shippingZh<=20字；2) normalizedTitle 与枚举分类：categoryIp(kamen_rider|ultraman|super_sentai|godzilla|other|unknown)、categoryToyType(figure[SHF/S.H.Figuarts/真骨彫/S.I.C.]|dx_belt[変身ベルト/ドライバー/CSM]|henshin_item|shokugan[装动/掌动/SHODO/CONVERGE]|sofubi|model[Figure-rise/拼装]|gashapon|medal|finger_puppet|set|other|unknown)、manufacturer(bandai_spirits|bandai|banpresto|megahouse|plex|other|unknown)、conditionGrade(new_sealed|like_new|used|stained_or_damaged|junk|unknown)、quantityEst；3) 一句话简评（每项<=45字，无冗余重复）：sellingPointsZh/jianlouRationaleZh/priceComparisonZh/conditionSummaryZh，严格依据输入 peerPriceStatsJpy（null或count<3写"同类样本不足"）。严禁编造事实；deterministicFacts 提示空箱/缺本体/任选其一/ジャンク时绝不可写完整品捡漏。覆盖全部 itemId，直接输出紧凑严格 JSON：{"items":[{"itemId":"...","titleZh":"...","descriptionZh":"...|null","conditionZh":"...|null","shippingZh":"...|null","normalizedTitle":"...|null","categoryIp":"...","categoryToyType":"...","manufacturer":"...","conditionGrade":"...","quantityEst":整数或null,"sellingPointsZh":"...","jianlouRationaleZh":"...","priceComparisonZh":"...","conditionSummaryZh":"...","confidence":0到1}]}。',
                   },
                   {
                     role: "user",
-                    content: JSON.stringify({
-                      mode,
-                      items: pendingSlice.map((entry) => entry.payload),
-                    }),
+                    content: userContent,
                   },
                 ],
               });
@@ -2565,14 +2674,24 @@ export class AiFillerService {
             {
               minBatchSize: 1,
               allowPartialResults: true,
+              smallBatchFirst: true,
               shouldContinue: batchShouldContinue,
               onSplit: (slice, splitError) => {
                 const detail = extractGatewayErrorDetails(splitError);
+                const splitNow = currentNow();
+                if (/(?:TIMEOUT|GATEWAY_DEADLINE)/i.test(detail.code)) {
+                  this.recordBatchTimeoutShrink(
+                    mode,
+                    slice.length,
+                    configuredBatchSize,
+                    splitNow.getTime(),
+                  );
+                }
                 this.recordCategoryError(
                   mode,
                   detail.code,
                   `split(${slice.length}): ${detail.reason}`,
-                  currentNow(),
+                  splitNow,
                 );
                 this.logger.warn(
                   `Splitting ${mode} batch of ${slice.length} items after ${detail.code}: ${sanitizeFillerErrorReason(detail.reason)}`,
@@ -2624,6 +2743,11 @@ export class AiFillerService {
           }
           for (const [failedItemId, reason] of droppedInBatch.entries()) {
             if (persistedIds.has(failedItemId)) continue;
+            // R7: Pure transient timeout/deadline failures should not quarantine
+            // a valid item for 6 hours; adaptive batch shrink handles retry next cycle.
+            if (/^(?:AI_GATEWAY_DEADLINE_EXCEEDED|AI_GATEWAY_UNAVAILABLE:TIMEOUT|TIMEOUT|GATEWAY_DEADLINE)\b/i.test(reason)) {
+              continue;
+            }
             await this.recordFailedAttemptMarker(
               failedItemId,
               failureClassifierType,
@@ -2641,6 +2765,14 @@ export class AiFillerService {
         failed += batchFailedCount;
         splits += batchSplits;
         requests += batchRequests;
+
+        if (batchSplits === 0 && batchFailedCount === 0 && batchProcessed > 0) {
+          this.recordCleanBatchSuccess(
+            mode,
+            configuredBatchSize,
+            currentNow().getTime(),
+          );
+        }
 
         // Record per-batch stats immediately (never wait until cycle end).
         if (
@@ -3064,6 +3196,12 @@ export class AiFillerService {
       };
     }
 
+    const configuredDupBatchSize = cfg.duplicateGroupBatchSize;
+    const effectiveDupBatchSize = this.effectiveBatchSizeFor(
+      "duplicate_detection",
+      configuredDupBatchSize,
+      now.getTime(),
+    );
     const groupBatches = packBatchesByBudget(
       selectedGroups,
       (group) =>
@@ -3073,10 +3211,12 @@ export class AiFillerService {
           120,
         ),
       {
-        maxItems: cfg.duplicateGroupBatchSize,
+        maxItems: effectiveDupBatchSize,
         maxChars: cfg.batchCharBudget,
       },
-    ).slice(0, maxBatches);
+    )
+      .slice(0, maxBatches)
+      .sort((left, right) => left.length - right.length);
 
     let processedItems = singletonsMarked;
     let duplicatesFlagged = 0;
@@ -3125,6 +3265,31 @@ export class AiFillerService {
                 duplicateItemIds: string[];
                 reasonZh: string;
               };
+              const dupUserContent = JSON.stringify({
+                groups: pendingGroups.map((group) => ({
+                  groupId: group.groupId,
+                  titleSimilarity: group.maxSimilarity,
+                  items: group.items.map((item) => ({
+                    id: item.id,
+                    titleRaw:
+                      redactPublicListingText(item.titleRaw) ??
+                      item.titleRaw,
+                    titleZh: item.titleZh,
+                    priceCurrentJpy: item.priceCurrent,
+                    shippingFeeJpy: item.shippingFee,
+                    conditionGrade: item.conditionGrade,
+                    platform: item.source.displayName,
+                    descriptionSnippet: redactPublicListingText(
+                      item.descriptionRaw?.slice(0, 240),
+                    ),
+                  })),
+                })),
+              });
+              const dupOutputBudget = estimateBatchOutputBudget({
+                task: "duplicate",
+                itemCount: pendingGroups.length,
+                totalInputChars: dupUserContent.length,
+              });
               const execution = await this.gateway.executeJson<{
                 groups?: unknown;
               }>({
@@ -3132,36 +3297,17 @@ export class AiFillerService {
                 dataClass: "public_market",
                 costPolicy: "free_only",
                 priority: "background",
-                maxTokens: MEGASEEK_MAX_OUTPUT_TOKENS,
+                maxTokens: dupOutputBudget,
                 responseSchema: batchDuplicateDetectionSchema(expectedGroupIds),
                 messages: [
                   {
                     role: "system",
                     content:
-                      '你是日本特摄中古商品同款归并审核员。输入是若干组标题相似的公开在售商品。逐组判断组内商品是否属于同一款具体商品（版本/系列/型号/单品vs打包一致），给出规范中文名 canonicalTitleZh、代表商品 canonicalItemId 与应归并的 duplicateItemIds（仅限输入中的 id，不含 canonicalItemId），以及简短中文判断理由 reasonZh（<=80字）。若仅是同IP不同型号/不同打包数量，sameProduct 必须为 false。只输出严格 JSON：{"groups":[{"groupId":"...","sameProduct":true或false,"confidence":0到1,"canonicalTitleZh":"...","canonicalItemId":"...|null","duplicateItemIds":["..."],"reasonZh":"..."}]}。',
+                      '你是日本特摄中古商品同款归并审核员。输入是若干组标题相似的公开在售商品。逐组判断组内商品是否属于同一款具体商品（版本/系列/型号/单品vs打包一致），给出规范中文名 canonicalTitleZh、代表商品 canonicalItemId 与应归并的 duplicateItemIds（仅限输入中的 id，不含 canonicalItemId），以及简短中文判断理由 reasonZh（<=50字）。若仅是同IP不同型号/不同打包数量，sameProduct 必须为 false。直接输出紧凑严格 JSON：{"groups":[{"groupId":"...","sameProduct":true或false,"confidence":0到1,"canonicalTitleZh":"...","canonicalItemId":"...|null","duplicateItemIds":["..."],"reasonZh":"..."}]}。',
                   },
                   {
                     role: "user",
-                    content: JSON.stringify({
-                      groups: pendingGroups.map((group) => ({
-                        groupId: group.groupId,
-                        titleSimilarity: group.maxSimilarity,
-                        items: group.items.map((item) => ({
-                          id: item.id,
-                          titleRaw:
-                            redactPublicListingText(item.titleRaw) ??
-                            item.titleRaw,
-                          titleZh: item.titleZh,
-                          priceCurrentJpy: item.priceCurrent,
-                          shippingFeeJpy: item.shippingFee,
-                          conditionGrade: item.conditionGrade,
-                          platform: item.source.displayName,
-                          descriptionSnippet: redactPublicListingText(
-                            item.descriptionRaw?.slice(0, 400),
-                          ),
-                        })),
-                      })),
-                    }),
+                    content: dupUserContent,
                   },
                 ],
               });
@@ -3304,14 +3450,24 @@ export class AiFillerService {
             {
               minBatchSize: 1,
               allowPartialResults: true,
+              smallBatchFirst: true,
               shouldContinue: dupShouldContinue,
               onSplit: (slice, splitError) => {
                 const detail = extractGatewayErrorDetails(splitError);
+                const splitNow = currentNow();
+                if (/(?:TIMEOUT|GATEWAY_DEADLINE)/i.test(detail.code)) {
+                  this.recordBatchTimeoutShrink(
+                    "duplicate_detection",
+                    slice.length,
+                    configuredDupBatchSize,
+                    splitNow.getTime(),
+                  );
+                }
                 this.recordCategoryError(
                   "duplicate_detection",
                   detail.code,
                   `split(${slice.length}): ${detail.reason}`,
-                  currentNow(),
+                  splitNow,
                 );
               },
             },
@@ -3366,6 +3522,14 @@ export class AiFillerService {
         splits += batchSplits;
         requests += batchRequests;
 
+        if (batchSplits === 0 && batchFailedGroups === 0 && batchProcessedItems > 0) {
+          this.recordCleanBatchSuccess(
+            "duplicate_detection",
+            configuredDupBatchSize,
+            currentNow().getTime(),
+          );
+        }
+
         if (
           batchProcessedItems > 0 ||
           batchFailedGroups > 0 ||
@@ -3415,8 +3579,8 @@ export class AiFillerService {
     currentNow: () => Date = () => now,
   ): Promise<FillerRunResult> {
     const nowMs = now.getTime();
-    for (const [key, until] of this.failedMarketTargetCooldowns.entries()) {
-      if (until <= nowMs) this.failedMarketTargetCooldowns.delete(key);
+    for (const [key, entry] of this.failedMarketTargetCooldowns.entries()) {
+      if (entry.until <= nowMs) this.failedMarketTargetCooldowns.delete(key);
     }
 
     const dayStart = utcDayStart(now);
@@ -3516,8 +3680,8 @@ export class AiFillerService {
         const target = targets[cursor]!;
         cursor += 1;
         const cooldownKey = `${target.targetKey}:${target.logicalPeriodStart.toISOString()}`;
-        const cooledUntil = this.failedMarketTargetCooldowns.get(cooldownKey);
-        if (cooledUntil !== undefined && cooledUntil > nowMs) {
+        const cooldownEntry = this.failedMarketTargetCooldowns.get(cooldownKey);
+        if (cooldownEntry !== undefined && cooldownEntry.until > nowMs) {
           targetsSkippedCooldown += 1;
           continue;
         }
@@ -3533,28 +3697,49 @@ export class AiFillerService {
         });
         if (existing) continue;
 
-        const sampleItems = await this.prisma.item.findMany({
+        const marketSampleSelect = {
+          id: true,
+          titleRaw: true,
+          titleZh: true,
+          priceCurrent: true,
+          shippingFee: true,
+          quantityEst: true,
+          conditionGrade: true,
+          categoryToyType: true,
+          listingType: true,
+          status: true,
+          detectedAt: true,
+          source: { select: { displayName: true } },
+        } as const;
+
+        let sampleItems = await this.prisma.item.findMany({
           where: {
             ...publicFillerItemWhere(),
             ...target.segment.where,
           },
-          select: {
-            id: true,
-            titleRaw: true,
-            titleZh: true,
-            priceCurrent: true,
-            shippingFee: true,
-            quantityEst: true,
-            conditionGrade: true,
-            categoryToyType: true,
-            listingType: true,
-            status: true,
-            detectedAt: true,
-            source: { select: { displayName: true } },
-          },
+          select: marketSampleSelect,
           orderBy: [{ detectedAt: "desc" }, { id: "asc" }],
           take: 120,
         });
+        // R7: If `shf` segment has <3 items tagged with collectibleSeries="shf",
+        // fall back to title-based SHF/真骨彫 matching so market_content never stalls at 14/16 or 15/16.
+        if (sampleItems.length < 3 && target.segment.key === "shf") {
+          sampleItems = await this.prisma.item.findMany({
+            where: {
+              ...publicFillerItemWhere(),
+              OR: [
+                { collectibleSeries: "shf" },
+                { titleRaw: { contains: "Figuarts", mode: "insensitive" } },
+                { titleRaw: { contains: "SHF", mode: "insensitive" } },
+                { titleRaw: { contains: "真骨彫" } },
+                { titleRaw: { contains: "フィギュアーツ" } },
+              ],
+            },
+            select: marketSampleSelect,
+            orderBy: [{ detectedAt: "desc" }, { id: "asc" }],
+            take: 120,
+          });
+        }
         if (sampleItems.length < 3) continue;
 
         wave.push({ target, cooldownKey, sampleItems });
@@ -3591,13 +3776,13 @@ export class AiFillerService {
               dataClass: "public_market",
               costPolicy: "free_only",
               priority: "background",
-              maxTokens: MEGASEEK_MAX_OUTPUT_TOKENS,
+              maxTokens: 8_192,
               responseSchema: MARKET_CONTENT_BRIEF_SCHEMA,
               messages: [
                 {
                   role: "system",
                   content:
-                    '你是日本特摄中古行情研究员。只依据输入的公开在售商品统计与样本，生成简明简体中文价格指南或周报素材（仅落库供内部审核，不自动发布）。严格引用输入中的真实日元价格区间与样本数，严禁编造未出现的成交价或销量。只输出严格 JSON：{"kind":"price_guide|weekly_report","segmentKey":"...","titleZh":"...","summaryZh":"...","priceGuide":[{"subCategoryZh":"...","priceBandJpy":"...","jianlouThresholdJpy":"...","notesZh":"..."}],"weeklyHighlightsZh":["..."],"risksZh":["..."],"suggestedKeywords":["..."],"confidence":0到1}。',
+                    '你是日本特摄中古行情研究员。只依据输入的公开在售商品统计与样本，生成极简简体中文价格指南或周报素材（仅落库供内部审核，不自动发布）。严格引用输入中的真实日元价格区间与样本数，严禁编造未出现的成交价或销量。控制篇幅：summaryZh<=200字，priceGuide 3-6条，weeklyHighlightsZh 3-5条，risksZh 2-4条，suggestedKeywords 5-8条。直接输出紧凑严格 JSON：{"kind":"price_guide|weekly_report","segmentKey":"...","titleZh":"...","summaryZh":"...","priceGuide":[{"subCategoryZh":"...","priceBandJpy":"...","jianlouThresholdJpy":"...","notesZh":"..."}],"weeklyHighlightsZh":["..."],"risksZh":["..."],"suggestedKeywords":["..."],"confidence":0到1}。',
                 },
                 {
                   role: "user",
@@ -3610,23 +3795,27 @@ export class AiFillerService {
                     overallPriceStatsJpy: priceStats,
                     toyTypeBreakdown,
                     representativeListings: sampleItems
-                      .slice(0, 25)
-                      .map((item) => ({
-                        title:
+                      .slice(0, 18)
+                      .map((item) => {
+                        const title =
                           redactPublicListingText(
                             item.titleZh || item.titleRaw,
-                          ) ?? item.titleRaw,
-                        titleRaw:
+                          ) ?? item.titleRaw;
+                        const titleRaw =
                           redactPublicListingText(item.titleRaw) ??
-                          item.titleRaw,
-                        priceJpy: item.priceCurrent,
-                        shippingFeeJpy: item.shippingFee,
-                        quantityEst: item.quantityEst,
-                        condition: item.conditionGrade,
-                        toyType: item.categoryToyType,
-                        listingType: item.listingType,
-                        platform: item.source.displayName,
-                      })),
+                          item.titleRaw;
+                        return {
+                          title,
+                          ...(titleRaw !== title ? { titleRaw } : {}),
+                          priceJpy: item.priceCurrent,
+                          shippingFeeJpy: item.shippingFee,
+                          quantityEst: item.quantityEst,
+                          condition: item.conditionGrade,
+                          toyType: item.categoryToyType,
+                          listingType: item.listingType,
+                          platform: item.source.displayName,
+                        };
+                      }),
                   }),
                 },
               ],
@@ -3678,17 +3867,30 @@ export class AiFillerService {
               return;
             }
             failed += 1;
-            this.failedMarketTargetCooldowns.set(
-              cooldownKey,
-              target.periodEnd.getTime(),
+            const prevFailure = this.failedMarketTargetCooldowns.get(cooldownKey);
+            const failures = (prevFailure?.failures ?? 0) + 1;
+            // R7: Progressive short retry backoff (5m -> 15m -> 45m, capped at 60m
+            // and never beyond periodEnd) so a single transient timeout never locks
+            // market_content at 15/16 for 24h-7d.
+            const backoffMs = Math.min(
+              60 * 60_000,
+              cfg.marketRetryCooldownMs * Math.pow(3, Math.min(2, failures - 1)),
             );
+            const retryAt = Math.min(
+              target.periodEnd.getTime(),
+              errNow.getTime() + backoffMs,
+            );
+            this.failedMarketTargetCooldowns.set(cooldownKey, {
+              until: retryAt,
+              failures,
+            });
             this.recordCategoryRunStats(
               "market_content",
               { processed: 0, failed: 1, splits: 0, requests: 1 },
               errNow,
             );
             this.logger.warn(
-              `Market content target ${target.targetKey} (${target.logicalPeriodStart.toISOString()}) failed (${detail.code}); cooling down for period: ${sanitizeFillerErrorReason(detail.reason)}`,
+              `Market content target ${target.targetKey} (${target.logicalPeriodStart.toISOString()}) failed #${failures} (${detail.code}); retrying after ${Math.round((retryAt - errNow.getTime()) / 1000)}s: ${sanitizeFillerErrorReason(detail.reason)}`,
             );
           }
         }),

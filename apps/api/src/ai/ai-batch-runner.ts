@@ -329,6 +329,8 @@ export type SplittableBatchOptions<TItem> = {
   throwOnLeafFailure?: boolean;
   /** If true, accept partial persisted outputs from executeSlice without throwing length mismatch or splitting. */
   allowPartialResults?: boolean;
+  /** If true (default), run the smaller sub-slice first after splitting odd-length slices so fast completions bank settled work early. */
+  smallBatchFirst?: boolean;
   onSplit?: (slice: readonly TItem[], error: unknown) => void;
 };
 
@@ -369,7 +371,10 @@ export async function executeSplittableBatch<TItem, TResult>(
       if (slice.length > minBatchSize && isSplittableBatchError(error)) {
         splits += 1;
         options.onSplit?.(slice, error);
-        const mid = Math.ceil(slice.length / 2);
+        const mid =
+          options.smallBatchFirst === false
+            ? Math.ceil(slice.length / 2)
+            : Math.floor(slice.length / 2);
         await runSlice(slice.slice(0, mid));
         if (!interrupted) await runSlice(slice.slice(mid));
         return;

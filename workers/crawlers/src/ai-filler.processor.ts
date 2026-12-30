@@ -121,16 +121,16 @@ export async function processAiFiller(
     60_000,
     Math.min(
       Number(process.env.AI_GATEWAY_CLIENT_TIMEOUT_MS ?? 270_000),
-      300_000,
+      420_000,
     ),
   );
 
   const configuredMaxBatches = Number(
-    process.env.AI_FILLER_MAX_BATCHES_PER_CYCLE ?? 2,
+    process.env.AI_FILLER_MAX_BATCHES_PER_CYCLE ?? 4,
   );
   const defaultMaxBatches = Number.isFinite(configuredMaxBatches)
     ? Math.max(1, Math.min(12, Math.floor(configuredMaxBatches)))
-    : 2;
+    : 4;
 
   let response: Response;
   try {

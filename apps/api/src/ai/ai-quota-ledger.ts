@@ -348,10 +348,17 @@ export class AccountQuotaLedger {
     utcDay: string;
     settledTokens: number;
     uncertainTokens: number;
+    authoritativeUncertain?: boolean;
   }): void {
     const day = this.getOrCreateDay(params.utcDay);
-    day.settledTokens = Math.max(day.settledTokens, Math.max(0, Math.floor(params.settledTokens)));
-    day.uncertainTokens = Math.max(day.uncertainTokens, Math.max(0, Math.floor(params.uncertainTokens)));
+    day.settledTokens = Math.max(
+      day.settledTokens,
+      Math.max(0, Math.floor(params.settledTokens)),
+    );
+    const nextUncertain = Math.max(0, Math.floor(params.uncertainTokens));
+    day.uncertainTokens = params.authoritativeUncertain
+      ? nextUncertain
+      : Math.max(day.uncertainTokens, nextUncertain);
   }
 
   reserve(attemptId: string, reservedTokens: number, now = new Date()): void {
@@ -375,6 +382,7 @@ export class AccountQuotaLedger {
   settle(params: {
     attemptId: string;
     actualTokens?: number;
+    uncertainTokens?: number;
     upstreamHeaders?: UpstreamQuotaHeaders;
     failedBeforeSend?: boolean;
     now?: Date;
@@ -413,9 +421,18 @@ export class AccountQuotaLedger {
       if (day.checkpointEstablished) {
         day.postCheckpointSettled += actual;
       }
-    } else if (reservation && reservation.reservedTokens > 0) {
-      // Missing usage or interrupted stream: record conservatively in uncertainTokens (never 0).
-      day.uncertainTokens += reservation.reservedTokens;
+    } else {
+      // Missing usage or interrupted stream: prefer bounded uncertain hold when provided,
+      // otherwise retain conservative reservation hold (never silently zero out).
+      const hold =
+        typeof params.uncertainTokens === "number" &&
+        Number.isFinite(params.uncertainTokens) &&
+        params.uncertainTokens >= 0
+          ? Math.ceil(params.uncertainTokens)
+          : (reservation?.reservedTokens ?? 0);
+      if (hold > 0) {
+        day.uncertainTokens += hold;
+      }
     }
 
     return { duplicate: false, utcDay: attemptDayKey };

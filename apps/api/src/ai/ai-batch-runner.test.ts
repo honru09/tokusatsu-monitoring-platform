@@ -240,4 +240,29 @@ describe("extractPrismaErrorSummary (R5)", () => {
     });
     expect(isSplittableBatchError(deadlineErr)).toBe(true);
   });
+
+  it("R7: executes smaller sub-batch first on odd-length splits by default", async () => {
+    const calls: string[][] = [];
+    const executeSlice = vi.fn(async (slice: readonly string[]) => {
+      calls.push([...slice]);
+      if (slice.length > 3) {
+        throw new ServiceUnavailableException({
+          code: "AI_GATEWAY_UNAVAILABLE",
+          attempts: [{ provider: "megaseek", model: "deepseek-v4.1-flash", attempt: 1, code: "TIMEOUT" }],
+        });
+      }
+      return slice.map((item) => `ok:${item}`);
+    });
+
+    const result = await executeSplittableBatch(
+      ["a", "b", "c", "d", "e"],
+      executeSlice,
+    );
+    expect(result.results).toEqual(["ok:a", "ok:b", "ok:c", "ok:d", "ok:e"]);
+    expect(calls).toEqual([
+      ["a", "b", "c", "d", "e"],
+      ["a", "b"],
+      ["c", "d", "e"],
+    ]);
+  });
 });

@@ -811,15 +811,16 @@ describe("AiFillerService", () => {
     const defaults = fillerConfigFromEnv({});
     expect(defaults).toMatchObject({
       enabled: true,
-      backfillBatchSize: 12,
-      deepAnalysisBatchSize: 12,
-      duplicateGroupBatchSize: 12,
+      backfillBatchSize: 6,
+      deepAnalysisBatchSize: 6,
+      duplicateGroupBatchSize: 8,
       marketSegmentsPerCycle: 2,
       batchCharBudget: 120_000,
-      maxBatchesPerCycle: 2,
+      maxBatchesPerCycle: 4,
       batchConcurrency: 2,
       cycleTimeBudgetMs: DEFAULT_FILLER_CYCLE_TIME_BUDGET_MS,
       failureCooldownMs: DEFAULT_FILLER_FAILURE_COOLDOWN_MS,
+      marketRetryCooldownMs: 900_000,
       rotationWeights: {
         backfill: 4,
         deep_analysis: 2,
@@ -1945,5 +1946,164 @@ describe("AiFillerService", () => {
     );
     expect(updateCall?.data?.translationStatus).toBe("completed");
     expect(updateCall?.data?.categoryToyType).toBe(ToyType.figure);
+  });
+
+  it("R7: adaptively shrinks batch size after TIMEOUT split, sizes maxTokens proportionally, and recovers after clean batches", async () => {
+    vi.stubEnv("AI_FILLER_BACKFILL_BATCH_SIZE", "12");
+    vi.stubEnv("AI_FILLER_MAX_BATCHES_PER_CYCLE", "1");
+    const prisma = createPrismaMock();
+    const batch1Items = Array.from({ length: 12 }, (_, i) =>
+      makePublicItem({ id: `t1-${i}` }),
+    );
+    const batch2Items = Array.from({ length: 6 }, (_, i) =>
+      makePublicItem({ id: `t2-${i}` }),
+    );
+    prisma.item.findMany
+      .mockResolvedValueOnce(batch1Items)
+      .mockResolvedValueOnce([{ id: "peer-1", priceCurrent: 5000 }])
+      .mockResolvedValueOnce(batch2Items)
+      .mockResolvedValueOnce([{ id: "peer-1", priceCurrent: 5000 }]);
+
+    const observedSizes: number[] = [];
+    const observedMaxTokens: number[] = [];
+    const gateway = {
+      resourceStatus: vi.fn().mockResolvedValue({
+        configured: true,
+        available: true,
+        quotaState: "normal",
+      }),
+      executeJson: vi.fn(),
+    };
+    const productAi = {
+      execute: vi.fn(
+        async (
+          _op: string,
+          req: { maxTokens: number; messages: Array<{ content: string }> },
+        ) => {
+          const parsed = JSON.parse(req.messages[1]!.content) as {
+            items: Array<{ itemId: string }>;
+          };
+          observedSizes.push(parsed.items.length);
+          observedMaxTokens.push(req.maxTokens);
+          if (parsed.items.length > 6) {
+            throw new ServiceUnavailableException({
+              code: "AI_GATEWAY_UNAVAILABLE",
+              attempts: [
+                {
+                  provider: "megaseek",
+                  model: "deepseek-v4.1-flash",
+                  attempt: 1,
+                  code: "TIMEOUT",
+                },
+              ],
+            });
+          }
+          return {
+            model: "deepseek-v4.1-flash",
+            data: {
+              items: parsed.items.map((x) => makeEnrichment(x.itemId)),
+            },
+          };
+        },
+      ),
+    };
+
+    const service = new AiFillerService(
+      prisma as never,
+      gateway as never,
+      productAi as never,
+    );
+    const t0 = new Date("2026-12-30T10:00:00.000Z");
+    const r1 = await service.runFillerCycle({ kind: "backfill", now: t0 });
+    expect(r1.processed).toBe(12);
+    expect(r1.splits).toBe(1);
+    expect(observedSizes).toEqual([12, 6, 6]);
+    // Proportional maxTokens for 6-item batch is strictly tightened below 16,384
+    expect(observedMaxTokens[1]).toBeLessThan(16_384);
+
+    // Status exposes shrunk adaptive batch size = 6
+    const st = await service.fillerStatus(t0);
+    expect(st.adaptiveBatchSizes.backfill).toBe(6);
+
+    // Next cycle immediately packs at 6 without re-hitting a 12-item timeout!
+    const r2 = await service.runFillerCycle({
+      kind: "backfill",
+      now: new Date("2026-12-30T10:01:00.000Z"),
+    });
+    expect(r2.processed).toBe(6);
+    expect(r2.splits).toBe(0);
+    expect(observedSizes).toEqual([12, 6, 6, 6]);
+  });
+
+  it("R7: retries failed market_content target after short progressive backoff (not 24h-7d periodEnd) so 15/16 completes 16/16", async () => {
+    vi.stubEnv("AI_FILLER_MARKET_SEGMENTS_PER_CYCLE", "1");
+    vi.stubEnv("AI_FILLER_MARKET_RETRY_COOLDOWN_MS", "300000"); // 5 min
+    const prisma = createPrismaMock();
+    prisma.aiBrief.findUnique.mockResolvedValue(null);
+    const sampleItems = [
+      makePublicItem({ id: "m1" }),
+      makePublicItem({ id: "m2" }),
+      makePublicItem({ id: "m3" }),
+    ];
+    prisma.item.findMany.mockResolvedValue(sampleItems);
+
+    let call = 0;
+    const gateway = {
+      resourceStatus: vi.fn().mockResolvedValue({
+        configured: true,
+        available: true,
+        quotaState: "normal",
+      }),
+      executeJson: vi.fn(async (req: { maxTokens: number }) => {
+        call += 1;
+        expect(req.maxTokens).toBe(8_192);
+        if (call === 1) {
+          throw new ServiceUnavailableException({
+            code: "AI_GATEWAY_UNAVAILABLE",
+            attempts: [{ provider: "megaseek", model: "deepseek-v4.1-flash", attempt: 1, code: "TIMEOUT" }],
+          });
+        }
+        return {
+          model: "deepseek-v4.1-flash",
+          data: {
+            kind: "price_guide",
+            segmentKey: "kamen_rider",
+            titleZh: "假面骑士价格指南",
+            summaryZh: "样本充足",
+            priceGuide: [],
+            weeklyHighlightsZh: [],
+            risksZh: [],
+            suggestedKeywords: [],
+            confidence: 0.85,
+          },
+        };
+      }),
+    };
+    const productAi = { execute: vi.fn() };
+    const service = new AiFillerService(
+      prisma as never,
+      gateway as never,
+      productAi as never,
+    );
+
+    // 1st attempt at 10:00: first target (price_guide:kamen_rider) times out, second succeeds in same cycle
+    const t0 = new Date("2026-12-30T10:00:00.000Z");
+    const r1 = await service.runFillerCycle({ kind: "market_content", now: t0 });
+    expect(r1.failed).toBe(1);
+    expect(r1.processed).toBe(1);
+
+    // At 10:02 (2 min later): still in 5-min backoff
+    const stMid = await service.fillerStatus(new Date("2026-12-30T10:02:00.000Z"));
+    expect(stMid.marketRetryBackoffCount).toBe(1);
+
+    // At 10:06 (6 min later, well within same day/week!): backoff expired, target retries & succeeds!
+    const stAfter = await service.fillerStatus(new Date("2026-12-30T10:06:00.000Z"));
+    expect(stAfter.marketRetryBackoffCount).toBe(0);
+    const r2 = await service.runFillerCycle({
+      kind: "market_content",
+      now: new Date("2026-12-30T10:06:00.000Z"),
+    });
+    expect(r2.processed).toBe(1);
+    expect(r2.failed).toBe(0);
   });
 });
