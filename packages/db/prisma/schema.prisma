@@ -1640,3 +1640,25 @@ model ResaleEvent {
   @@index([action, createdAt])
   @@map("resale_events")
 }
+
+model RecommendationTelemetryEvent {
+  id                  String   @id @default(uuid())
+  eventType           String   @map("event_type")
+  surface             String
+  board               String?
+  itemId              String?  @map("item_id")
+  physicalUnitGroupId String?  @map("physical_unit_group_id")
+  accountId           String?  @map("account_id")
+  rejectReason        String?  @map("reject_reason")
+  reviewDurationMs    Int?     @map("review_duration_ms")
+  searchExperimentId  String?  @map("search_experiment_id")
+  rankPosition        Int?     @map("rank_position")
+  metadata            Json?
+  createdAt           DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@index([eventType, createdAt])
+  @@index([surface, board, createdAt])
+  @@index([itemId, createdAt])
+  @@index([searchExperimentId, eventType, createdAt])
+  @@map("recommendation_telemetry_events")
+}

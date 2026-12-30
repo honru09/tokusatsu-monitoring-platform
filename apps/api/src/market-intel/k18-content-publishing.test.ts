@@ -291,4 +291,65 @@ describe("K18 ContentPublishingService, Controller & AccountSessionGuard", () =>
       service.publishToSite(created.draft.id, { accountId: "wang", now }),
     ).toThrow(ForbiddenException);
   });
+
+  it("R6: promotes filler AiBrief into snapshot-bound draft while preserving AI_PUBLISH_DISABLED human-approval lock", async () => {
+    vi.stubEnv("AI_PUBLISH_DISABLED", "true");
+    const prismaMock = {
+      aiBrief: {
+        findMany: vi.fn().mockResolvedValue([
+          {
+            id: "brief-1",
+            periodStart: new Date("2026-12-30T00:00:01.000Z"),
+            periodEnd: new Date("2026-12-31T00:00:00.000Z"),
+            model: "deepseek-v4.1-flash",
+            createdAt: new Date("2026-12-30T07:00:00.000Z"),
+            result: {
+              targetKey: "price_guide:kamen_rider",
+              kind: "price_guide",
+              segmentKey: "kamen_rider",
+              titleZh: "假面骑士价格指南",
+              summaryZh: "公开在售中位 6800 日元",
+              sampleCount: 45,
+              overallPriceStatsJpy: { count: 45, p25Jpy: 4200, medianJpy: 6800, p75Jpy: 12000 },
+              weeklyHighlightsZh: ["CSM 系列稳定"],
+              risksZh: ["警惕空箱低价"],
+            },
+          },
+        ]),
+        findUnique: vi.fn().mockResolvedValue({
+          id: "brief-1",
+          period: "system",
+          periodStart: new Date("2026-12-30T00:00:01.000Z"),
+          createdAt: new Date("2026-12-30T07:00:00.000Z"),
+          result: {
+            targetKey: "price_guide:kamen_rider",
+            kind: "price_guide",
+            segmentKey: "kamen_rider",
+            titleZh: "假面骑士价格指南",
+            summaryZh: "公开在售中位 6800 日元",
+            sampleCount: 45,
+            overallPriceStatsJpy: { count: 45, p25Jpy: 4200, medianJpy: 6800, p75Jpy: 12000 },
+            weeklyHighlightsZh: ["CSM 系列稳定"],
+            risksZh: ["警惕空箱低价"],
+          },
+        }),
+      },
+    };
+    const service = new ContentPublishingService(prismaMock as never);
+    const candidates = await service.listMarketBriefCandidates("wang");
+    expect(candidates.items).toHaveLength(1);
+    expect(candidates.items[0]?.targetKey).toBe("price_guide:kamen_rider");
+
+    const now = new Date("2026-12-30T08:00:00.000Z");
+    const created = await service.createDraftFromMarketBrief("brief-1", "wang", now);
+    expect(created.draft.status).toBe("draft");
+    expect(created.draft.boundMetrics.medianJpy).toBe(6800);
+    expect(created.visibility.robotsHeader).toBe("noindex, nofollow, noarchive");
+
+    // Human can approve draft, yet live publish remains blocked while AI_PUBLISH_DISABLED=true
+    service.approveForSitePublish(created.draft.id, { accountId: "wang", now });
+    expect(() =>
+      service.publishToSite(created.draft.id, { accountId: "wang", now }),
+    ).toThrow(ForbiddenException);
+  });
 });

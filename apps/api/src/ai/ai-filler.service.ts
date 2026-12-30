@@ -9,6 +9,7 @@ import {
 } from "@tokusatsu/db";
 import {
   BatchTelemetryRecorder,
+  classifyText,
   evaluateSurgeAndPreemption,
   extractStructuredProductFacts,
   planUnifiedBatches,
@@ -321,21 +322,21 @@ export function fillerConfigFromEnv(
     backfillBatchSize: envPositiveInt(
       env,
       "AI_FILLER_BACKFILL_BATCH_SIZE",
-      24,
+      12,
       1,
       80,
     ),
     deepAnalysisBatchSize: envPositiveInt(
       env,
       "AI_FILLER_DEEP_ANALYSIS_BATCH_SIZE",
-      24,
+      12,
       1,
       80,
     ),
     duplicateGroupBatchSize: envPositiveInt(
       env,
       "AI_FILLER_DUPLICATE_GROUP_BATCH_SIZE",
-      20,
+      12,
       1,
       60,
     ),
@@ -400,11 +401,18 @@ export function publicFillerItemWhere(): Prisma.ItemWhereInput {
   };
 }
 
+function missingTitleZhWhere(): Prisma.ItemWhereInput {
+  return {
+    OR: [{ titleZh: null }, { titleZh: "" }],
+  };
+}
+
 function backfillNeedsWorkWhere(): Prisma.ItemWhereInput {
   return {
     ...publicFillerItemWhere(),
     OR: [
       { titleZh: null },
+      { titleZh: "" },
       { translationStatus: { not: "completed" } },
       { categoryIp: CategoryIp.unknown },
       { categoryToyType: ToyType.unknown },
@@ -788,6 +796,7 @@ export const MARKET_CONTENT_SEGMENTS: readonly MarketSegmentSpec[] = [
 
 type PublicFillerItemRow = {
   id: string;
+  productId?: string | null;
   titleRaw: string;
   descriptionRaw: string | null;
   conditionRaw: string | null;
@@ -832,7 +841,13 @@ type BatchEnrichmentEntry = {
   confidence: number;
 };
 
-type PeerPriceSummary = {
+export type PeerBucketScope =
+  | "same_product"
+  | "same_model_series"
+  | "same_series_line"
+  | "category_fallback";
+
+export type PeerPriceSummary = {
   count: number;
   minJpy: number;
   p25Jpy: number;
@@ -840,7 +855,145 @@ type PeerPriceSummary = {
   p75Jpy: number;
   maxJpy: number;
   avgJpy: number;
+  bucketScope?: PeerBucketScope;
+  bucketKey?: string;
 };
+
+export type PeerPriceCandidateRow = {
+  id?: string;
+  productId?: string | null;
+  titleRaw?: string | null;
+  normalizedTitle?: string | null;
+  conditionGrade?: ConditionGrade | string | null;
+  categoryToyType?: ToyType | string | null;
+  priceCurrent: number;
+};
+
+const PEER_EXCLUDED_OUTLIER_TITLE_RE =
+  /(?:箱のみ|空箱|外箱のみ|本体なし|本体無し|パーツのみ|部品のみ|説明書のみ|取説のみ|ジャンク|junk|まとめ売り|大量セット)/i;
+
+function detectPeerProductLine(title: string | null | undefined): string {
+  if (!title) return "unknown";
+  if (/真骨彫|真骨雕/i.test(title)) return "shf_shinkocchou";
+  if (/s\.?\s*h\.?\s*figuarts|フィギュアーツ|\bshf\b/i.test(title))
+    return "shf_standard";
+  if (/s\.?\s*h\.?\s*monsterarts/i.test(title)) return "shma";
+  if (/\bs\.?\s*i\.?\s*c\.?\b/i.test(title)) return "sic";
+  if (/\bcsm\b|コンプリートセレクション|コンセレ/i.test(title)) return "csm";
+  if (/メモリアル|memorial/i.test(title)) return "memorial";
+  if (/装動|掌動|超動|shodo|so[\s\-‐]*do/i.test(title)) return "shodo";
+  if (/コンバージ|converge/i.test(title)) return "converge";
+  if (/figure[\s\-‐]*rise|フィギュアライズ/i.test(title)) return "figure_rise";
+  if (/\bdx\b/i.test(title)) return "dx";
+  return "standard";
+}
+
+function isPeerOutlierListing(row: PeerPriceCandidateRow): boolean {
+  if (row.conditionGrade === ConditionGrade.junk) return true;
+  if (row.titleRaw && PEER_EXCLUDED_OUTLIER_TITLE_RE.test(row.titleRaw)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * R6: Selects narrow comparable peer prices in priority order:
+ *   1. same_product (matching productId, >= 3 peers)
+ *   2. same_model_series (matching productLine + titleSimilarity >= 0.35, >= 3 peers)
+ *   3. same_series_line (matching productLine inside category bucket, >= 3 peers)
+ *   4. category_fallback (category bucket with junk/empty-box outliers filtered when target is intact)
+ */
+export function selectNarrowPeerPrices(
+  target: Pick<
+    PublicFillerItemRow,
+    "id" | "productId" | "titleRaw" | "normalizedTitle" | "conditionGrade" | "categoryIp" | "categoryToyType"
+  >,
+  peers: readonly PeerPriceCandidateRow[],
+): PeerPriceSummary | null {
+  const withoutSelf = peers.filter(
+    (peer) =>
+      Number.isFinite(peer.priceCurrent) &&
+      peer.priceCurrent > 0 &&
+      (!peer.id || peer.id !== target.id),
+  );
+  if (withoutSelf.length === 0) return null;
+
+  const targetIsOutlier = isPeerOutlierListing({
+    titleRaw: target.titleRaw,
+    conditionGrade: target.conditionGrade,
+    priceCurrent: 1,
+  });
+  const comparablePool = targetIsOutlier
+    ? withoutSelf
+    : withoutSelf.filter((peer) => !isPeerOutlierListing(peer));
+  const pool = comparablePool.length >= 3 ? comparablePool : withoutSelf;
+
+  // 1. Same canonical productId
+  if (target.productId) {
+    const sameProduct = pool.filter((peer) => peer.productId === target.productId);
+    if (sameProduct.length >= 3) {
+      const summary = summarizePrices(sameProduct.map((p) => p.priceCurrent));
+      if (summary) {
+        return {
+          ...summary,
+          bucketScope: "same_product",
+          bucketKey: `product:${target.productId}`,
+        };
+      }
+    }
+  }
+
+  const targetTitle = target.normalizedTitle || target.titleRaw;
+  const targetLine = detectPeerProductLine(targetTitle);
+
+  // 2. Same productLine + model/series title similarity
+  const sameModel = pool.filter((peer) => {
+    const peerTitle = peer.normalizedTitle || peer.titleRaw;
+    if (!peerTitle) return false;
+    const peerLine = detectPeerProductLine(peerTitle);
+    if (targetLine !== "standard" && targetLine !== "unknown" && peerLine !== targetLine) {
+      return false;
+    }
+    return titleSimilarity(targetTitle, peerTitle) >= 0.35;
+  });
+  if (sameModel.length >= 3) {
+    const summary = summarizePrices(sameModel.map((p) => p.priceCurrent));
+    if (summary) {
+      return {
+        ...summary,
+        bucketScope: "same_model_series",
+        bucketKey: `${target.categoryIp}:${target.categoryToyType}:${targetLine}:model`,
+      };
+    }
+  }
+
+  // 3. Same edition/series line inside category bucket (prevents CSM vs DX or SHF 真骨彫 vs regular mixing)
+  if (targetLine !== "standard" && targetLine !== "unknown") {
+    const sameLine = pool.filter((peer) => {
+      const peerTitle = peer.normalizedTitle || peer.titleRaw;
+      return Boolean(peerTitle) && detectPeerProductLine(peerTitle) === targetLine;
+    });
+    if (sameLine.length >= 3) {
+      const summary = summarizePrices(sameLine.map((p) => p.priceCurrent));
+      if (summary) {
+        return {
+          ...summary,
+          bucketScope: "same_series_line",
+          bucketKey: `${target.categoryIp}:${target.categoryToyType}:${targetLine}`,
+        };
+      }
+    }
+  }
+
+  // 4. Filtered category fallback
+  const fallbackSummary = summarizePrices(pool.map((p) => p.priceCurrent));
+  if (!fallbackSummary) return null;
+  return {
+    ...fallbackSummary,
+    bucketScope: "category_fallback",
+    bucketKey: `${target.categoryIp}:${target.categoryToyType}`,
+  };
+}
 
 export function summarizePrices(prices: readonly number[]): PeerPriceSummary | null {
   const valid = prices
@@ -1352,12 +1505,16 @@ export class AiFillerService {
       canGroupRuns
         ? this.prisma.aiRun
             .groupBy({
-              by: ["task"],
+              by: ["task", "status"],
               where: {
                 quotaGroup: MEGASEEK_DAILY_GROUP,
                 startedAt: { gte: dayStart },
               },
-              _sum: { quotaReservation: true },
+              _sum: {
+                quotaReservation: true,
+                inputTokens: true,
+                outputTokens: true,
+              },
               _count: { _all: true },
             })
             .catch(() => [])
@@ -1365,11 +1522,39 @@ export class AiFillerService {
     ]);
 
     const taskTokenMap = new Map<string, number>();
+    const taskSettledMap = new Map<string, number>();
+    const taskUncertainMap = new Map<string, number>();
     for (const row of todayTaskRuns as Array<{
       task: string;
-      _sum?: { quotaReservation?: number | null };
+      status?: string | null;
+      _sum?: {
+        quotaReservation?: number | null;
+        inputTokens?: number | null;
+        outputTokens?: number | null;
+      };
     }>) {
-      taskTokenMap.set(row.task, Number(row._sum?.quotaReservation ?? 0));
+      const reserved = Number(row._sum?.quotaReservation ?? 0);
+      const measured =
+        Number(row._sum?.inputTokens ?? 0) + Number(row._sum?.outputTokens ?? 0);
+      const status = row.status ?? "succeeded";
+      taskTokenMap.set(row.task, (taskTokenMap.get(row.task) ?? 0) + reserved);
+      if (status === "failed") {
+        const settled = measured > 0 ? Math.min(reserved, measured) : 0;
+        const uncertain = Math.max(0, reserved - settled);
+        taskSettledMap.set(
+          row.task,
+          (taskSettledMap.get(row.task) ?? 0) + settled,
+        );
+        taskUncertainMap.set(
+          row.task,
+          (taskUncertainMap.get(row.task) ?? 0) + uncertain,
+        );
+      } else if (status !== "running") {
+        taskSettledMap.set(
+          row.task,
+          (taskSettledMap.get(row.task) ?? 0) + reserved,
+        );
+      }
     }
 
     const totalMarketTargets = MARKET_CONTENT_SEGMENTS.length * 2;
@@ -1389,10 +1574,32 @@ export class AiFillerService {
       duplicate_detection: taskTokenMap.get("cross_validation") ?? 0,
       market_content: taskTokenMap.get("market_analysis") ?? 0,
     };
+    const todaySettledTokensByCategory = {
+      backfill:
+        (taskSettledMap.get("translation") ?? 0) +
+        (taskSettledMap.get("classification") ?? 0),
+      deep_analysis: taskSettledMap.get("bulk_filter") ?? 0,
+      duplicate_detection: taskSettledMap.get("cross_validation") ?? 0,
+      market_content: taskSettledMap.get("market_analysis") ?? 0,
+    };
+    const todayUncertainTokensByCategory = {
+      backfill:
+        (taskUncertainMap.get("translation") ?? 0) +
+        (taskUncertainMap.get("classification") ?? 0),
+      deep_analysis: taskUncertainMap.get("bulk_filter") ?? 0,
+      duplicate_detection: taskUncertainMap.get("cross_validation") ?? 0,
+      market_content: taskUncertainMap.get("market_analysis") ?? 0,
+    };
     const todayFillerTokens = Object.values(todayTokensByCategory).reduce(
       (sum, value) => sum + value,
       0,
     );
+    const todayFillerSettledTokens = Object.values(
+      todaySettledTokensByCategory,
+    ).reduce((sum, value) => sum + value, 0);
+    const todayFillerUncertainTokens = Object.values(
+      todayUncertainTokensByCategory,
+    ).reduce((sum, value) => sum + value, 0);
 
     const runStats = this.buildTodayRunStats(now);
 
@@ -1426,7 +1633,11 @@ export class AiFillerService {
         },
       },
       todayTokensByCategory,
+      todaySettledTokensByCategory,
+      todayUncertainTokensByCategory,
       todayFillerTokens,
+      todayFillerSettledTokens,
+      todayFillerUncertainTokens,
       ...runStats,
     };
   }
@@ -1840,22 +2051,67 @@ export class AiFillerService {
     }
   }
 
-  private async peerStatsByBucket(
-    items: readonly Pick<PublicFillerItemRow, "categoryIp" | "categoryToyType">[],
+  private async peerStatsByItemId(
+    items: readonly Pick<
+      PublicFillerItemRow,
+      | "id"
+      | "productId"
+      | "titleRaw"
+      | "normalizedTitle"
+      | "conditionGrade"
+      | "categoryIp"
+      | "categoryToyType"
+    >[],
   ) {
-    const bucketKeys = [
+    const productIds = [
       ...new Set(
-        items.map((item) => `${item.categoryIp}:${item.categoryToyType}`),
+        items
+          .map((item) => item.productId)
+          .filter((id): id is string => typeof id === "string" && id.length > 0),
       ),
     ];
-    const stats = new Map<string, PeerPriceSummary | null>();
-    await Promise.all(
-      bucketKeys.map(async (bucket) => {
+    const bucketKeys = [
+      ...new Set(
+        items.map((item) => {
+          const effectiveToyType =
+            item.categoryToyType !== ToyType.unknown
+              ? item.categoryToyType
+              : (classifyText(item.titleRaw).categoryToyType as ToyType);
+          return `${item.categoryIp}:${effectiveToyType}`;
+        }),
+      ),
+    ];
+
+    const peersByProduct = new Map<string, PeerPriceCandidateRow[]>();
+    const peersByBucket = new Map<string, PeerPriceCandidateRow[]>();
+
+    await Promise.all([
+      ...productIds.map(async (productId) => {
+        const peers = (await this.prisma.item.findMany({
+          where: {
+            ...publicFillerItemWhere(),
+            productId,
+          },
+          select: {
+            id: true,
+            productId: true,
+            titleRaw: true,
+            normalizedTitle: true,
+            conditionGrade: true,
+            categoryToyType: true,
+            priceCurrent: true,
+          },
+          take: 100,
+          orderBy: { detectedAt: "desc" },
+        })) as PeerPriceCandidateRow[];
+        peersByProduct.set(productId, peers);
+      }),
+      ...bucketKeys.map(async (bucket) => {
         const [categoryIp, categoryToyType] = bucket.split(":") as [
           CategoryIp,
           ToyType,
         ];
-        const peers = await this.prisma.item.findMany({
+        const peers = (await this.prisma.item.findMany({
           where: {
             ...publicFillerItemWhere(),
             categoryIp,
@@ -1863,16 +2119,41 @@ export class AiFillerService {
               ? { categoryToyType }
               : {}),
           },
-          select: { priceCurrent: true },
-          take: 200,
+          select: {
+            id: true,
+            productId: true,
+            titleRaw: true,
+            normalizedTitle: true,
+            conditionGrade: true,
+            categoryToyType: true,
+            priceCurrent: true,
+          },
+          take: 250,
           orderBy: { detectedAt: "desc" },
-        });
-        stats.set(
-          bucket,
-          summarizePrices(peers.map((peer) => peer.priceCurrent)),
-        );
+        })) as PeerPriceCandidateRow[];
+        peersByBucket.set(bucket, peers);
       }),
-    );
+    ]);
+
+    const stats = new Map<string, PeerPriceSummary | null>();
+    for (const item of items) {
+      const effectiveToyType =
+        item.categoryToyType !== ToyType.unknown
+          ? item.categoryToyType
+          : (classifyText(item.titleRaw).categoryToyType as ToyType);
+      const bucketKey = `${item.categoryIp}:${effectiveToyType}`;
+      const combinedPeers = [
+        ...(item.productId ? (peersByProduct.get(item.productId) ?? []) : []),
+        ...(peersByBucket.get(bucketKey) ?? []),
+      ];
+      stats.set(
+        item.id,
+        selectNarrowPeerPrices(
+          { ...item, categoryToyType: effectiveToyType },
+          combinedPeers,
+        ),
+      );
+    }
     return stats;
   }
 
@@ -1922,37 +2203,74 @@ export class AiFillerService {
             },
           };
 
-    const items = (await this.prisma.item.findMany({
+    const itemSelect = {
+      id: true,
+      productId: true,
+      titleRaw: true,
+      descriptionRaw: true,
+      conditionRaw: true,
+      priceCurrent: true,
+      shippingFee: true,
+      priceTotalEst: true,
+      quantityEst: true,
+      listingType: true,
+      categoryIp: true,
+      categoryToyType: true,
+      manufacturer: true,
+      conditionGrade: true,
+      confidence: true,
+      needsReview: true,
+      normalizedTitle: true,
+      titleZh: true,
+      descriptionZh: true,
+      conditionZh: true,
+      shippingZh: true,
+      translationStatus: true,
+      detailsZh: true,
+      extractionEvidence: true,
+      source: { select: { key: true, displayName: true } },
+    } as const;
+
+    const primaryItems = (await this.prisma.item.findMany({
       where,
-      select: {
-        id: true,
-        titleRaw: true,
-        descriptionRaw: true,
-        conditionRaw: true,
-        priceCurrent: true,
-        shippingFee: true,
-        priceTotalEst: true,
-        quantityEst: true,
-        listingType: true,
-        categoryIp: true,
-        categoryToyType: true,
-        manufacturer: true,
-        conditionGrade: true,
-        confidence: true,
-        needsReview: true,
-        normalizedTitle: true,
-        titleZh: true,
-        descriptionZh: true,
-        conditionZh: true,
-        shippingZh: true,
-        translationStatus: true,
-        detailsZh: true,
-        extractionEvidence: true,
-        source: { select: { key: true, displayName: true } },
-      },
+      select: itemSelect,
       orderBy: [{ detectedAt: "desc" }, { id: "asc" }],
       take: takeLimit,
     })) as PublicFillerItemRow[];
+
+    let items = primaryItems;
+    // R6: Once primary backfill has no new items, recover any previously-marked
+    // public items whose titleZh is still null or empty (e.g. legacy backfill rows
+    // where titleZh wasn't populated). Items with only deep_analysis already appear
+    // in primaryItems above because they lack ai_backfill_enrichment.
+    if (mode === "backfill" && primaryItems.length === 0) {
+      const recoveryItems = (await this.prisma.item.findMany({
+        where: {
+          ...publicFillerItemWhere(),
+          ...missingTitleZhWhere(),
+          classifications: {
+            some: { classifierType: FILLER_CLASSIFIER_TYPES.backfill },
+          },
+          NOT: {
+            classifications: {
+              some: {
+                classifierType: failureClassifierType,
+                createdAt: { gte: cooldownCutoff },
+              },
+            },
+          },
+        },
+        select: itemSelect,
+        orderBy: [{ detectedAt: "desc" }, { id: "asc" }],
+        take: takeLimit,
+      })) as PublicFillerItemRow[];
+      const extra = recoveryItems.filter(
+        (row) => row && typeof row.id === "string" && Boolean(row.source?.key) && !row.titleZh?.trim(),
+      );
+      if (extra.length > 0) {
+        items = extra;
+      }
+    }
 
     if (items.length === 0) {
       return {
@@ -1966,7 +2284,7 @@ export class AiFillerService {
       };
     }
 
-    const peerStats = await this.peerStatsByBucket(items);
+    const peerStats = await this.peerStatsByItemId(items);
     const extractionCfg = productExtractionConfigFromEnv();
     const batcherCfg = unifiedBatcherConfigFromEnv();
     const promptPayloads = items.map((item) => {
@@ -2019,8 +2337,7 @@ export class AiFillerService {
                 },
               }
             : {}),
-          peerPriceStatsJpy:
-            peerStats.get(`${item.categoryIp}:${item.categoryToyType}`) ?? null,
+          peerPriceStatsJpy: peerStats.get(item.id) ?? null,
         },
       };
     });
@@ -2184,7 +2501,7 @@ export class AiFillerService {
                   {
                     role: "system",
                     content:
-                      '你是日本特摄中古商品批量翻译与深度采购分析引擎。一次请求内对输入的全部公开商品逐条完成：1) 简明中文翻译（titleZh 准确完整；descriptionZh 提炼关键事实/缺件/瑕疵<=180字；conditionZh/shippingZh 简短）；2) 规范化名称 normalizedTitle 与枚举分类（categoryIp/categoryToyType/manufacturer/conditionGrade/quantityEst）；3) 简明深度分析（sellingPointsZh/jianlouRationaleZh/priceComparisonZh/conditionSummaryZh 每项<=80字，严格依据输入 peerPriceStatsJpy，为 null 或 count<3 时明确写“同类样本不足”）。严禁编造输入中不存在的价格、数量、运费或配件；若 deterministicFacts 提示空箱/本体缺失/任选其一/ジャンク，绝不可写为完整品捡漏。必须覆盖全部 itemId 且顺序一致，只输出严格 JSON：{"items":[{"itemId":"...","titleZh":"...","descriptionZh":"...|null","conditionZh":"...|null","shippingZh":"...|null","normalizedTitle":"...|null","categoryIp":"...","categoryToyType":"...","manufacturer":"...","conditionGrade":"...","quantityEst":整数或null,"sellingPointsZh":"...","jianlouRationaleZh":"...","priceComparisonZh":"...","conditionSummaryZh":"...","confidence":0到1}]}。',
+                      '你是日本特摄中古商品批量翻译与深度采购分析引擎。一次请求内对输入的全部公开商品逐条完成：1) 简明中文翻译（titleZh 必填且准确完整，不可为空或照抄未译日文；descriptionZh 提炼关键事实/缺件/瑕疵<=180字；conditionZh/shippingZh 简短）；2) 规范化名称 normalizedTitle 与枚举分类（categoryIp: kamen_rider|ultraman|super_sentai|godzilla|other|unknown；categoryToyType: figure[含S.H.Figuarts/SHF/真骨彫/S.I.C./可動人偶]|dx_belt[含変身ベルト/ドライバー/CSM腰带]|henshin_item[含锁种/表盘/印章/核心币/变身道具]|shokugan[含食玩/装动/掌动/SHODO/CONVERGE]|sofubi[含软胶/怪兽系列]|model[含Figure-rise/拼装模型]|gashapon|medal|finger_puppet|set|other|unknown；manufacturer: bandai_spirits|bandai|banpresto|megahouse|plex|other|unknown；conditionGrade: new_sealed|like_new|used|stained_or_damaged|junk|unknown；quantityEst）；3) 简明深度分析（sellingPointsZh/jianlouRationaleZh/priceComparisonZh/conditionSummaryZh 每项<=80字，严格依据输入 peerPriceStatsJpy 及其 bucketScope，为 null 或 count<3 时明确写“同类样本不足”）。严禁编造输入中不存在的价格、数量、运费或配件；若 deterministicFacts 提示空箱/本体缺失/任选其一/ジャンク，绝不可写为完整品捡漏。必须覆盖全部 itemId 且顺序一致，只输出严格 JSON：{"items":[{"itemId":"...","titleZh":"...","descriptionZh":"...|null","conditionZh":"...|null","shippingZh":"...|null","normalizedTitle":"...|null","categoryIp":"...","categoryToyType":"...","manufacturer":"...","conditionGrade":"...","quantityEst":整数或null,"sellingPointsZh":"...","jianlouRationaleZh":"...","priceComparisonZh":"...","conditionSummaryZh":"...","confidence":0到1}]}。',
                   },
                   {
                     role: "user",
@@ -2390,35 +2707,56 @@ export class AiFillerService {
     mode: "backfill" | "deep_analysis",
     now: Date,
   ) {
+    const existingTitleZh = item.titleZh?.trim() || null;
+    const enrichedTitleZh = enriched.titleZh?.trim() || null;
+    const resolvedTitleZh = existingTitleZh || enrichedTitleZh;
+    const deterministic = classifyText(
+      item.titleRaw,
+      item.descriptionRaw ?? "",
+      item.conditionRaw ?? "",
+    );
+    const resolvedCategoryToyType =
+      enriched.categoryToyType !== ToyType.unknown
+        ? enriched.categoryToyType
+        : (deterministic.categoryToyType as ToyType);
+    const resolvedCategoryIp =
+      enriched.categoryIp !== CategoryIp.unknown
+        ? enriched.categoryIp
+        : (deterministic.categoryIp as CategoryIp);
+    const resolvedManufacturer =
+      enriched.manufacturer !== Manufacturer.unknown
+        ? enriched.manufacturer
+        : (deterministic.manufacturer as Manufacturer);
+
     const canUpgradeClassification =
       enriched.confidence >= 0.75 || item.confidence < 0.7;
     const proposedFields: Record<string, unknown> = {
-      titleZh: item.titleZh || enriched.titleZh,
+      ...(resolvedTitleZh ? { titleZh: resolvedTitleZh } : {}),
       descriptionZh:
         item.descriptionZh ?? enriched.descriptionZh ?? item.descriptionRaw,
       conditionZh:
         item.conditionZh ?? enriched.conditionZh ?? item.conditionRaw,
       shippingZh: item.shippingZh ?? enriched.shippingZh,
-      normalizedTitle: item.normalizedTitle || enriched.normalizedTitle,
+      normalizedTitle: item.normalizedTitle?.trim() || enriched.normalizedTitle,
       detailsZh: mergeDeepAnalysisDetailsZh(item.detailsZh, enriched),
     };
 
     if (canUpgradeClassification) {
       if (
         item.categoryIp === CategoryIp.unknown &&
-        enriched.categoryIp !== CategoryIp.unknown
+        resolvedCategoryIp !== CategoryIp.unknown
       )
-        proposedFields.categoryIp = enriched.categoryIp;
+        proposedFields.categoryIp = resolvedCategoryIp;
       if (
         item.categoryToyType === ToyType.unknown &&
-        enriched.categoryToyType !== ToyType.unknown
+        resolvedCategoryToyType !== ToyType.unknown
       )
-        proposedFields.categoryToyType = enriched.categoryToyType;
+        proposedFields.categoryToyType = resolvedCategoryToyType;
       if (
         item.manufacturer === Manufacturer.unknown &&
-        enriched.manufacturer !== Manufacturer.unknown
+        resolvedManufacturer !== Manufacturer.unknown
       )
-        proposedFields.manufacturer = enriched.manufacturer;
+        proposedFields.manufacturer = resolvedManufacturer;
       if (
         item.conditionGrade === ConditionGrade.unknown &&
         enriched.conditionGrade !== ConditionGrade.unknown
@@ -2426,6 +2764,13 @@ export class AiFillerService {
         proposedFields.conditionGrade = enriched.conditionGrade;
       if (item.quantityEst == null && enriched.quantityEst != null)
         proposedFields.quantityEst = enriched.quantityEst;
+    } else if (
+      item.categoryToyType === ToyType.unknown &&
+      deterministic.categoryToyType !== ToyType.unknown
+    ) {
+      // Deterministic S.H.Figuarts / CSM / Shokugan / Sofubi rule upgrade always applies
+      // when DB still has categoryToyType=unknown, regardless of LLM confidence.
+      proposedFields.categoryToyType = deterministic.categoryToyType as ToyType;
     }
 
     const versioningState = readItemVersioningState(item.extractionEvidence);
@@ -2436,12 +2781,17 @@ export class AiFillerService {
       conditionRaw: item.conditionRaw,
       sourceKey: item.source.key,
     });
+    // R6: Use v2 contract key when titleZh is missing so previously-processed
+    // items with empty titleZh are never blocked by an old idempotency record.
+    const contractVersion = existingTitleZh
+      ? "batch_item_enrichment@1"
+      : "batch_item_enrichment@2";
     const idempotencyKey = buildTaskIdempotencyKey({
       subjectId: item.id,
       task: taskKind,
       inputDigest,
       snapshotVersion: versioningState.snapshotVersion,
-      contractVersion: "batch_item_enrichment@1",
+      contractVersion,
     });
 
     const commit = commitVersionedAiResult(versioningState, {
@@ -2451,7 +2801,7 @@ export class AiFillerService {
       inputDigest,
       currentInputDigest: inputDigest,
       expectedSnapshotVersion: versioningState.snapshotVersion,
-      contractVersion: "batch_item_enrichment@1",
+      contractVersion,
       modelVersion,
       currentItemValues: {
         titleZh: item.titleZh,
@@ -3260,7 +3610,7 @@ export class AiFillerService {
                     overallPriceStatsJpy: priceStats,
                     toyTypeBreakdown,
                     representativeListings: sampleItems
-                      .slice(0, 40)
+                      .slice(0, 25)
                       .map((item) => ({
                         title:
                           redactPublicListingText(

@@ -146,7 +146,7 @@ export function contentPublishingConfigFromEnv(
 ): ContentPublishingConfig {
   return {
     enabled: envBool(env, "CONTENT_PUBLISHING_ENABLED", true),
-    shadow: envBool(env, "CONTENT_PUBLISHING_SHADOW", true),
+    shadow: envBool(env, "CONTENT_PUBLISHING_SHADOW", false),
     publishDisabled: envBool(env, "AI_PUBLISH_DISABLED", true),
     minSampleCount: Math.floor(
       envNum(env, "CONTENT_MIN_PUBLIC_SAMPLES", 20, 5, 500),

@@ -29,20 +29,41 @@ const rules = {
     ],
   ] as const,
   toy: [
-    ["dx_belt", /変身ベルト|ベルト|driver|ドライバー/i],
+    [
+      "dx_belt",
+      /変身ベルト|ベルト|driver|ドライバー|vバックル|ブレイバックル|ギャレンバックル|アークル|オルタリング|ファイズギア|カイザギア|デルタギア/i,
+    ],
     ["gashapon", /ガシャポン|ガチャ|カプセル/i],
-    ["shokugan", /食玩|shokugan/i],
-    ["sofubi", /ソフビ|soft\s*vinyl/i],
+    [
+      "shokugan",
+      /食玩|shokugan|装動|掌動|超動|勇動|shodo|so[\s\-‐]*do|コンバージ|converge/i,
+    ],
+    [
+      "model",
+      /プラモデル|模型|model\s*kit|figure[\s\-‐]*rise|フィギュアライズ|ミニプラ/i,
+    ],
+    [
+      "sofubi",
+      /ソフビ|soft\s*vinyl|ウルトラヒーローシリーズ|ウルトラ怪獣シリーズ|ムービーモンスターシリーズ|ライダーヒーローシリーズ/i,
+    ],
     ["finger_puppet", /指人形/i],
     ["card", /カード|card/i],
     ["medal", /メダル|medal/i],
-    ["model", /プラモデル|模型|model\s*kit/i],
-    ["henshin_item", /変身|アイテム|henshin/i],
-    ["figure", /フィギュア|figure/i],
+    [
+      "figure",
+      /フィギュア|figure|s\.?\s*h\.?\s*figuarts|s\.?\s*h\.?\s*monsterarts|\bshf\b|フィギュアーツ|真骨彫|真骨雕|\bs\.?\s*i\.?\s*c\.?\b|ultra[\s\-‐]*act|ウルトラアクト|リアルアクションヒーローズ|\brah\b|\brkf\b|ライダーキックス|英雄勇像|ワールドコレクタブル|ワーコレ|\bwcf\b|figma|ねんどろいど/i,
+    ],
+    [
+      "henshin_item",
+      /変身|アイテム|henshin|ガシャット|ライドウォッチ|プログライズキー|ワンダーライドブック|バイスタンプ|レイズバックル|ゴチゾウ|フルボトル|ロックシード|ガイアメモリ|アストロスイッチ|ウィザードリング|シフトカー|ゴーストアイコン|眼魂|ゼクター|レンジャーキー|センタイギア|アバタロウギア|獣電池|スパークレンス|エボルトラスター|ベーターカプセル|ウルトラアイ/i,
+    ],
     ["set", /まとめ売り|大量|セット|lot/i],
   ] as const,
   manufacturer: [
-    ["bandai_spirits", /bandai\s*spirits|バンダイスピリッツ/i],
+    [
+      "bandai_spirits",
+      /bandai\s*spirits|バンダイスピリッツ|魂ウェブ|tamashii\s*nations|s\.?\s*h\.?\s*figuarts|s\.?\s*h\.?\s*monsterarts|真骨彫|真骨雕/i,
+    ],
     ["banpresto", /banpresto|バンプレスト/i],
     ["megahouse", /megahouse|メガハウス/i],
     ["plex", /plex|プレックス/i],

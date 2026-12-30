@@ -40,7 +40,7 @@ export function ruleExperimentSwitchesFromEnv(
 ): RuleExperimentSwitches {
   return {
     enabled: parseBoolEnv(env, "RULE_EXPERIMENTS_ENABLED", true),
-    shadowMode: parseBoolEnv(env, "RULE_EXPERIMENTS_SHADOW", true),
+    shadowMode: parseBoolEnv(env, "RULE_EXPERIMENTS_SHADOW", false),
     autoRollbackEnabled: parseBoolEnv(env, "RULE_AUTO_ROLLBACK_ENABLED", true),
     maxRegressionFpRate: parseFloatEnv(env, "RULE_MAX_REGRESSION_FP_RATE", 0.02),
     maxUnknownSpikeRate: parseFloatEnv(env, "RULE_MAX_UNKNOWN_SPIKE_RATE", 0.05),

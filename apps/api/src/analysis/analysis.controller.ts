@@ -71,6 +71,19 @@ export class AnalysisController {
     return this.analysis.blindTopKEvaluation(body);
   }
 
+  @Get("evaluation/telemetry-baseline")
+  telemetryBaseline(
+    @Query("windowDays") windowDays?: string,
+    @Query("surface") surface?: string,
+    @Query("searchExperimentId") searchExperimentId?: string,
+  ) {
+    return this.analysis.telemetryBaseline({
+      windowDays: windowDays ? Number(windowDays) : undefined,
+      surface,
+      searchExperimentId,
+    });
+  }
+
   @Post("translate")
   translate(
     @Body() body: TranslateDto,

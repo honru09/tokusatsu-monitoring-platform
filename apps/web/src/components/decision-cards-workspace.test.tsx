@@ -1,8 +1,9 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   DecisionCardsWorkspace,
+  sendDecisionTelemetryEvents,
   type DecisionBoardsPayload,
 } from "./decision-cards-workspace";
 
@@ -106,5 +107,40 @@ describe("DecisionCardsWorkspace (K13 UI contract)", () => {
     expect(html).toContain("decision-empty-state");
     expect(html).toContain("刷新榜单");
     expect(html).not.toContain("—");
+  });
+
+  it("R6: sends decision card telemetry events (impression/click/reject/review_complete) non-blockingly", async () => {
+    const mockFetch = vi.fn(async () => new Response(JSON.stringify({ recorded: 2 }), { status: 201 }));
+    await sendDecisionTelemetryEvents(
+      "/backend",
+      "wang",
+      [
+        { eventType: "impression", surface: "decision_card", board: "japan_value", itemId: "jp-1", rankPosition: 1 },
+        { eventType: "reject", surface: "decision_card", board: "japan_value", itemId: "jp-1", rejectReason: "parts_as_complete", reviewDurationMs: 4200 },
+      ],
+      mockFetch as unknown as typeof fetch,
+    );
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    const [url, init] = mockFetch.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("/backend/collaboration/telemetry/events");
+    expect(init.method).toBe("POST");
+    expect(init.keepalive).toBe(true);
+    const body = JSON.parse(String(init.body));
+    expect(body.accountId).toBe("wang");
+    expect(body.events).toHaveLength(2);
+    expect(body.events[1].rejectReason).toBe("parts_as_complete");
+
+    // Gracefully swallows network errors without throwing to UI
+    const failingFetch = vi.fn(async () => {
+      throw new Error("offline");
+    });
+    await expect(
+      sendDecisionTelemetryEvents(
+        "/backend",
+        "wang",
+        [{ eventType: "click", surface: "decision_card", itemId: "jp-1" }],
+        failingFetch as unknown as typeof fetch,
+      ),
+    ).resolves.toBeUndefined();
   });
 });

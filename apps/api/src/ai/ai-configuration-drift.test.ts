@@ -105,9 +105,9 @@ describe("AI configuration drift", () => {
     expect(envExample.get("DETAIL_TRANSLATION_BATCH_SIZE")).toBe("8");
     expect(envExample.get("AI_BACKGROUND_MODEL_TIMEOUT_MS")).toBe("90000");
     expect(envExample.get("AI_FILLER_ENABLED")).toBe("true");
-    expect(envExample.get("AI_FILLER_BACKFILL_BATCH_SIZE")).toBe("24");
-    expect(envExample.get("AI_FILLER_DEEP_ANALYSIS_BATCH_SIZE")).toBe("24");
-    expect(envExample.get("AI_FILLER_DUPLICATE_GROUP_BATCH_SIZE")).toBe("20");
+    expect(envExample.get("AI_FILLER_BACKFILL_BATCH_SIZE")).toBe("12");
+    expect(envExample.get("AI_FILLER_DEEP_ANALYSIS_BATCH_SIZE")).toBe("12");
+    expect(envExample.get("AI_FILLER_DUPLICATE_GROUP_BATCH_SIZE")).toBe("12");
     expect(envExample.get("AI_FILLER_MARKET_SEGMENTS_PER_CYCLE")).toBe("2");
     expect(envExample.get("AI_FILLER_BATCH_CHAR_BUDGET")).toBe("120000");
     expect(envExample.get("AI_FILLER_MAX_BATCHES_PER_CYCLE")).toBe("2");

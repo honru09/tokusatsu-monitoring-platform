@@ -360,3 +360,66 @@ export class EvaluateDecisionAlertsDto {
   @IsBoolean()
   commitSent?: boolean;
 }
+
+export class RecommendationTelemetryEventItemDto {
+  @IsString()
+  @IsIn(["impression", "click", "reject", "review_complete"])
+  eventType!: "impression" | "click" | "reject" | "review_complete";
+
+  @IsString()
+  @MaxLength(64)
+  surface!: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  board?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  itemId?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  physicalUnitGroupId?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  rejectReason?: string | null;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  reviewDurationMs?: number | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  searchExperimentId?: string | null;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  rankPosition?: number | null;
+
+  @IsOptional()
+  @IsObject()
+  metadata?: Record<string, unknown> | null;
+}
+
+export class RecordTelemetryEventsDto {
+  @IsOptional()
+  @IsString()
+  accountId?: string;
+
+  @IsArray()
+  @ArrayMaxSize(50)
+  @ValidateNested({ each: true })
+  @Type(() => RecommendationTelemetryEventItemDto)
+  events!: RecommendationTelemetryEventItemDto[];
+}

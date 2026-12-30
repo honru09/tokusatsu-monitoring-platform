@@ -24,6 +24,21 @@ export class ContentPublishingController {
     return this.content.listDrafts(accountId);
   }
 
+  @Get("brief-candidates")
+  @Header("X-Robots-Tag", "noindex, nofollow, noarchive")
+  listBriefCandidates(@Query("accountId") accountId?: string) {
+    return this.content.listMarketBriefCandidates(accountId);
+  }
+
+  @Post("drafts/from-brief/:briefId")
+  @Header("X-Robots-Tag", "noindex, nofollow, noarchive")
+  createDraftFromBrief(
+    @Param("briefId") briefId: string,
+    @Body() body: { accountId?: string } = {},
+  ) {
+    return this.content.createDraftFromMarketBrief(briefId, body.accountId);
+  }
+
   @Get("drafts/:id")
   @Header("X-Robots-Tag", "noindex, nofollow, noarchive")
   getDraft(

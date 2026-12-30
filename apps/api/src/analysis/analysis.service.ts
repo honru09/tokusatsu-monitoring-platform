@@ -52,6 +52,10 @@ import {
 import { activeMarketItemWhere } from "../items/active-market-scope.js";
 import { classifySellerSegment } from "../items/seller-segments.js";
 import { PrismaService } from "../prisma.service.js";
+import {
+  computeRecommendationTelemetryBaseline,
+  type RecommendationTelemetryRow,
+} from "../collaboration/decision-card.service.js";
 import type { LocalCostScenarioDto, TranslateDto } from "./analysis.dto.js";
 
 const conditionWeight: Record<string, number> = {
@@ -2107,5 +2111,60 @@ export class AnalysisService {
       ? scoreBlindEvalPacket(packet, body.grades)
       : null;
     return { packet, scored };
+  }
+
+  async telemetryBaseline(params: {
+    windowDays?: number;
+    surface?: string;
+    searchExperimentId?: string;
+    now?: Date;
+  } = {}) {
+    const windowDays = Math.max(
+      1,
+      Math.min(
+        90,
+        Number.isFinite(params.windowDays)
+          ? Math.floor(params.windowDays!)
+          : 7,
+      ),
+    );
+    const until = params.now ?? new Date();
+    const since = new Date(until.getTime() - windowDays * 86_400_000);
+    const rows =
+      typeof this.prisma.recommendationTelemetryEvent?.findMany === "function"
+        ? ((await this.prisma.recommendationTelemetryEvent.findMany({
+            where: {
+              createdAt: { gte: since, lte: until },
+              ...(params.surface?.trim()
+                ? { surface: params.surface.trim() }
+                : {}),
+              ...(params.searchExperimentId?.trim()
+                ? { searchExperimentId: params.searchExperimentId.trim() }
+                : {}),
+            },
+            select: {
+              eventType: true,
+              surface: true,
+              board: true,
+              itemId: true,
+              physicalUnitGroupId: true,
+              accountId: true,
+              rejectReason: true,
+              reviewDurationMs: true,
+              searchExperimentId: true,
+              rankPosition: true,
+              createdAt: true,
+            },
+            orderBy: { createdAt: "desc" },
+            take: 20_000,
+          })) as RecommendationTelemetryRow[])
+        : [];
+    return computeRecommendationTelemetryBaseline(rows, {
+      windowDays,
+      since,
+      until,
+      surface: params.surface?.trim() || null,
+      searchExperimentId: params.searchExperimentId?.trim() || null,
+    });
   }
 }

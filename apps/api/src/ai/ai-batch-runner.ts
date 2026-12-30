@@ -59,6 +59,7 @@ const SPLITTABLE_ATTEMPT_CODES = new Set([
   "OUTPUT_SCHEMA_INVALID",
   "EMPTY_RESPONSE",
   "TIMEOUT",
+  "GATEWAY_DEADLINE",
 ]);
 
 export function extractGatewayErrorCode(error: unknown): string | undefined {
