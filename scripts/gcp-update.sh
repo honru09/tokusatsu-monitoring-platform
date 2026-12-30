@@ -43,13 +43,18 @@ gcloud compute ssh "$INSTANCE_NAME" --zone="$ZONE" --project="$PROJECT_ID" --com
 #!/usr/bin/env bash
 cd ~/tokusatsu-monitoring-platform || exit 0
 git fetch origin main >/dev/null 2>&1 || exit 0
-LOCAL=$(git rev-parse HEAD)
 REMOTE=$(git rev-parse origin/main)
-if [ "$LOCAL" != "$REMOTE" ]; then
-  echo "[$(date -Is)] Updating from $LOCAL to $REMOTE" >> ~/auto-cd.log
+DEPLOYED=$(cat ~/.auto-cd-deployed-sha 2>/dev/null || echo none)
+if [ "$DEPLOYED" != "$REMOTE" ]; then
+  echo "[$(date -Is)] Updating deployed=$DEPLOYED to $REMOTE" >> ~/auto-cd.log
   git reset --hard origin/main >> ~/auto-cd.log 2>&1
   cp .env infrastructure/.env 2>/dev/null || true
-  sudo docker compose --env-file .env -f infrastructure/docker-compose.yml up -d --build api web worker >> ~/auto-cd.log 2>&1
+  if sudo docker compose --env-file .env -f infrastructure/docker-compose.yml up -d --build api web worker >> ~/auto-cd.log 2>&1; then
+    echo "$REMOTE" > ~/.auto-cd-deployed-sha
+    echo "[$(date -Is)] Deployed $REMOTE" >> ~/auto-cd.log
+  else
+    echo "[$(date -Is)] Build FAILED for $REMOTE, will retry next cycle" >> ~/auto-cd.log
+  fi
 fi
 AUTOCD
   chmod +x ~/auto-cd.sh
