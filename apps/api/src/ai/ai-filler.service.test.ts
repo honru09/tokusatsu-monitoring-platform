@@ -16,6 +16,7 @@ import {
   MARKET_BRIEF_DB_PERIOD,
   MARKET_CONTENT_SEGMENTS,
   bucketMaxItemsForEnrichment,
+  buildBatchSizeStaggerPattern,
   buildEnrichmentSystemPrompt,
   buildMarketBriefUpsertArgs,
   buildSimilarTitleGroups,
@@ -23,6 +24,7 @@ import {
   classifyEnrichmentSizeBucket,
   classifySplitCause,
   computeLatencyPercentiles,
+  computeStaggeredTargetMs,
   deriveEnrichmentBucketCapFromOutputBudget,
   estimateBatchExpectedOutputTokens,
   estimateBatchLlmDurationMs,
@@ -4278,7 +4280,8 @@ describe("AiFillerService", () => {
       productAi as never,
     );
 
-    // Cycle 1 at t0 (40m before tNow): 14 backfill items pre-split into 7 + 7!
+    // Cycle 1 at t0 (40m before tNow): 14 backfill items pre-split into 8 + 6
+    // (R16 asymmetric chunk stagger preserves 14 total / 7.0 avg while desynchronizing completion!)
     const t0 = new Date("2026-12-31T02:00:00.000Z");
     const r0 = await service.runFillerCycle({
       kind: "backfill",
@@ -4291,7 +4294,7 @@ describe("AiFillerService", () => {
       splits: 0,
       requests: 2,
     });
-    expect(backfillChunkSizes).toEqual([7, 7]);
+    expect(backfillChunkSizes).toEqual([8, 6]);
     // Dispatch slot was already released (0 active) BEFORE Prisma $transaction ran!
     expect(activeDispatchDuringPersist).toBe(0);
 
@@ -4770,6 +4773,217 @@ describe("AiFillerService", () => {
         duplicate_detection: 2,
         market_content: 1,
       },
+    });
+  });
+
+  it("R16: staggers batch sizes & asymmetric pre-split chunks to desynchronize completions, wakes deferAlign waiters FIFO one-by-one, exposes batchStagger/rampState/dispatchBurst15m, and rolls back via env", async () => {
+    // 1. Stagger pattern + packEntriesByDualBudget: produces distinct batch sizes [16, 14, 15] without tiny scraps or cap overshoot
+    const pattern16 = buildBatchSizeStaggerPattern(2, 16);
+    expect(pattern16).toEqual([0, -2, -1]);
+    expect(buildBatchSizeStaggerPattern(2, 5)).toEqual([]);
+    const items45 = Array.from({ length: 45 }, (_, i) => ({ id: `i-${i}` }));
+    const packed45 = packEntriesByDualBudget(
+      items45,
+      () => ({ chars: 200, weight: 500 }),
+      {
+        maxItems: 16,
+        maxChars: 120_000,
+        maxWeight: 12_800,
+        sizeStaggerOffsets: pattern16,
+      },
+    );
+    expect(packed45.map((b) => b.length)).toEqual([16, 14, 15]);
+    // Single batch never shaves unnecessarily
+    const packed16 = packEntriesByDualBudget(
+      items45.slice(0, 16),
+      () => ({ chars: 200, weight: 500 }),
+      {
+        maxItems: 16,
+        maxChars: 120_000,
+        maxWeight: 12_800,
+        sizeStaggerOffsets: pattern16,
+      },
+    );
+    expect(packed16.map((b) => b.length)).toEqual([16]);
+
+    // 2. Asymmetric pre-split chunking: zero-sum duration stagger without average size loss
+    const items14 = Array.from({ length: 14 }, (_, i) => `b-${i}`);
+    const asym2 = planProactiveLongTailChunks(items14, {
+      enabled: true,
+      estimatedDurationMs: 110_000,
+      targetMs: 82_000,
+      minChunkSize: 4,
+      maxChunks: 3,
+      staggerChunks: true,
+    });
+    expect(asym2.preSplit).toBe(true);
+    expect(asym2.staggered).toBe(true);
+    expect(asym2.chunks.map((c) => c.length)).toEqual([8, 6]);
+    // Rollback (staggerChunks=false) restores balanced [7, 7]
+    const sym2 = planProactiveLongTailChunks(items14, {
+      enabled: true,
+      estimatedDurationMs: 110_000,
+      targetMs: 82_000,
+      minChunkSize: 4,
+      maxChunks: 3,
+      staggerChunks: false,
+    });
+    expect(sym2.chunks.map((c) => c.length)).toEqual([7, 7]);
+    // 3-chunk asymmetric split: 15 -> [6, 5, 4]
+    const items15 = Array.from({ length: 15 }, (_, i) => `c-${i}`);
+    const asym3 = planProactiveLongTailChunks(items15, {
+      enabled: true,
+      estimatedDurationMs: 160_000,
+      targetMs: 70_000,
+      minChunkSize: 4,
+      maxChunks: 3,
+      staggerChunks: true,
+    });
+    expect(asym3.chunks.map((c) => c.length)).toEqual([6, 5, 4]);
+
+    // 3. Target duration jitter alternates [0, -6s, +6s] across concurrent slots
+    expect(computeStaggeredTargetMs(82_000, 0, 6_000)).toBe(82_000);
+    expect(computeStaggeredTargetMs(82_000, 1, 6_000)).toBe(76_000);
+    expect(computeStaggeredTargetMs(82_000, 2, 6_000)).toBe(88_000);
+
+    // 4. FIFO single-waiter slot release wakeup (no thundering herd when 2 waiters sit on deferAlign)
+    const prisma = {
+      item: {
+        count: vi.fn().mockResolvedValue(10),
+        findMany: vi.fn().mockResolvedValue([]),
+      },
+      itemClassification: { count: vi.fn().mockResolvedValue(0) },
+      aiBrief: { count: vi.fn().mockResolvedValue(0) },
+      aiRun: { groupBy: vi.fn().mockResolvedValue([]) },
+    };
+    const gateway = {
+      fillerQuotaSnapshot: vi.fn().mockResolvedValue({
+        configured: true,
+        available: true,
+        quotaState: "normal",
+        resetAt: "2027-01-01T00:00:00.000Z",
+      }),
+      tokenBucketSnapshot: vi.fn().mockReturnValue({ quotaState: "normal" }),
+      globalAdmission: {
+        setBackgroundMaxConcurrency: vi.fn(),
+        setBackgroundRpmLimit: vi.fn(),
+        setIdleSlotBorrowEnabled: vi.fn(),
+        setIdleSlotBorrowStartupWarmupMs: vi.fn(),
+        setStepped429RecoveryPolicy: vi.fn(),
+        setDispatchPacingPolicy: vi.fn(),
+        setConcurrencyRampPolicy: vi.fn(),
+        effectiveLimits: vi.fn().mockReturnValue({
+          effectiveBgConcurrency: 3,
+          borrowedSlot: true,
+          borrowBlockedReason: null,
+          rampState: {
+            enabled: true,
+            active: false,
+            targetBgConcurrency: 3,
+            rampedBgConcurrency: 3,
+            staggerMs: 10_000,
+            reason: "none",
+            nextSlotUnlockAtMs: null,
+            nextSlotUnlockInMs: 0,
+            lastStepAtMs: null,
+          },
+          rateLimitRecovery: {
+            enabled: true,
+            stage: "normal",
+            rateMultiplier: 1,
+            backgroundSlotPenalty: 0,
+            post429CleanSuccessStreak: 0,
+            probeCleanStreakTarget: 3,
+            fullCleanStreakTarget: 6,
+            recent429CountInFullWindow: 0,
+            escalationLevel: 0,
+            activeShortCooldownMs: 120_000,
+            fullCooldownMs: 900_000,
+            shortCooldownRemainingMs: 0,
+            fullCooldownRemainingMs: 0,
+            probeBgRpmCap: 7,
+            probeMinSpacingMs: 8_000,
+            activeMinSpacingMs: 4_500,
+            probeActive: false,
+          },
+        }),
+        slotUtilizationSnapshot: vi.fn().mockReturnValue({
+          windowSeconds: 900,
+          effectiveWindowSeconds: 900,
+          windowActualSeconds: 900,
+          isFullWindow: true,
+          startupWarmupSeconds: 5,
+          utilizationRatio: 0.85,
+          zeroIdleReasons: { totalIdleIntervals: 0, totalIdleSeconds: 0, byReason: {} },
+        }),
+        burstMetricsSnapshot: vi.fn().mockReturnValue({
+          windowSeconds: 900,
+          dispatches15m: 30,
+          minDispatchGapMs15m: 4_600,
+          avgDispatchGapMs15m: 17_200,
+          p10DispatchGapMs15m: 6_100,
+          maxDispatchesIn1s15m: 1,
+          maxDispatchesIn5s15m: 2,
+          peakConcurrency15m: 3,
+          pacingDenials15m: 4,
+          pacingWaitMs15m: 11_200,
+          avgPacingWaitMs15m: 2_800,
+          recent429BurstSnapshots: [],
+        }),
+        localDiagnostics: vi.fn().mockReturnValue({ activeCount: 0, cooldownActive: false }),
+      },
+    };
+    const filler = new AiFillerService(
+      prisma as never,
+      gateway as never,
+      { execute: vi.fn() } as never,
+    );
+    const woken: string[] = [];
+    const waitA = (
+      filler as unknown as { waitForSlotRelease: (ms: number) => Promise<boolean> }
+    )
+      .waitForSlotRelease(200)
+      .then((hit) => {
+        woken.push(`A:${hit}`);
+      });
+    const waitB = (
+      filler as unknown as { waitForSlotRelease: (ms: number) => Promise<boolean> }
+    )
+      .waitForSlotRelease(200)
+      .then((hit) => {
+        woken.push(`B:${hit}`);
+      });
+    // Single slot release wakes ONLY waiter A (FIFO), leaving waiter B asleep until next release or timeout!
+    (filler as unknown as { notifySlotReleased: () => void }).notifySlotReleased();
+    await waitA;
+    expect(woken).toEqual(["A:true"]);
+    (filler as unknown as { notifySlotReleased: () => void }).notifySlotReleased();
+    await waitB;
+    expect(woken).toEqual(["A:true", "B:true"]);
+
+    // 5. fillerStatus exposes batchStagger + rampState + dispatchBurst15m + K19 env rollback
+    const status = await filler.fillerStatus(new Date());
+    expect(status.batchStagger).toMatchObject({
+      enabled: true,
+      sizeDelta: 2,
+      targetJitterMs: 6_000,
+    });
+    expect(status.rampState?.staggerMs).toBe(10_000);
+    expect(status.dispatchBurst15m).toMatchObject({
+      minDispatchGapMs15m: 4_600,
+      maxDispatchesIn5s15m: 2,
+      pacingWaitMs15m: 11_200,
+    });
+
+    const rolledBackR16 = fillerConfigFromEnv({
+      AI_FILLER_BATCH_STAGGER_ENABLED: "false",
+      AI_FILLER_BATCH_STAGGER_SIZE_DELTA: "0",
+      AI_FILLER_BATCH_STAGGER_TARGET_JITTER_MS: "0",
+    });
+    expect(rolledBackR16).toMatchObject({
+      batchStaggerEnabled: false,
+      batchStaggerSizeDelta: 0,
+      batchStaggerTargetJitterMs: 0,
     });
   });
 });

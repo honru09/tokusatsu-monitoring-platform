@@ -187,6 +187,8 @@ export const DEFAULT_FILLER_SUSTAINED_MIN_RATE_PER_DAY = 55_000_000;
 export const DEFAULT_FILLER_SUSTAINED_MIN_UTIL_RATIO = 0.78;
 export const DEFAULT_FILLER_SUSTAINED_MIN_TOK_PER_REQ = 13_000;
 export const DEFAULT_FILLER_SUSTAINED_DEGRADE_DURATION_MS = 30 * 60_000;
+export const DEFAULT_FILLER_BATCH_STAGGER_SIZE_DELTA = 2;
+export const DEFAULT_FILLER_BATCH_STAGGER_TARGET_JITTER_MS = 6_000;
 export const DEFAULT_FILLER_EMPTY_RETRY_DELAY_MS = 300;
 export type FillerOutputRichness = "balanced" | "compact";
 export const DEFAULT_FILLER_OUTPUT_RICHNESS: FillerOutputRichness = "balanced";
@@ -476,6 +478,10 @@ export type FillerConfig = {
   sustainedMinUtilRatio: number;
   sustainedMinTokPerReq: number;
   sustainedDegradeDurationMs: number;
+  // R16 batch completion desynchronization (staggered batch sizes & pre-split jitter)
+  batchStaggerEnabled: boolean;
+  batchStaggerSizeDelta: number;
+  batchStaggerTargetJitterMs: number;
 };
 
 export type SustainedGuardDegradeReason =
@@ -1048,10 +1054,37 @@ export function estimateBatchLlmDurationMs(params: {
   return deterministicMs;
 }
 
+export function buildBatchSizeStaggerPattern(
+  delta: number,
+  maxItems: number,
+): number[] {
+  const safeDelta = Math.max(0, Math.min(4, Math.floor(delta)));
+  if (safeDelta <= 0 || maxItems < 6) return [];
+  if (safeDelta === 1 || maxItems < 8) return [0, -1];
+  const mid = Math.max(1, Math.floor(safeDelta / 2));
+  return [0, -safeDelta, -mid];
+}
+
+export function computeStaggeredTargetMs(
+  baseTargetMs: number,
+  slotIndex: number,
+  jitterMs: number,
+  bounds?: { minMs?: number; maxMs?: number },
+): number {
+  const safeJitter = Math.max(0, Math.floor(jitterMs));
+  if (safeJitter <= 0) return baseTargetMs;
+  const phase = [0, -safeJitter, safeJitter][Math.abs(Math.floor(slotIndex)) % 3] ?? 0;
+  const minMs = bounds?.minMs ?? 35_000;
+  const maxMs = bounds?.maxMs ?? 150_000;
+  return Math.max(minMs, Math.min(maxMs, Math.round(baseTargetMs + phase)));
+}
+
 /**
- * R13/R14: Proactively splits a batch predicted to exceed duration OR output
- * token targets into balanced sub-chunks BEFORE dispatch (preventing 120s+
- * stalls, queue-wait cascade, and slot-hogging long tails).
+ * R13/R14/R16: Proactively splits a batch predicted to exceed duration OR output
+ * token targets into sub-chunks BEFORE dispatch (preventing 120s+ stalls,
+ * queue-wait cascade, and slot-hogging long tails). When `staggerChunks` is
+ * enabled (R16), applies zero-sum asymmetric chunk sizing (e.g. 14->[8,6],
+ * 15->[6,5,4]) so concurrent slots finish staggered rather than in lockstep.
  */
 export function planProactiveLongTailChunks<T>(
   entries: readonly T[],
@@ -1063,11 +1096,13 @@ export function planProactiveLongTailChunks<T>(
     outputTokenTarget?: number;
     minChunkSize?: number;
     maxChunks?: number;
+    staggerChunks?: boolean;
   },
 ): {
   chunks: T[][];
   preSplit: boolean;
   preSplitReason: "none" | "duration" | "output_tokens" | "both";
+  staggered?: boolean;
 } {
   const minChunkSize = Math.max(2, Math.floor(params.minChunkSize ?? 4));
   const maxChunks = Math.max(2, Math.min(4, Math.floor(params.maxChunks ?? 3)));
@@ -1110,12 +1145,25 @@ export function planProactiveLongTailChunks<T>(
   if (feasibleChunks < 2) {
     return { chunks: [[...entries]], preSplit: false, preSplitReason: "none" };
   }
-  const chunks: T[][] = [];
   const baseSize = Math.floor(entries.length / feasibleChunks);
   const remainder = entries.length % feasibleChunks;
-  let offset = 0;
+  const sizes: number[] = [];
   for (let i = 0; i < feasibleChunks; i += 1) {
-    const size = baseSize + (i < remainder ? 1 : 0);
+    sizes.push(baseSize + (i < remainder ? 1 : 0));
+  }
+  let staggered = false;
+  if (
+    params.staggerChunks &&
+    sizes.length >= 2 &&
+    sizes[sizes.length - 1]! - 1 >= minChunkSize
+  ) {
+    sizes[0] = sizes[0]! + 1;
+    sizes[sizes.length - 1] = sizes[sizes.length - 1]! - 1;
+    staggered = true;
+  }
+  const chunks: T[][] = [];
+  let offset = 0;
+  for (const size of sizes) {
     chunks.push(entries.slice(offset, offset + size));
     offset += size;
   }
@@ -1125,7 +1173,12 @@ export function planProactiveLongTailChunks<T>(
       : exceedsOutput
         ? "output_tokens"
         : "duration";
-  return { chunks, preSplit: true, preSplitReason };
+  return {
+    chunks,
+    preSplit: true,
+    preSplitReason,
+    ...(staggered ? { staggered: true } : {}),
+  };
 }
 
 export type EnrichmentSizeBucket = "short" | "medium" | "long" | "ultra_long";
@@ -1271,23 +1324,46 @@ export function timeoutForEnrichmentBatch(
 export function packEntriesByDualBudget<T>(
   entries: readonly T[],
   measure: (entry: T) => { chars: number; weight: number },
-  limits: { maxItems: number; maxChars: number; maxWeight: number },
+  limits: {
+    maxItems: number;
+    maxChars: number;
+    maxWeight: number;
+    sizeStaggerOffsets?: readonly number[];
+    minTailSize?: number;
+  },
 ): T[][] {
   const maxItems = Math.max(1, Math.floor(limits.maxItems));
   const maxChars = Math.max(1, Math.floor(limits.maxChars));
   const maxWeight = Math.max(1, Math.floor(limits.maxWeight));
+  const staggerOffsets = limits.sizeStaggerOffsets ?? [];
+  const minTailSize = Math.max(2, Math.floor(limits.minTailSize ?? 4));
+  const minStaggeredItems = Math.max(minTailSize, Math.floor(maxItems * 0.7));
+  const resolveBatchMaxItems = (batchIndex: number, remainingCount: number) => {
+    if (staggerOffsets.length === 0 || remainingCount <= maxItems) {
+      return maxItems;
+    }
+    const rawOffset = staggerOffsets[batchIndex % staggerOffsets.length] ?? 0;
+    if (rawOffset >= 0) return maxItems;
+    const adjusted = Math.max(minStaggeredItems, maxItems + Math.floor(rawOffset));
+    if (adjusted >= maxItems) return maxItems;
+    // Never shave a batch if doing so would strand a tiny <minTailSize leftover.
+    if (remainingCount - adjusted < minTailSize) return maxItems;
+    return adjusted;
+  };
   const batches: T[][] = [];
   let current: T[] = [];
   let currentChars = 0;
   let currentWeight = 0;
+  let currentMaxItems = resolveBatchMaxItems(0, entries.length);
 
-  for (const entry of entries) {
+  for (let idx = 0; idx < entries.length; idx += 1) {
+    const entry = entries[idx]!;
     const m = measure(entry);
     const chars = Math.max(1, Math.ceil(m.chars));
     const weight = Math.max(1, Math.ceil(m.weight));
     if (
       current.length > 0 &&
-      (current.length >= maxItems ||
+      (current.length >= currentMaxItems ||
         currentChars + chars > maxChars ||
         currentWeight + weight > maxWeight)
     ) {
@@ -1295,6 +1371,10 @@ export function packEntriesByDualBudget<T>(
       current = [];
       currentChars = 0;
       currentWeight = 0;
+      currentMaxItems = resolveBatchMaxItems(
+        batches.length,
+        entries.length - idx,
+      );
     }
     current.push(entry);
     currentChars += chars;
@@ -1816,6 +1896,25 @@ export function fillerConfigFromEnv(
       DEFAULT_FILLER_SUSTAINED_DEGRADE_DURATION_MS,
       60_000,
       3 * 60 * 60_000,
+    ),
+    batchStaggerEnabled: envFlag(
+      env,
+      "AI_FILLER_BATCH_STAGGER_ENABLED",
+      true,
+    ),
+    batchStaggerSizeDelta: envPositiveInt(
+      env,
+      "AI_FILLER_BATCH_STAGGER_SIZE_DELTA",
+      DEFAULT_FILLER_BATCH_STAGGER_SIZE_DELTA,
+      0,
+      4,
+    ),
+    batchStaggerTargetJitterMs: envPositiveInt(
+      env,
+      "AI_FILLER_BATCH_STAGGER_TARGET_JITTER_MS",
+      DEFAULT_FILLER_BATCH_STAGGER_TARGET_JITTER_MS,
+      0,
+      20_000,
     ),
   };
 }
@@ -3153,6 +3252,10 @@ export class AiFillerService implements OnModuleInit {
   private lastBatchCompletedAtMs = 0;
   private lastBatchSlotReleasedAtMs = 0;
   private totalDuplicateSkips = 0;
+  private readonly batchStaggerEvents: Array<{
+    atMs: number;
+    kind: "pack_stagger" | "asymmetric_presplit";
+  }> = [];
 
   constructor(
     private readonly prisma: PrismaService,
@@ -3193,6 +3296,57 @@ export class AiFillerService implements OnModuleInit {
     }
   }
 
+  private syncAdmissionFromOpsSwitches(
+    opsSwitches = readAiOpsSwitches(),
+  ): void {
+    const admission = this.gateway.globalAdmission;
+    if (!admission) return;
+    admission.setBackgroundMaxConcurrency?.(
+      opsSwitches.backgroundMaxConcurrency,
+    );
+    admission.setBackgroundRpmLimit?.(opsSwitches.backgroundRpmLimit);
+    admission.setIdleSlotBorrowEnabled?.(opsSwitches.idleSlotBorrowEnabled);
+    admission.setIdleSlotBorrowStartupWarmupMs?.(
+      opsSwitches.idleSlotBorrowStartupWarmupMs,
+    );
+    admission.setStepped429RecoveryPolicy?.({
+      enabled: opsSwitches.stepped429RecoveryEnabled,
+      shortCooldownMs: opsSwitches.idleSlotBorrow429ShortCooldownMs,
+      probeCleanStreak: opsSwitches.idleSlotBorrow429ProbeCleanStreak,
+      fullCleanStreak: opsSwitches.idleSlotBorrow429FullCleanStreak,
+      probeBgRpm: opsSwitches.idleSlotBorrow429ProbeBgRpm,
+      probeMinSpacingMs: opsSwitches.idleSlotBorrow429ProbeMinSpacingMs,
+    });
+    admission.setDispatchPacingPolicy?.({
+      enabled: opsSwitches.dispatchPacingEnabled,
+      minSpacingMs: opsSwitches.dispatchMinSpacingMs,
+    });
+    admission.setConcurrencyRampPolicy?.({
+      enabled: opsSwitches.concurrencyRampEnabled,
+      staggerMs: opsSwitches.concurrencyRampStaggerMs,
+    });
+  }
+
+  private recordBatchStaggerEvent(
+    kind: "pack_stagger" | "asymmetric_presplit",
+    nowMs: number,
+  ): void {
+    this.batchStaggerEvents.push({ atMs: nowMs, kind });
+    const cutoff = nowMs - FILLER_TIMING_WINDOW_MS;
+    while (
+      this.batchStaggerEvents.length > 0 &&
+      this.batchStaggerEvents[0]!.atMs < cutoff
+    ) {
+      this.batchStaggerEvents.shift();
+    }
+    if (this.batchStaggerEvents.length > MAX_FILLER_TIMING_EVENTS) {
+      this.batchStaggerEvents.splice(
+        0,
+        this.batchStaggerEvents.length - MAX_FILLER_TIMING_EVENTS,
+      );
+    }
+  }
+
   private liveAdmissionState(
     quotaState: GatewayQuotaState,
     nowMs: number,
@@ -3211,21 +3365,7 @@ export class AiFillerService implements OnModuleInit {
 
     const admission = this.gateway.globalAdmission;
     if (admission && typeof admission.effectiveLimits === "function") {
-      const opsSwitches = readAiOpsSwitches();
-      admission.setBackgroundMaxConcurrency?.(opsSwitches.backgroundMaxConcurrency);
-      admission.setBackgroundRpmLimit?.(opsSwitches.backgroundRpmLimit);
-      admission.setIdleSlotBorrowEnabled?.(opsSwitches.idleSlotBorrowEnabled);
-      admission.setIdleSlotBorrowStartupWarmupMs?.(
-        opsSwitches.idleSlotBorrowStartupWarmupMs,
-      );
-      admission.setStepped429RecoveryPolicy?.({
-        enabled: opsSwitches.stepped429RecoveryEnabled,
-        shortCooldownMs: opsSwitches.idleSlotBorrow429ShortCooldownMs,
-        probeCleanStreak: opsSwitches.idleSlotBorrow429ProbeCleanStreak,
-        fullCleanStreak: opsSwitches.idleSlotBorrow429FullCleanStreak,
-        probeBgRpm: opsSwitches.idleSlotBorrow429ProbeBgRpm,
-        probeMinSpacingMs: opsSwitches.idleSlotBorrow429ProbeMinSpacingMs,
-      });
+      this.syncAdmissionFromOpsSwitches();
       const limits = admission.effectiveLimits(quotaState, nowMs);
       if (
         typeof limits?.effectiveBgConcurrency === "number" &&
@@ -3372,13 +3512,15 @@ export class AiFillerService implements OnModuleInit {
 
   private notifySlotReleased(): void {
     if (this.slotReleaseListeners.size === 0) return;
-    const listeners = [...this.slotReleaseListeners];
-    for (const listener of listeners) {
-      try {
-        listener();
-      } catch {
-        // Ignore listener errors so slot release never stalls.
-      }
+    // R16: Wake only the oldest FIFO waiter when 1 slot frees (prevents
+    // thundering-herd burst when multiple deferAlign waiters wake together).
+    const first = this.slotReleaseListeners.values().next().value;
+    if (!first) return;
+    this.slotReleaseListeners.delete(first);
+    try {
+      first();
+    } catch {
+      // Ignore listener errors so slot release never stalls.
     }
   }
 
@@ -5515,35 +5657,19 @@ export class AiFillerService implements OnModuleInit {
           NonNullable<AiGatewayService["globalAdmission"]>["effectiveLimits"]
         >["rateLimitRecovery"]
       | null = null;
+    let rampState:
+      | ReturnType<
+          NonNullable<AiGatewayService["globalAdmission"]>["effectiveLimits"]
+        >["rampState"]
+      | null = null;
+    let dispatchBurst15m: ReturnType<
+      NonNullable<AiGatewayService["globalAdmission"]>["burstMetricsSnapshot"]
+    > | null = null;
     let slotUtilization15m: ReturnType<
       NonNullable<AiGatewayService["globalAdmission"]>["slotUtilizationSnapshot"]
     > | null = null;
     if (typeof this.gateway.globalAdmission?.effectiveLimits === "function") {
-      this.gateway.globalAdmission.setBackgroundMaxConcurrency(
-        opsSwitches.backgroundMaxConcurrency,
-      );
-      this.gateway.globalAdmission.setBackgroundRpmLimit(
-        opsSwitches.backgroundRpmLimit,
-      );
-      this.gateway.globalAdmission.setIdleSlotBorrowEnabled(
-        opsSwitches.idleSlotBorrowEnabled,
-      );
-      this.gateway.globalAdmission.setIdleSlotBorrowStartupWarmupMs?.(
-        opsSwitches.idleSlotBorrowStartupWarmupMs,
-      );
-      if (
-        typeof this.gateway.globalAdmission.setStepped429RecoveryPolicy ===
-        "function"
-      ) {
-        this.gateway.globalAdmission.setStepped429RecoveryPolicy({
-          enabled: opsSwitches.stepped429RecoveryEnabled,
-          shortCooldownMs: opsSwitches.idleSlotBorrow429ShortCooldownMs,
-          probeCleanStreak: opsSwitches.idleSlotBorrow429ProbeCleanStreak,
-          fullCleanStreak: opsSwitches.idleSlotBorrow429FullCleanStreak,
-          probeBgRpm: opsSwitches.idleSlotBorrow429ProbeBgRpm,
-          probeMinSpacingMs: opsSwitches.idleSlotBorrow429ProbeMinSpacingMs,
-        });
-      }
+      this.syncAdmissionFromOpsSwitches(opsSwitches);
       const currentQuotaState =
         typeof this.gateway.tokenBucketSnapshot === "function"
           ? this.gateway.tokenBucketSnapshot(nowMs).quotaState
@@ -5556,6 +5682,7 @@ export class AiFillerService implements OnModuleInit {
       borrowedSlot = admissionLimits.borrowedSlot;
       borrowBlockedReason = admissionLimits.borrowBlockedReason;
       rateLimitRecovery = admissionLimits.rateLimitRecovery ?? null;
+      rampState = admissionLimits.rampState ?? null;
       if (
         typeof this.gateway.globalAdmission.slotUtilizationSnapshot ===
         "function"
@@ -5564,6 +5691,12 @@ export class AiFillerService implements OnModuleInit {
           nowMs,
           currentQuotaState,
         );
+      }
+      if (
+        typeof this.gateway.globalAdmission.burstMetricsSnapshot === "function"
+      ) {
+        dispatchBurst15m =
+          this.gateway.globalAdmission.burstMetricsSnapshot(nowMs);
       }
     }
     const gatewayDeadlineBudget =
@@ -5638,6 +5771,20 @@ export class AiFillerService implements OnModuleInit {
           : null,
     };
 
+    const staggerCutoff15m = nowMs - FILLER_TIMING_WINDOW_MS;
+    while (
+      this.batchStaggerEvents.length > 0 &&
+      this.batchStaggerEvents[0]!.atMs < staggerCutoff15m
+    ) {
+      this.batchStaggerEvents.shift();
+    }
+    let staggeredBatches15m = 0;
+    let asymmetricPreSplits15m = 0;
+    for (const ev of this.batchStaggerEvents) {
+      if (ev.kind === "pack_stagger") staggeredBatches15m += 1;
+      else asymmetricPreSplits15m += 1;
+    }
+
     return {
       enabled: cfg.enabled,
       switches: cfg.switches,
@@ -5648,6 +5795,15 @@ export class AiFillerService implements OnModuleInit {
       borrowedSlot,
       borrowBlockedReason,
       rateLimitRecovery,
+      rampState,
+      dispatchBurst15m,
+      batchStagger: {
+        enabled: cfg.batchStaggerEnabled,
+        sizeDelta: cfg.batchStaggerSizeDelta,
+        targetJitterMs: cfg.batchStaggerTargetJitterMs,
+        staggeredBatches15m,
+        asymmetricPreSplits15m,
+      },
       deadlineBudget,
       longTailLatency15m: cycleTiming15m.longTailLatency15m,
       backfillTailGovernor: {
@@ -7562,7 +7718,10 @@ export class AiFillerService implements OnModuleInit {
                   }).usableOutputBudget,
                 )
               : cfg.batchOutputWeightBudget;
-            for (const packed of packEntriesByDualBudget(
+            const sizeStaggerOffsets = cfg.batchStaggerEnabled
+              ? buildBatchSizeStaggerPattern(cfg.batchStaggerSizeDelta, maxItems)
+              : [];
+            const packedBatches = packEntriesByDualBudget(
               group.entries,
               (entry) => ({
                 chars: entry.serializedChars,
@@ -7572,8 +7731,18 @@ export class AiFillerService implements OnModuleInit {
                 maxItems,
                 maxChars: cfg.batchCharBudget,
                 maxWeight,
+                sizeStaggerOffsets,
               },
-            )) {
+            );
+            for (const packed of packedBatches) {
+              if (
+                sizeStaggerOffsets.length > 0 &&
+                packedBatches.length > 1 &&
+                packed.length < maxItems &&
+                packed.length >= 4
+              ) {
+                this.recordBatchStaggerEvent("pack_stagger", planNowMs);
+              }
               rawBatches.push({
                 groupKey: `enrichment:backlog:mixed:${group.sizeBucket}:${group.riskTier}:stock`,
                 deadlineBucket: "backlog",
@@ -7715,12 +7884,14 @@ export class AiFillerService implements OnModuleInit {
         }
       }
 
-      // Dispatch lighter/smaller selected batches first so fast completions bank
-      // settled tokens early before heavier long/high-risk batches.
+      // Dispatch lighter/smaller selected batches first, while preserving
+      // staggered batch size alternation within each tier when R16 batch
+      // completion stagger is enabled (preventing equal-size lockstep waves).
       const batches = [...selectedBatches].sort((left, right) => {
         const tierDiff =
           tierPriority[left.lengthTier] - tierPriority[right.lengthTier];
         if (tierDiff !== 0) return tierDiff;
+        if (cfg.batchStaggerEnabled) return 0;
         return left.entries.length - right.entries.length;
       });
 
@@ -7748,7 +7919,7 @@ export class AiFillerService implements OnModuleInit {
       await runWithConcurrency(
         batches,
         batchConcurrency,
-        async (batch) => {
+        async (batch, batchIdx) => {
           if (!batchShouldContinue()) {
             interrupted = true;
             return;
@@ -7847,12 +8018,26 @@ export class AiFillerService implements OnModuleInit {
                 observedOutputTokensPerItem: observedOutPerItem,
                 backfillTailCalibrated: useBackfillTailGov,
               });
-              const effectiveTargetMs = useBackfillTailGov
+              const baseTargetMs = useBackfillTailGov
                 ? Math.min(
                     cfg.longTailPreSplitTargetMs,
                     cfg.backfillPreSplitTargetMs,
                   )
                 : cfg.longTailPreSplitTargetMs;
+              const effectiveTargetMs = cfg.batchStaggerEnabled
+                ? computeStaggeredTargetMs(
+                    baseTargetMs,
+                    batchIdx,
+                    cfg.batchStaggerTargetJitterMs,
+                    {
+                      minMs: 35_000,
+                      maxMs: Math.max(
+                        baseTargetMs,
+                        cfg.longTailSlowThresholdMs - 10_000,
+                      ),
+                    },
+                  )
+                : baseTargetMs;
               const plannedChunks = planProactiveLongTailChunks(candidateChunk, {
                 enabled: effectivePreSplitEnabled,
                 estimatedDurationMs: estDurationMs,
@@ -7867,9 +8052,13 @@ export class AiFillerService implements OnModuleInit {
                     ? 3
                     : 4,
                 maxChunks: 3,
+                staggerChunks: cfg.batchStaggerEnabled,
               });
               if (plannedChunks.preSplit) {
                 batchPreSplits += 1;
+                if (plannedChunks.staggered) {
+                  this.recordBatchStaggerEvent("asymmetric_presplit", govNowMs);
+                }
               }
               governedSubBatches.push(...plannedChunks.chunks);
             }
@@ -8925,6 +9114,12 @@ export class AiFillerService implements OnModuleInit {
       // R10/R11/R12: Bound duplicate batches by BOTH group count AND total member items
       // (default 64 items/batch, rollbackable to 48) so 16 small groups or 8-10 large
       // clusters pack efficiently without exploding into 120-item mega-requests.
+      const dupStaggerOffsets = cfg.batchStaggerEnabled
+        ? buildBatchSizeStaggerPattern(
+            cfg.batchStaggerSizeDelta,
+            effectiveDupBatchSize,
+          )
+        : [];
       const packedGroupBatches = packEntriesByDualBudget(
         selectedGroups,
         (group) => ({
@@ -8941,6 +9136,7 @@ export class AiFillerService implements OnModuleInit {
           maxItems: effectiveDupBatchSize,
           maxChars: cfg.batchCharBudget,
           maxWeight: cfg.dupMaxItemsPerBatch,
+          sizeStaggerOffsets: dupStaggerOffsets,
         },
       );
       const selectedGroupBatches =
@@ -8976,9 +9172,11 @@ export class AiFillerService implements OnModuleInit {
           this.releaseInFlightItems("duplicate_detection", unselectedIds);
         }
       }
-      const groupBatches = [...selectedGroupBatches].sort(
-        (left, right) => left.length - right.length,
-      );
+      const groupBatches = cfg.batchStaggerEnabled
+        ? [...selectedGroupBatches]
+        : [...selectedGroupBatches].sort(
+            (left, right) => left.length - right.length,
+          );
 
       const shouldAdvanceDupPrefetch =
         filteredCandidates.length >= effectiveDupBatchSize ||
@@ -9032,7 +9230,7 @@ export class AiFillerService implements OnModuleInit {
       await runWithConcurrency(
         groupBatches,
         batchConcurrency,
-        async (batch) => {
+        async (batch, batchIdx) => {
           if (!dupShouldContinue()) {
             interrupted = true;
             return;
@@ -9078,13 +9276,34 @@ export class AiFillerService implements OnModuleInit {
               currentNow().getTime(),
             ),
           });
+          const dupTargetMs = cfg.batchStaggerEnabled
+            ? computeStaggeredTargetMs(
+                cfg.longTailPreSplitTargetMs,
+                batchIdx,
+                cfg.batchStaggerTargetJitterMs,
+                {
+                  minMs: 45_000,
+                  maxMs: Math.max(
+                    cfg.longTailPreSplitTargetMs,
+                    cfg.longTailSlowThresholdMs - 10_000,
+                  ),
+                },
+              )
+            : cfg.longTailPreSplitTargetMs;
           const plannedDupChunks = planProactiveLongTailChunks(batch, {
             enabled: cfg.longTailGovernorEnabled,
             estimatedDurationMs: batchEstDurationMs,
-            targetMs: cfg.longTailPreSplitTargetMs,
+            targetMs: dupTargetMs,
             minChunkSize: 4,
             maxChunks: 3,
+            staggerChunks: cfg.batchStaggerEnabled,
           });
+          if (plannedDupChunks.preSplit && plannedDupChunks.staggered) {
+            this.recordBatchStaggerEvent(
+              "asymmetric_presplit",
+              currentNow().getTime(),
+            );
+          }
           const dupSubBatches = plannedDupChunks.chunks;
           const dupPreSplits = plannedDupChunks.preSplit ? 1 : 0;
           let dupSubIdx = 0;

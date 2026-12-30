@@ -16,6 +16,8 @@ import {
   MEGASEEK_ADMISSION_CLEAN_WINDOW_MS,
   MEGASEEK_BACKGROUND_MAX_CONCURRENCY,
   MEGASEEK_BACKGROUND_RPM_LIMIT,
+  MEGASEEK_CONCURRENCY_RAMP_STAGGER_MS,
+  MEGASEEK_DISPATCH_MIN_SPACING_MS,
   MEGASEEK_HARD_RPM_LIMIT,
   MEGASEEK_IDLE_SLOT_BORROW_429_COOLDOWN_MS,
   MEGASEEK_IDLE_SLOT_BORROW_429_FULL_CLEAN_STREAK,
@@ -55,7 +57,65 @@ export type RateLimitRecoverySnapshot = {
   fullCooldownRemainingMs: number;
   probeBgRpmCap: number;
   probeMinSpacingMs: number;
+  activeMinSpacingMs: number;
   probeActive: boolean;
+};
+
+export type ConcurrencyRampReason =
+  | "none"
+  | "startup"
+  | "post_429_recovery"
+  | "borrow_restore"
+  | "target_increase";
+
+export type ConcurrencyRampState = {
+  enabled: boolean;
+  active: boolean;
+  targetBgConcurrency: number;
+  rampedBgConcurrency: number;
+  staggerMs: number;
+  reason: ConcurrencyRampReason;
+  nextSlotUnlockAtMs: number | null;
+  nextSlotUnlockInMs: number;
+  lastStepAtMs: number | null;
+};
+
+export type DispatchPacingState = {
+  enabled: boolean;
+  minSpacingMs: number;
+  probeMinSpacingMs: number;
+  effectiveMinSpacingMs: number;
+  lastDispatchAtMs: number | null;
+};
+
+export type RateLimit429BurstSnapshot = {
+  at: string;
+  atMs: number;
+  windowSeconds: number;
+  dispatchesIn60s: number;
+  dispatchOffsetsSec: number[];
+  maxDispatchesIn1s: number;
+  maxDispatchesIn5s: number;
+  minDispatchGapMs: number | null;
+  peakConcurrencyIn60s: number;
+  activeAt429: number;
+  effectiveBgAt429: number;
+  stageAt429: RateLimitRecoveryStage;
+};
+
+export type DispatchBurstMetrics15m = {
+  windowSeconds: number;
+  dispatches15m: number;
+  minDispatchGapMs15m: number | null;
+  avgDispatchGapMs15m: number | null;
+  p10DispatchGapMs15m: number | null;
+  maxDispatchesIn1s15m: number;
+  maxDispatchesIn5s15m: number;
+  peakConcurrency15m: number;
+  pacingDenials15m: number;
+  pacingWaitMs15m: number;
+  avgPacingWaitMs15m: number | null;
+  recent429BurstSnapshots: RateLimit429BurstSnapshot[];
 };
 export type IdleSlotBorrowBlockedReason =
   | "disabled"
@@ -121,8 +181,63 @@ export type SlotUtilizationSnapshot = {
 
 const SLOT_UTILIZATION_WINDOW_MS = 15 * 60_000;
 const SLOT_UTILIZATION_RETENTION_WINDOW_MS = 60 * 60_000;
+const BURST_429_RETENTION_MS = 24 * 60 * 60_000;
+const MAX_429_BURST_SNAPSHOTS = 20;
 const MAX_COMPLETED_LEASE_SPANS = 5_000;
 const MAX_IDLE_HINT_RECORDS = 2_000;
+
+function computeBurstWindowStats(sortedTimestamps: readonly number[]): {
+  minGapMs: number | null;
+  avgGapMs: number | null;
+  p10GapMs: number | null;
+  maxIn1s: number;
+  maxIn5s: number;
+} {
+  const n = sortedTimestamps.length;
+  if (n === 0) {
+    return {
+      minGapMs: null,
+      avgGapMs: null,
+      p10GapMs: null,
+      maxIn1s: 0,
+      maxIn5s: 0,
+    };
+  }
+  let maxIn1s = 1;
+  let maxIn5s = 1;
+  let left1s = 0;
+  let left5s = 0;
+  const gaps: number[] = [];
+  let gapSum = 0;
+  let minGapMs = Number.POSITIVE_INFINITY;
+  for (let right = 0; right < n; right += 1) {
+    const t = sortedTimestamps[right]!;
+    if (right > 0) {
+      const gap = Math.max(0, t - sortedTimestamps[right - 1]!);
+      gaps.push(gap);
+      gapSum += gap;
+      if (gap < minGapMs) minGapMs = gap;
+    }
+    while (t - sortedTimestamps[left1s]! >= 1_000) left1s += 1;
+    while (t - sortedTimestamps[left5s]! >= 5_000) left5s += 1;
+    const count1s = right - left1s + 1;
+    const count5s = right - left5s + 1;
+    if (count1s > maxIn1s) maxIn1s = count1s;
+    if (count5s > maxIn5s) maxIn5s = count5s;
+  }
+  gaps.sort((a, b) => a - b);
+  const p10GapMs =
+    gaps.length > 0
+      ? gaps[Math.min(gaps.length - 1, Math.floor(gaps.length * 0.1))]!
+      : null;
+  return {
+    minGapMs: gaps.length > 0 ? Math.round(minGapMs) : null,
+    avgGapMs: gaps.length > 0 ? Math.round(gapSum / gaps.length) : null,
+    p10GapMs: p10GapMs !== null ? Math.round(p10GapMs) : null,
+    maxIn1s,
+    maxIn5s,
+  };
+}
 const ZERO_IDLE_REASON_KEYS: readonly ZeroIdleReasonKey[] = [
   "startup_warmup",
   "cooldown_429",
@@ -193,6 +308,10 @@ export type GlobalAdmissionConfig = {
   idleSlotBorrow429FullCleanStreak?: number;
   idleSlotBorrow429ProbeBgRpm?: number;
   idleSlotBorrow429ProbeMinSpacingMs?: number;
+  dispatchPacingEnabled?: boolean;
+  dispatchMinSpacingMs?: number;
+  concurrencyRampEnabled?: boolean;
+  concurrencyRampStaggerMs?: number;
   windowMs?: number;
   leaseMs?: number;
   cleanWindowMs?: number;
@@ -437,6 +556,10 @@ export class GlobalAiAdmissionController {
   private idleSlotBorrow429FullCleanStreak: number;
   private idleSlotBorrow429ProbeBgRpm: number;
   private idleSlotBorrow429ProbeMinSpacingMs: number;
+  private dispatchPacingEnabled: boolean;
+  private dispatchMinSpacingMs: number;
+  private concurrencyRampEnabled: boolean;
+  private concurrencyRampStaggerMs: number;
   private readonly windowMs: number;
   private readonly leaseMs: number;
   private readonly cleanWindowMs: number;
@@ -487,6 +610,17 @@ export class GlobalAiAdmissionController {
     startedAtMs: number;
     endedAtMs: number;
   }> = [];
+
+  // R16 concurrency ramp-up stagger & pre-429 burst telemetry
+  private rampCurrentSlots = 1;
+  private rampNextUnlockAtMs = 0;
+  private rampLastStepAtMs = 0;
+  private rampLastObservedMs = 0;
+  private rampReason: ConcurrencyRampReason = "none";
+  private lastTrackedDispatchAtMs = 0;
+  private readonly pacingDenialEvents: Array<{ atMs: number; waitMs: number }> = [];
+  private readonly pacingWaitEvents: Array<{ atMs: number; waitMs: number }> = [];
+  private readonly recent429BurstSnapshots: RateLimit429BurstSnapshot[] = [];
 
   // R15 event-driven lease release listeners (0ms wakeup on slot free)
   private readonly leaseReleaseListeners = new Set<() => void>();
@@ -605,6 +739,26 @@ export class GlobalAiAdmissionController {
         ),
       ),
     );
+    this.dispatchPacingEnabled = config.dispatchPacingEnabled ?? false;
+    this.dispatchMinSpacingMs = Math.max(
+      0,
+      Math.min(
+        30_000,
+        Math.floor(
+          config.dispatchMinSpacingMs ?? MEGASEEK_DISPATCH_MIN_SPACING_MS,
+        ),
+      ),
+    );
+    this.concurrencyRampEnabled = config.concurrencyRampEnabled ?? false;
+    this.concurrencyRampStaggerMs = Math.max(
+      0,
+      Math.min(
+        60_000,
+        Math.floor(
+          config.concurrencyRampStaggerMs ?? MEGASEEK_CONCURRENCY_RAMP_STAGGER_MS,
+        ),
+      ),
+    );
     this.windowMs = Math.max(1_000, Math.floor(config.windowMs ?? 60_000));
     this.leaseMs = Math.max(5_000, Math.floor(config.leaseMs ?? 65_000));
     this.cleanWindowMs = Math.max(
@@ -636,6 +790,10 @@ export class GlobalAiAdmissionController {
     this.createdAtMs = this.now();
     this.redis = config.redis;
     this.redisRequired = config.redisRequired ?? Boolean(config.redis);
+    if (this.concurrencyRampEnabled && this.concurrencyRampStaggerMs > 0) {
+      this.rampNextUnlockAtMs = this.createdAtMs + this.concurrencyRampStaggerMs;
+      this.rampReason = "startup";
+    }
   }
 
   setRedisClient(redis: AdmissionRedisClient | undefined, required = Boolean(redis)): void {
@@ -780,6 +938,92 @@ export class GlobalAiAdmissionController {
   }
 
   /**
+   * R16: Updates global dispatch pacing policy (env rollbackable via
+   * AI_DISPATCH_PACING_ENABLED / AI_DISPATCH_MIN_SPACING_MS).
+   */
+  setDispatchPacingPolicy(policy: {
+    enabled?: boolean;
+    minSpacingMs?: number;
+  }): void {
+    if (typeof policy.enabled === "boolean") {
+      this.dispatchPacingEnabled = policy.enabled;
+    }
+    if (
+      typeof policy.minSpacingMs === "number" &&
+      Number.isFinite(policy.minSpacingMs)
+    ) {
+      this.dispatchMinSpacingMs = Math.max(
+        0,
+        Math.min(30_000, Math.floor(policy.minSpacingMs)),
+      );
+    }
+  }
+
+  /**
+   * R16: Updates concurrency ramp-up stagger policy (env rollbackable via
+   * AI_CONCURRENCY_RAMP_ENABLED / AI_CONCURRENCY_RAMP_STAGGER_MS).
+   */
+  setConcurrencyRampPolicy(policy: {
+    enabled?: boolean;
+    staggerMs?: number;
+  }): void {
+    const wasEnabled = this.concurrencyRampEnabled;
+    if (typeof policy.enabled === "boolean") {
+      this.concurrencyRampEnabled = policy.enabled;
+    }
+    if (
+      typeof policy.staggerMs === "number" &&
+      Number.isFinite(policy.staggerMs)
+    ) {
+      this.concurrencyRampStaggerMs = Math.max(
+        0,
+        Math.min(60_000, Math.floor(policy.staggerMs)),
+      );
+    }
+    if (
+      !wasEnabled &&
+      this.concurrencyRampEnabled &&
+      this.concurrencyRampStaggerMs > 0 &&
+      this.rampNextUnlockAtMs === 0 &&
+      this.rampLastStepAtMs === 0
+    ) {
+      this.rampNextUnlockAtMs = this.createdAtMs + this.concurrencyRampStaggerMs;
+      this.rampReason = "startup";
+    }
+  }
+
+  /**
+   * R16: Records actual wall-clock wait spent sleeping on `pacing_spacing`
+   * so `pacingWaitMs15m` reflects true pacing smoothing overhead.
+   */
+  recordPacingWait(waitMs: number, nowMs = this.now()): void {
+    if (!Number.isFinite(waitMs) || waitMs <= 0) return;
+    this.pacingWaitEvents.push({
+      atMs: Math.floor(nowMs),
+      waitMs: Math.round(waitMs),
+    });
+    if (this.pacingWaitEvents.length > MAX_IDLE_HINT_RECORDS) {
+      this.pacingWaitEvents.splice(
+        0,
+        this.pacingWaitEvents.length - MAX_IDLE_HINT_RECORDS,
+      );
+    }
+  }
+
+  private recordPacingDenial(waitMs: number, nowMs: number): void {
+    this.pacingDenialEvents.push({
+      atMs: Math.floor(nowMs),
+      waitMs: Math.max(1, Math.round(waitMs)),
+    });
+    if (this.pacingDenialEvents.length > MAX_IDLE_HINT_RECORDS) {
+      this.pacingDenialEvents.splice(
+        0,
+        this.pacingDenialEvents.length - MAX_IDLE_HINT_RECORDS,
+      );
+    }
+  }
+
+  /**
    * Immediately records realtime traffic arrival/completion so idle slot
    * borrowing drops effectiveBgConcurrency back to 2 without killing in-flight
    * background requests.
@@ -787,6 +1031,15 @@ export class GlobalAiAdmissionController {
   recordRealtimeActivity(nowMs = this.now()): void {
     if (nowMs > this.lastRealtimeAtMs) {
       this.lastRealtimeAtMs = nowMs;
+    }
+    const baseAllowed = Math.max(
+      1,
+      this.backgroundMaxConcurrency - this.backgroundSlotPenalty,
+    );
+    if (this.rampCurrentSlots > baseAllowed) {
+      this.rampCurrentSlots = baseAllowed;
+      this.rampNextUnlockAtMs = 0;
+      this.rampReason = "none";
     }
   }
 
@@ -851,6 +1104,9 @@ export class GlobalAiAdmissionController {
   ): void {
     if (this.firstLeaseAcquiredAtMs === 0 || nowMs < this.firstLeaseAcquiredAtMs) {
       this.firstLeaseAcquiredAtMs = nowMs;
+    }
+    if (nowMs > this.lastTrackedDispatchAtMs) {
+      this.lastTrackedDispatchAtMs = nowMs;
     }
     this.trackedDispatches.push({ at: nowMs, priority, leaseId });
     this.trackedActiveLeases.set(leaseId, {
@@ -945,6 +1201,268 @@ export class GlobalAiAdmissionController {
     ) {
       this.idleHints.shift();
     }
+    while (
+      this.pacingDenialEvents.length > 0 &&
+      this.pacingDenialEvents[0]!.atMs <= spanCutoff
+    ) {
+      this.pacingDenialEvents.shift();
+    }
+    while (
+      this.pacingWaitEvents.length > 0 &&
+      this.pacingWaitEvents[0]!.atMs <= spanCutoff
+    ) {
+      this.pacingWaitEvents.shift();
+    }
+    const burst429Cutoff = nowMs - BURST_429_RETENTION_MS;
+    while (
+      this.recent429BurstSnapshots.length > 0 &&
+      this.recent429BurstSnapshots[0]!.atMs <= burst429Cutoff
+    ) {
+      this.recent429BurstSnapshots.shift();
+    }
+  }
+
+  private computePeakConcurrency(
+    windowStart: number,
+    windowEnd: number,
+    nowMs: number,
+  ): number {
+    type SweepEvent = { at: number; delta: number };
+    const events: SweepEvent[] = [];
+    const addSpan = (startedAtMs: number, endedAtMs: number) => {
+      const s = Math.max(windowStart, startedAtMs);
+      const e = Math.min(windowEnd, endedAtMs);
+      if (e <= s) return;
+      events.push({ at: s, delta: 1 });
+      events.push({ at: e, delta: -1 });
+    };
+    for (const span of this.completedLeaseSpans) {
+      addSpan(span.startedAtMs, span.endedAtMs);
+    }
+    for (const entry of this.trackedActiveLeases.values()) {
+      if (entry.expiresAtMs <= windowStart) continue;
+      addSpan(entry.acquiredAtMs, Math.min(nowMs, entry.expiresAtMs));
+    }
+    if (events.length === 0) return 0;
+    events.sort((a, b) => (a.at !== b.at ? a.at - b.at : a.delta - b.delta));
+    let cur = 0;
+    let peak = 0;
+    for (const ev of events) {
+      cur += ev.delta;
+      if (cur > peak) peak = cur;
+    }
+    return peak;
+  }
+
+  private capture429BurstSnapshot(
+    nowMs: number,
+    effectiveBgAt429: number,
+    stageAt429: RateLimitRecoveryStage,
+  ): RateLimit429BurstSnapshot {
+    const windowStart = nowMs - 60_000;
+    const recentTimestamps = this.trackedDispatches
+      .filter((d) => d.at >= windowStart && d.at <= nowMs)
+      .map((d) => d.at)
+      .sort((a, b) => a - b);
+    const stats = computeBurstWindowStats(recentTimestamps);
+    let activeAt429 = 0;
+    for (const entry of this.trackedActiveLeases.values()) {
+      if (entry.expiresAtMs > nowMs) activeAt429 += 1;
+    }
+    const peakConcurrencyIn60s = Math.max(
+      activeAt429,
+      this.computePeakConcurrency(windowStart, nowMs, nowMs),
+    );
+    const dispatchOffsetsSec = recentTimestamps
+      .slice(-30)
+      .map((at) => Number(((at - nowMs) / 1_000).toFixed(2)));
+    const snapshot: RateLimit429BurstSnapshot = {
+      at: new Date(nowMs).toISOString(),
+      atMs: nowMs,
+      windowSeconds: 60,
+      dispatchesIn60s: recentTimestamps.length,
+      dispatchOffsetsSec,
+      maxDispatchesIn1s: stats.maxIn1s,
+      maxDispatchesIn5s: stats.maxIn5s,
+      minDispatchGapMs: stats.minGapMs,
+      peakConcurrencyIn60s,
+      activeAt429,
+      effectiveBgAt429,
+      stageAt429,
+    };
+    this.recent429BurstSnapshots.push(snapshot);
+    if (this.recent429BurstSnapshots.length > MAX_429_BURST_SNAPSHOTS) {
+      this.recent429BurstSnapshots.splice(
+        0,
+        this.recent429BurstSnapshots.length - MAX_429_BURST_SNAPSHOTS,
+      );
+    }
+    return snapshot;
+  }
+
+  /**
+   * R16: Computes 15-minute dispatch burst & pacing observability metrics
+   * (minDispatchGapMs15m, maxDispatchesIn1s15m, maxDispatchesIn5s15m,
+   * pacingWaitMs15m, peakConcurrency15m, and pre-429 60s burst snapshots).
+   */
+  burstMetricsSnapshot(
+    nowMs = this.now(),
+    windowMs = SLOT_UTILIZATION_WINDOW_MS,
+  ): DispatchBurstMetrics15m {
+    const safeWindowMs = Math.max(1_000, Math.floor(windowMs));
+    this.pruneTrackedTelemetry(nowMs, Math.max(SLOT_UTILIZATION_WINDOW_MS, safeWindowMs));
+    const windowStart = Math.max(this.createdAtMs, nowMs - safeWindowMs);
+    const dispatchTimestamps = this.trackedDispatches
+      .filter((d) => d.at >= windowStart && d.at <= nowMs)
+      .map((d) => d.at)
+      .sort((a, b) => a - b);
+    const stats = computeBurstWindowStats(dispatchTimestamps);
+    const peakConcurrency15m = this.computePeakConcurrency(
+      windowStart,
+      nowMs,
+      nowMs,
+    );
+    let pacingDenials15m = 0;
+    for (const ev of this.pacingDenialEvents) {
+      if (ev.atMs >= windowStart && ev.atMs <= nowMs) pacingDenials15m += 1;
+    }
+    let pacingWaitMs15m = 0;
+    let pacingWaitCount15m = 0;
+    for (const ev of this.pacingWaitEvents) {
+      if (ev.atMs >= windowStart && ev.atMs <= nowMs) {
+        pacingWaitMs15m += ev.waitMs;
+        pacingWaitCount15m += 1;
+      }
+    }
+    return {
+      windowSeconds: Math.round(safeWindowMs / 1_000),
+      dispatches15m: dispatchTimestamps.length,
+      minDispatchGapMs15m: stats.minGapMs,
+      avgDispatchGapMs15m: stats.avgGapMs,
+      p10DispatchGapMs15m: stats.p10GapMs,
+      maxDispatchesIn1s15m: stats.maxIn1s,
+      maxDispatchesIn5s15m: stats.maxIn5s,
+      peakConcurrency15m,
+      pacingDenials15m,
+      pacingWaitMs15m: Math.round(pacingWaitMs15m),
+      avgPacingWaitMs15m:
+        pacingWaitCount15m > 0
+          ? Math.round(pacingWaitMs15m / pacingWaitCount15m)
+          : null,
+      recent429BurstSnapshots: this.recent429BurstSnapshots.slice(-5),
+    };
+  }
+
+  private evaluateConcurrencyRamp(params: {
+    rawTargetBg: number;
+    quotaState: AdmissionQuotaState;
+    cooldownActive: boolean;
+    borrowedSlotTarget: boolean;
+    inPost429Window: boolean;
+    nowMs: number;
+    commit: boolean;
+  }): ConcurrencyRampState {
+    const rawTarget = Math.max(0, Math.floor(params.rawTargetBg));
+    if (!this.concurrencyRampEnabled || this.concurrencyRampStaggerMs <= 0) {
+      return {
+        enabled: this.concurrencyRampEnabled,
+        active: false,
+        targetBgConcurrency: rawTarget,
+        rampedBgConcurrency: rawTarget,
+        staggerMs: this.concurrencyRampStaggerMs,
+        reason: "none",
+        nextSlotUnlockAtMs: null,
+        nextSlotUnlockInMs: 0,
+        lastStepAtMs: this.rampLastStepAtMs > 0 ? this.rampLastStepAtMs : null,
+      };
+    }
+
+    let curSlots = this.rampCurrentSlots;
+    let nextUnlockAt = this.rampNextUnlockAtMs;
+    let lastStepAt = this.rampLastStepAtMs;
+    let reason = this.rampReason;
+
+    if (params.quotaState === "stopped" || params.cooldownActive) {
+      curSlots = 1;
+      nextUnlockAt = 0;
+      reason = params.cooldownActive ? "post_429_recovery" : "none";
+      if (params.commit) {
+        this.rampCurrentSlots = curSlots;
+        this.rampNextUnlockAtMs = nextUnlockAt;
+        this.rampReason = reason;
+        this.rampLastObservedMs = Math.max(this.rampLastObservedMs, params.nowMs);
+      }
+      return {
+        enabled: true,
+        active: false,
+        targetBgConcurrency: rawTarget,
+        rampedBgConcurrency: Math.min(rawTarget, 1),
+        staggerMs: this.concurrencyRampStaggerMs,
+        reason,
+        nextSlotUnlockAtMs: null,
+        nextSlotUnlockInMs: 0,
+        lastStepAtMs: lastStepAt > 0 ? lastStepAt : null,
+      };
+    }
+
+    if (rawTarget <= curSlots) {
+      curSlots = Math.max(1, rawTarget);
+      nextUnlockAt = 0;
+      reason = "none";
+    } else {
+      if (nextUnlockAt === 0) {
+        if (params.inPost429Window) {
+          reason = "post_429_recovery";
+        } else if (
+          this.firstLeaseAcquiredAtMs === 0 &&
+          params.nowMs - this.createdAtMs <=
+            Math.max(60_000, this.concurrencyRampStaggerMs * 3)
+        ) {
+          reason = "startup";
+        } else if (params.borrowedSlotTarget) {
+          reason = "borrow_restore";
+        } else {
+          reason = "target_increase";
+        }
+        nextUnlockAt = params.nowMs + this.concurrencyRampStaggerMs;
+      }
+      while (
+        curSlots < rawTarget &&
+        nextUnlockAt > 0 &&
+        params.nowMs >= nextUnlockAt
+      ) {
+        curSlots += 1;
+        lastStepAt = nextUnlockAt;
+        if (curSlots < rawTarget) {
+          nextUnlockAt += this.concurrencyRampStaggerMs;
+        } else {
+          nextUnlockAt = 0;
+          reason = "none";
+        }
+      }
+    }
+
+    if (params.commit) {
+      this.rampCurrentSlots = curSlots;
+      this.rampNextUnlockAtMs = nextUnlockAt;
+      this.rampLastStepAtMs = lastStepAt;
+      this.rampReason = reason;
+      this.rampLastObservedMs = Math.max(this.rampLastObservedMs, params.nowMs);
+    }
+
+    const rampedBg = Math.max(1, Math.min(rawTarget, curSlots));
+    const active = rampedBg < rawTarget && nextUnlockAt > params.nowMs;
+    return {
+      enabled: true,
+      active,
+      targetBgConcurrency: rawTarget,
+      rampedBgConcurrency: rampedBg,
+      staggerMs: this.concurrencyRampStaggerMs,
+      reason: active ? reason : "none",
+      nextSlotUnlockAtMs: active ? nextUnlockAt : null,
+      nextSlotUnlockInMs: active ? Math.max(0, nextUnlockAt - params.nowMs) : 0,
+      lastStepAtMs: lastStepAt > 0 ? lastStepAt : null,
+    };
   }
 
   /**
@@ -1217,10 +1735,20 @@ export class GlobalAiAdmissionController {
     const nowMs = this.now();
     // If a new 429 occurs while actively probing slot 3, escalate the stepped
     // recovery cooldown so repeat 429s never oscillate.
-    const priorLimits = this.effectiveLimits("normal", nowMs);
+    const priorLimits = this.effectiveLimits("normal", nowMs, { commitRamp: false });
+    this.capture429BurstSnapshot(
+      nowMs,
+      priorLimits.effectiveBgConcurrency,
+      priorLimits.rateLimitRecovery.stage,
+    );
     if (priorLimits.rateLimitRecovery.stage === "borrow_probe") {
       this.probeFailureEscalations = Math.min(2, this.probeFailureEscalations + 1);
     }
+    // Reset concurrency ramp so post-429 recovery climbs slot-by-slot (+staggerMs)
+    // instead of firing multiple background slots simultaneously when cooldown ends.
+    this.rampCurrentSlots = 1;
+    this.rampNextUnlockAtMs = 0;
+    this.rampReason = "post_429_recovery";
     const mult = params.throttleMultiplier ?? 0.8;
     if (mult > 0 && mult < 1) {
       this.rateMultiplier = Math.max(0.25, Number((this.rateMultiplier * mult).toFixed(3)));
@@ -1395,6 +1923,7 @@ export class GlobalAiAdmissionController {
   effectiveLimits(
     quotaState: AdmissionQuotaState = "normal",
     nowMs = this.now(),
+    options?: { commitRamp?: boolean },
   ) {
     const ramp = this.recoveryRamp.currentRatio(nowMs);
     const scale = this.rateMultiplier * ramp;
@@ -1532,9 +2061,22 @@ export class GlobalAiAdmissionController {
     }
 
     const borrowedSlot = borrowBlockedReason === null;
-    const effectiveBgConcurrency = borrowedSlot
+    const rawTargetBgConcurrency = borrowedSlot
       ? Math.min(this.maxConcurrency, backgroundMaxConcurrency + 1)
       : backgroundMaxConcurrency;
+    const commitRamp =
+      options?.commitRamp ??
+      (quotaState === "normal" && nowMs >= this.rampLastObservedMs);
+    const rampState = this.evaluateConcurrencyRamp({
+      rawTargetBg: rawTargetBgConcurrency,
+      quotaState,
+      cooldownActive: this.localCooldownUntilMs > nowMs,
+      borrowedSlotTarget: borrowedSlot,
+      inPost429Window: withinFull429Window,
+      nowMs,
+      commit: commitRamp,
+    });
+    const effectiveBgConcurrency = rampState.rampedBgConcurrency;
 
     // During stepped borrow_probe, cap background RPM & enforce pacing spacing
     // so probing slot 3 never bursts past hardRpm10 / bgRpm8 and avoids new 429s.
@@ -1547,6 +2089,25 @@ export class GlobalAiAdmissionController {
     }
     const effectiveProbeMinSpacingMs =
       probeActive && borrowedSlot ? this.idleSlotBorrow429ProbeMinSpacingMs : 0;
+    const baseDispatchMinSpacingMs = this.dispatchPacingEnabled
+      ? this.dispatchMinSpacingMs
+      : 0;
+    const inPost429Recovery = withinFull429Window && recoveryStage !== "normal";
+    const effectiveDispatchMinSpacingMs = Math.max(
+      baseDispatchMinSpacingMs,
+      this.dispatchPacingEnabled && inPost429Recovery
+        ? this.idleSlotBorrow429ProbeMinSpacingMs
+        : effectiveProbeMinSpacingMs,
+    );
+
+    const pacing: DispatchPacingState = {
+      enabled: this.dispatchPacingEnabled,
+      minSpacingMs: this.dispatchMinSpacingMs,
+      probeMinSpacingMs: this.idleSlotBorrow429ProbeMinSpacingMs,
+      effectiveMinSpacingMs: effectiveDispatchMinSpacingMs,
+      lastDispatchAtMs:
+        this.lastTrackedDispatchAtMs > 0 ? this.lastTrackedDispatchAtMs : null,
+    };
 
     const rateLimitRecovery: RateLimitRecoverySnapshot = {
       enabled: this.stepped429RecoveryEnabled,
@@ -1563,7 +2124,8 @@ export class GlobalAiAdmissionController {
       shortCooldownRemainingMs,
       fullCooldownRemainingMs,
       probeBgRpmCap,
-      probeMinSpacingMs: effectiveProbeMinSpacingMs,
+      probeMinSpacingMs: this.idleSlotBorrow429ProbeMinSpacingMs,
+      activeMinSpacingMs: effectiveDispatchMinSpacingMs,
       probeActive: probeActive && borrowedSlot,
     };
 
@@ -1581,6 +2143,9 @@ export class GlobalAiAdmissionController {
       rateMultiplier: this.rateMultiplier,
       recoveryRampRatio: ramp,
       probeMinSpacingMs: effectiveProbeMinSpacingMs,
+      effectiveDispatchMinSpacingMs,
+      pacing,
+      rampState,
       rateLimitRecovery,
     };
   }
@@ -1622,11 +2187,13 @@ export class GlobalAiAdmissionController {
     }
 
     if (this.redis) {
-      const limits = this.effectiveLimits(quotaState, callNowMs);
+      const limits = this.effectiveLimits(quotaState, callNowMs, {
+        commitRamp: true,
+      });
       const effectiveMinSpacingMs =
-        params.priority === "background"
-          ? Math.max(minSpacingMs, limits.probeMinSpacingMs)
-          : minSpacingMs;
+        params.priority === "realtime"
+          ? minSpacingMs
+          : Math.max(minSpacingMs, limits.effectiveDispatchMinSpacingMs);
       try {
         const raw = (await this.redis.eval(
           REDIS_ADMIT_LUA,
@@ -1659,6 +2226,7 @@ export class GlobalAiAdmissionController {
             Extract<AdmissionAttemptResult, { granted: false }>["reason"],
             "redis_unavailable"
           >;
+          const waitMs = Math.max(1, Number(raw[2] ?? 250));
           if (
             reason === "rpm_hard_cap" ||
             reason === "rpm_total_cap" ||
@@ -1666,11 +2234,14 @@ export class GlobalAiAdmissionController {
             reason === "pacing_spacing"
           ) {
             this.rpmDeniedTimestamps.push(callNowMs);
+            if (reason === "pacing_spacing") {
+              this.recordPacingDenial(waitMs, callNowMs);
+            }
           }
           return {
             granted: false,
             reason,
-            waitMs: Math.max(1, Number(raw[2] ?? 250)),
+            waitMs,
             serverNowMs,
           };
         }
@@ -1765,7 +2336,9 @@ export class GlobalAiAdmissionController {
     minSpacingMs: number,
   ): AdmissionAttemptResult {
     const nowMs = this.now();
-    const limits = this.effectiveLimits(quotaState, nowMs);
+    const limits = this.effectiveLimits(quotaState, nowMs, {
+      commitRamp: true,
+    });
     const cutoff = nowMs - this.windowMs;
     while (this.localDispatches.length > 0 && this.localDispatches[0]!.at <= cutoff) {
       this.localDispatches.shift();
@@ -1846,20 +2419,22 @@ export class GlobalAiAdmissionController {
       }
     }
     const effectiveMinSpacingMs =
-      priority === "background"
-        ? Math.max(minSpacingMs, limits.probeMinSpacingMs)
-        : minSpacingMs;
+      priority === "realtime"
+        ? minSpacingMs
+        : Math.max(minSpacingMs, limits.effectiveDispatchMinSpacingMs);
     if (
       effectiveMinSpacingMs > 0 &&
       priority !== "realtime" &&
       this.localLastDispatchMs > 0 &&
       nowMs - this.localLastDispatchMs < effectiveMinSpacingMs
     ) {
+      const waitMs = effectiveMinSpacingMs - (nowMs - this.localLastDispatchMs);
       this.rpmDeniedTimestamps.push(nowMs);
+      this.recordPacingDenial(waitMs, nowMs);
       return {
         granted: false,
         reason: "pacing_spacing",
-        waitMs: effectiveMinSpacingMs - (nowMs - this.localLastDispatchMs),
+        waitMs,
         serverNowMs: nowMs,
       };
     }
@@ -1921,6 +2496,7 @@ export class GlobalAiAdmissionController {
       (e) => e.expiresAtMs > nowMs,
     );
     const slotUtilization15m = this.slotUtilizationSnapshot(nowMs, quotaState);
+    const burstMetrics15m = this.burstMetricsSnapshot(nowMs);
     const limits = this.effectiveLimits(quotaState, nowMs);
     return {
       mode: this.redis ? "redis" : this.redisRequired ? "redis_required_missing" : "local",
@@ -1936,8 +2512,11 @@ export class GlobalAiAdmissionController {
       cleanSuccessStreak: this.cleanSuccessStreak,
       post429CleanSuccessStreak: this.post429CleanSuccessStreak,
       limits,
+      pacing: limits.pacing,
+      rampState: limits.rampState,
       rateLimitRecovery: limits.rateLimitRecovery,
       slotUtilization15m,
+      burstMetrics15m,
     };
   }
 }

@@ -1051,4 +1051,292 @@ describe("K05 Global Concurrency, Rolling-Window Pacing & Redis Fail-Closed", ()
     expect(snap60.startupWarmupSeconds).toBe(10);
     expect(snap60.completedRequests).toBeGreaterThanOrEqual(2);
   });
+
+  it("R16: enforces global dispatch pacing (minSpacingMs=4500ms) across Redis & local modes, keeps realtime unblocked, and reports burst metrics + pre-429 60s burst snapshot", async () => {
+    let nowMs = Date.UTC(2026, 11, 31, 7, 0, 0);
+    const redis = new MockAdmissionRedis(nowMs);
+    const controller = new GlobalAiAdmissionController({
+      redis,
+      redisRequired: true,
+      hardRpmLimit: 10,
+      totalRpmLimit: 9,
+      backgroundRpmLimit: 8,
+      maxConcurrency: 3,
+      backgroundMaxConcurrency: 2,
+      idleSlotBorrowEnabled: true,
+      idleSlotBorrowIdleMs: 60_000,
+      idleSlotBorrowStartupWarmupMs: 10_000,
+      dispatchPacingEnabled: true,
+      dispatchMinSpacingMs: 4_500,
+      concurrencyRampEnabled: false,
+      idleSlotBorrow429ProbeMinSpacingMs: 8_000,
+      leaseMs: 60_000,
+      now: () => nowMs,
+    });
+
+    // Advance 15s so slot-3 borrow is active
+    nowMs += 15_000;
+    redis.serverNowMs = nowMs;
+
+    // 1st background dispatch succeeds immediately at t=15s
+    const d1 = await controller.tryAcquire({ priority: "background" });
+    expect(d1.granted).toBe(true);
+
+    // 2nd background dispatch 500ms later is rejected with pacing_spacing (wait=4000ms)
+    nowMs += 500;
+    redis.serverNowMs = nowMs;
+    const d2Early = await controller.tryAcquire({ priority: "background" });
+    expect(d2Early.granted).toBe(false);
+    if (!d2Early.granted) {
+      expect(d2Early.reason).toBe("pacing_spacing");
+      expect(d2Early.waitMs).toBe(4_000);
+    }
+    controller.recordPacingWait(4_000, nowMs + 4_000);
+
+    // Realtime bypasses background pacing immediately at t+500ms AND updates last_dispatch!
+    const rt = await controller.tryAcquire({ priority: "realtime" });
+    expect(rt.granted).toBe(true);
+    if (rt.granted) await rt.lease.release();
+
+    // 2s after realtime (2.5s after d1), background must still respect 4500ms spacing from realtime!
+    nowMs += 2_000;
+    redis.serverNowMs = nowMs;
+    const d2AfterRtEarly = await controller.tryAcquire({ priority: "background" });
+    expect(d2AfterRtEarly.granted).toBe(false);
+    if (!d2AfterRtEarly.granted) {
+      expect(d2AfterRtEarly.reason).toBe("pacing_spacing");
+      expect(d2AfterRtEarly.waitMs).toBe(2_500);
+    }
+    controller.recordPacingWait(2_500, nowMs + 2_500);
+
+    // Advance 2500ms (total 4500ms since realtime): background granted!
+    nowMs += 2_500;
+    redis.serverNowMs = nowMs;
+    const d2Ok = await controller.tryAcquire({ priority: "background" });
+    expect(d2Ok.granted).toBe(true);
+
+    // Advance 4500ms: 3rd background granted after realtime idle window or slot release
+    nowMs += 4_500;
+    redis.serverNowMs = nowMs;
+    if (d1.granted) await d1.lease.release();
+    const d3Ok = await controller.tryAcquire({ priority: "background" });
+    expect(d3Ok.granted).toBe(true);
+
+    // Check 15m burst metrics BEFORE 429
+    const burstBefore = controller.burstMetricsSnapshot(nowMs);
+    expect(burstBefore.dispatches15m).toBe(4);
+    expect(burstBefore.pacingDenials15m).toBe(2);
+    expect(burstBefore.pacingWaitMs15m).toBe(6_500);
+    expect(burstBefore.avgPacingWaitMs15m).toBe(3_250);
+    expect(burstBefore.maxDispatchesIn1s15m).toBe(2); // d1 + realtime within 500ms
+    expect(burstBefore.maxDispatchesIn5s15m).toBe(2); // pacing prevents >2 in any <5s window
+    expect(burstBefore.peakConcurrency15m).toBe(2);
+
+    // Simulate a 429 at nowMs -> captures 60s pre-429 burst snapshot!
+    await controller.recordRateLimitBackoff({
+      cooldownUntilMs: nowMs + 60_000,
+      throttleMultiplier: 0.8,
+      dropBackgroundSlot: true,
+    });
+    const diagAfter429 = controller.localDiagnostics(nowMs, "normal");
+    expect(diagAfter429.burstMetrics15m.recent429BurstSnapshots).toHaveLength(1);
+    const snap429 = diagAfter429.burstMetrics15m.recent429BurstSnapshots[0]!;
+    expect(snap429.windowSeconds).toBe(60);
+    expect(snap429.dispatchesIn60s).toBe(4);
+    expect(snap429.dispatchOffsetsSec).toEqual([-9.5, -9, -4.5, 0]);
+    expect(snap429.peakConcurrencyIn60s).toBeGreaterThanOrEqual(2);
+    expect(snap429.stageAt429).toBe("normal");
+
+    // During post-429 recovery stages (including borrow_short_cooldown!), probeMinSpacingMs is non-zero 8000ms
+    // AND activeMinSpacingMs enforces 8000ms!
+    nowMs += 90_000;
+    redis.serverNowMs = nowMs;
+    controller.recordSuccess(nowMs);
+    controller.recordSuccess(nowMs); // recovers 0.8->1.0, bgSlotPenalty 1->0 -> borrow_short_cooldown
+    const recoveryLimits = controller.effectiveLimits("normal", nowMs);
+    expect(recoveryLimits.rateLimitRecovery.stage).toBe("borrow_short_cooldown");
+    expect(recoveryLimits.rateLimitRecovery.probeMinSpacingMs).toBe(8_000);
+    expect(recoveryLimits.rateLimitRecovery.activeMinSpacingMs).toBe(8_000);
+    expect(recoveryLimits.effectiveDispatchMinSpacingMs).toBe(8_000);
+    expect(recoveryLimits.hardRpmLimit).toBe(10);
+    expect(recoveryLimits.backgroundRpmLimit).toBeLessThanOrEqual(8);
+
+    // K19 rollback: disabling pacing clears steady-state spacing immediately
+    controller.setDispatchPacingPolicy({ enabled: false });
+    expect(controller.effectiveLimits("normal", nowMs).pacing.enabled).toBe(false);
+    expect(controller.effectiveLimits("normal", nowMs).effectiveDispatchMinSpacingMs).toBe(0);
+
+    if (d2Ok.granted) await d2Ok.lease.release();
+    if (d3Ok.granted) await d3Ok.lease.release();
+  });
+
+  it("R16: staggers concurrency ramp-up (+10s per slot) on cold startup, post-429 recovery, and borrow restore while snapping down immediately on realtime or 429", async () => {
+    let nowMs = Date.UTC(2026, 11, 31, 8, 0, 0);
+    const redis = new MockAdmissionRedis(nowMs);
+    const controller = new GlobalAiAdmissionController({
+      redis,
+      redisRequired: true,
+      hardRpmLimit: 10,
+      totalRpmLimit: 9,
+      backgroundRpmLimit: 8,
+      maxConcurrency: 3,
+      backgroundMaxConcurrency: 2,
+      idleSlotBorrowEnabled: true,
+      idleSlotBorrowIdleMs: 60_000,
+      idleSlotBorrowStartupWarmupMs: 10_000,
+      idleSlotBorrow429CooldownMs: 15 * 60_000,
+      stepped429RecoveryEnabled: true,
+      idleSlotBorrow429ShortCooldownMs: 120_000,
+      idleSlotBorrow429ProbeCleanStreak: 3,
+      idleSlotBorrow429FullCleanStreak: 6,
+      idleSlotBorrow429ProbeBgRpm: 7,
+      idleSlotBorrow429ProbeMinSpacingMs: 8_000,
+      dispatchPacingEnabled: true,
+      dispatchMinSpacingMs: 4_500,
+      concurrencyRampEnabled: true,
+      concurrencyRampStaggerMs: 10_000,
+      cleanWindowMs: 30_000,
+      cleanSuccessesPerStep: 2,
+      leaseMs: 60_000,
+      now: () => nowMs,
+    });
+
+    // t=0s (cold start): base target is 2, ramp holds effBg=1 for 10s
+    const at0 = controller.effectiveLimits("normal", nowMs);
+    expect(at0.effectiveBgConcurrency).toBe(1);
+    expect(at0.rampState).toMatchObject({
+      enabled: true,
+      active: true,
+      targetBgConcurrency: 2,
+      rampedBgConcurrency: 1,
+      staggerMs: 10_000,
+      reason: "startup",
+      nextSlotUnlockInMs: 10_000,
+    });
+
+    // Slot 1 acquired at t=0s; 2nd background at t=5s (past 4.5s pacing!) still blocked by ramp=1!
+    const s1 = await controller.tryAcquire({ priority: "background" });
+    expect(s1.granted).toBe(true);
+    nowMs += 5_000;
+    redis.serverNowMs = nowMs;
+    const s2Early = await controller.tryAcquire({ priority: "background" });
+    expect(s2Early.granted).toBe(false);
+    if (!s2Early.granted) {
+      expect(s2Early.reason).toBe("background_concurrency_full");
+    }
+
+    // t=10s: slot 2 unlocks AND startup borrow warmup (10s) raises target to 3 -> ramp holds at 2 for another +10s!
+    nowMs += 5_000;
+    redis.serverNowMs = nowMs;
+    const at10 = controller.effectiveLimits("normal", nowMs);
+    expect(at10.effectiveBgConcurrency).toBe(2);
+    expect(at10.rampState).toMatchObject({
+      active: true,
+      targetBgConcurrency: 3,
+      rampedBgConcurrency: 2,
+      nextSlotUnlockInMs: 10_000,
+    });
+    const s2 = await controller.tryAcquire({ priority: "background" });
+    expect(s2.granted).toBe(true);
+
+    // t=20s: slot 3 unlocks cleanly!
+    nowMs += 10_000;
+    redis.serverNowMs = nowMs;
+    const at20 = controller.effectiveLimits("normal", nowMs);
+    expect(at20.effectiveBgConcurrency).toBe(3);
+    expect(at20.rampState).toMatchObject({
+      active: false,
+      targetBgConcurrency: 3,
+      rampedBgConcurrency: 3,
+      reason: "none",
+      nextSlotUnlockInMs: 0,
+    });
+    const s3 = await controller.tryAcquire({ priority: "background" });
+    expect(s3.granted).toBe(true);
+
+    // Verify all 3 background dispatches were cleanly spaced >= 4500ms apart (zero 1s/5s burst!)
+    const steadyBurst = controller.burstMetricsSnapshot(nowMs);
+    expect(steadyBurst.minDispatchGapMs15m).toBe(10_000);
+    expect(steadyBurst.maxDispatchesIn1s15m).toBe(1);
+    expect(steadyBurst.maxDispatchesIn5s15m).toBe(1);
+
+    // Release all 3 slots, then simulate realtime arrival -> IMMEDIATE downward snap 3->2 (no delay)
+    if (s1.granted) await s1.lease.release();
+    if (s2.granted) await s2.lease.release();
+    if (s3.granted) await s3.lease.release();
+    const rt = await controller.tryAcquire({ priority: "realtime" });
+    expect(rt.granted).toBe(true);
+    if (rt.granted) await rt.lease.release();
+    expect(controller.effectiveLimits("normal", nowMs).effectiveBgConcurrency).toBe(2);
+
+    // 60s after realtime release: borrow restores target 2->3, ramp staggers +10s (reason=borrow_restore)
+    nowMs += 60_000;
+    redis.serverNowMs = nowMs;
+    expect(controller.effectiveLimits("normal", nowMs)).toMatchObject({
+      effectiveBgConcurrency: 2,
+      rampState: {
+        active: true,
+        targetBgConcurrency: 3,
+        rampedBgConcurrency: 2,
+        reason: "borrow_restore",
+        nextSlotUnlockInMs: 10_000,
+      },
+    });
+    nowMs += 10_000;
+    redis.serverNowMs = nowMs;
+    expect(controller.effectiveLimits("normal", nowMs).effectiveBgConcurrency).toBe(3);
+
+    // Trigger 429 -> snaps ramp to 1, post-429 recovery staggers 1->2 (+10s) and 2->3 probe (+10s)
+    await controller.recordRateLimitBackoff({
+      cooldownUntilMs: nowMs + 60_000,
+      throttleMultiplier: 0.8,
+      dropBackgroundSlot: true,
+    });
+    nowMs += 90_000; // cooldown 60s + cleanWindow 30s
+    redis.serverNowMs = nowMs;
+    controller.recordSuccess(nowMs);
+    controller.recordSuccess(nowMs); // restores target 1->2
+    expect(controller.effectiveLimits("normal", nowMs)).toMatchObject({
+      effectiveBgConcurrency: 1,
+      rampState: {
+        active: true,
+        targetBgConcurrency: 2,
+        rampedBgConcurrency: 1,
+        reason: "post_429_recovery",
+        nextSlotUnlockInMs: 10_000,
+      },
+    });
+    nowMs += 10_000;
+    redis.serverNowMs = nowMs;
+    expect(controller.effectiveLimits("normal", nowMs).effectiveBgConcurrency).toBe(2);
+
+    // At +120s since 429 with 3rd clean success -> borrow_probe opens target 3, ramp holds at 2 for +10s!
+    nowMs += 20_000;
+    redis.serverNowMs = nowMs;
+    controller.recordSuccess(nowMs);
+    expect(controller.effectiveLimits("normal", nowMs)).toMatchObject({
+      effectiveBgConcurrency: 2,
+      rateLimitRecovery: {
+        stage: "borrow_probe",
+        probeActive: true,
+        probeBgRpmCap: 7,
+        probeMinSpacingMs: 8_000,
+        activeMinSpacingMs: 8_000,
+      },
+      rampState: {
+        active: true,
+        targetBgConcurrency: 3,
+        rampedBgConcurrency: 2,
+        reason: "post_429_recovery",
+        nextSlotUnlockInMs: 10_000,
+      },
+    });
+    nowMs += 10_000;
+    redis.serverNowMs = nowMs;
+    expect(controller.effectiveLimits("normal", nowMs).effectiveBgConcurrency).toBe(3);
+
+    // K19 rollback: disabling concurrency ramp removes stagger immediately
+    controller.setConcurrencyRampPolicy({ enabled: false });
+    expect(controller.effectiveLimits("normal", nowMs).rampState.enabled).toBe(false);
+  });
 });

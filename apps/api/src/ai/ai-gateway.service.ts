@@ -1212,6 +1212,10 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
       readAiOpsSwitches().idleSlotBorrow429ProbeBgRpm,
     idleSlotBorrow429ProbeMinSpacingMs:
       readAiOpsSwitches().idleSlotBorrow429ProbeMinSpacingMs,
+    dispatchPacingEnabled: readAiOpsSwitches().dispatchPacingEnabled,
+    dispatchMinSpacingMs: readAiOpsSwitches().dispatchMinSpacingMs,
+    concurrencyRampEnabled: readAiOpsSwitches().concurrencyRampEnabled,
+    concurrencyRampStaggerMs: readAiOpsSwitches().concurrencyRampStaggerMs,
     cleanWindowMs: Number.isFinite(Number(process.env.AI_ADMISSION_CLEAN_WINDOW_MS))
       ? Number(process.env.AI_ADMISSION_CLEAN_WINDOW_MS)
       : MEGASEEK_ADMISSION_CLEAN_WINDOW_MS,
@@ -1962,6 +1966,7 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
       ? ("stopped" as const)
       : quotaState;
     const baseline = buildRuntimeBaselineSummary(process.env, now);
+    this.syncGlobalAdmissionSwitches(switches);
     const admission = this.globalAdmission.localDiagnostics(
       now.getTime(),
       effectiveQuotaState,
@@ -2012,6 +2017,9 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
       borrowedSlot: admission.limits.borrowedSlot,
       borrowBlockedReason: admission.limits.borrowBlockedReason,
       rateLimitRecovery: admission.rateLimitRecovery,
+      dispatchPacing: admission.pacing,
+      rampState: admission.rampState,
+      dispatchBurst15m: admission.burstMetrics15m,
       deadlineBudget: this.deadlineBudgetSnapshot(now.getTime()),
       slotUtilization15m: admission.slotUtilization15m,
       remainingLocalBudget: remainingDailyBudget,
@@ -3475,6 +3483,14 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
       probeBgRpm: switches.idleSlotBorrow429ProbeBgRpm,
       probeMinSpacingMs: switches.idleSlotBorrow429ProbeMinSpacingMs,
     });
+    this.globalAdmission.setDispatchPacingPolicy?.({
+      enabled: switches.dispatchPacingEnabled,
+      minSpacingMs: switches.dispatchMinSpacingMs,
+    });
+    this.globalAdmission.setConcurrencyRampPolicy?.({
+      enabled: switches.concurrencyRampEnabled,
+      staggerMs: switches.concurrencyRampStaggerMs,
+    });
   }
 
   private recordDeadlineBudgetEvent(event: {
@@ -3715,7 +3731,12 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
         // with boundedWait fallback for cross-replica Redis lease release.
         await this.globalAdmission.waitForLeaseRelease(boundedWait);
       } else {
+        const sleepStartMs = Date.now();
         await sleep(boundedWait);
+        if (decision.reason === "pacing_spacing") {
+          const waitedMs = Math.max(1, Date.now() - sleepStartMs);
+          this.globalAdmission.recordPacingWait?.(waitedMs, Date.now());
+        }
       }
     }
   }

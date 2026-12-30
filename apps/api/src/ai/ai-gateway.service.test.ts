@@ -179,6 +179,10 @@ function clearProviderEnvironment() {
     "AI_IDLE_SLOT_BORROW_429_FULL_CLEAN_STREAK",
     "AI_IDLE_SLOT_BORROW_429_PROBE_BG_RPM",
     "AI_IDLE_SLOT_BORROW_429_PROBE_MIN_SPACING_MS",
+    "AI_DISPATCH_PACING_ENABLED",
+    "AI_DISPATCH_MIN_SPACING_MS",
+    "AI_CONCURRENCY_RAMP_ENABLED",
+    "AI_CONCURRENCY_RAMP_STAGGER_MS",
   ])
     delete process.env[name];
 }
@@ -235,6 +239,10 @@ describe("AiGatewayService", () => {
     process.env.AI_CATALOG_TIMEOUT_MS = "5000";
     process.env.AI_ALLOW_PAID_MODELS = "false";
     process.env.AI_COST_POLICY = "free_only";
+    // Legacy real-clock unit tests assert instant concurrent dispatch without
+    // pacing/ramp sleeps; dedicated R16 tests below explicitly enable both with fake clocks.
+    process.env.AI_DISPATCH_PACING_ENABLED = "false";
+    process.env.AI_CONCURRENCY_RAMP_ENABLED = "false";
   });
 
   afterEach(() => {
@@ -1758,6 +1766,8 @@ describe("AI task timeout budgets", () => {
     configure(megaseekCase, "free");
     process.env.AI_DEADLINE_BUDGET_SPLIT_ENABLED = "true";
     process.env.AI_GATEWAY_QUEUE_BUDGET_MS = "90000";
+    // Isolate per-kind queue wait stats from R16 pacing spacing (tested separately below).
+    process.env.AI_DISPATCH_PACING_ENABLED = "false";
     process.env.AI_GATEWAY_TOTAL_DEADLINE_CEILING_MS = "330000";
 
     vi.stubGlobal(
@@ -1877,6 +1887,8 @@ describe("AI task timeout budgets", () => {
     configure(megaseekCase, "free");
     process.env.AI_DEADLINE_BUDGET_SPLIT_ENABLED = "true";
     process.env.AI_GATEWAY_QUEUE_BUDGET_MS = "90000";
+    // Isolate per-kind queue wait stats from R16 pacing spacing (tested separately below).
+    process.env.AI_DISPATCH_PACING_ENABLED = "false";
 
     const fetchMock = vi.fn(async () => ({
       ok: true,
@@ -1931,5 +1943,101 @@ describe("AI task timeout budgets", () => {
       queueDeadlineTimeouts15m: 0,
       avgQueueWaitMs: 0,
     });
+  });
+
+  it("R16: enforces default dispatch pacing + concurrency ramp stagger in AiGatewayService, records pacingWaitMs15m, and exposes dispatchPacing/rampState/dispatchBurst15m in resourceStatus()", async () => {
+    vi.useFakeTimers();
+    const startMs = Date.UTC(2026, 11, 31, 9, 0, 0);
+    vi.setSystemTime(startMs);
+    configure(megaseekCase, "free");
+    // Unset legacy test overrides to verify production defaults (pacing ON=4500ms, ramp ON=10000ms, probe=8000ms)
+    delete process.env.AI_DISPATCH_PACING_ENABLED;
+    delete process.env.AI_CONCURRENCY_RAMP_ENABLED;
+    delete process.env.AI_DISPATCH_MIN_SPACING_MS;
+    delete process.env.AI_CONCURRENCY_RAMP_STAGGER_MS;
+    delete process.env.AI_IDLE_SLOT_BORROW_429_PROBE_MIN_SPACING_MS;
+
+    const dispatchTimestamps: number[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        dispatchTimestamps.push(Date.now());
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          text: async () =>
+            JSON.stringify({
+              model: MEGASEEK_MODEL,
+              choices: [{ message: { content: '{"answerZh":"ok"}' } }],
+              usage: { prompt_tokens: 500, completion_tokens: 200, total_tokens: 700 },
+            }),
+        };
+      }),
+    );
+
+    const prisma = {
+      ...prismaMock(),
+      aiRun: {
+        ...prismaMock().aiRun,
+        groupBy: vi.fn().mockResolvedValue([]),
+        count: vi.fn().mockResolvedValue(0),
+        findFirst: vi.fn().mockResolvedValue(null),
+      },
+    };
+    const { gateway } = service(prisma);
+
+    // At t=0s, startup ramp holds effBg=1 -> fire 2 sequential background requests rapidly
+    const p1 = gateway.executeJson(
+      request("r16-gw-1", { task: "classification", priority: "background" }),
+    );
+    await vi.advanceTimersByTimeAsync(10);
+    await p1;
+
+    // 2nd background request immediately at t=10ms MUST wait ~4490ms for dispatch pacing!
+    const p2 = gateway.executeJson(
+      request("r16-gw-2", { task: "classification", priority: "background" }),
+    );
+    await vi.advanceTimersByTimeAsync(4_600);
+    await p2;
+
+    expect(dispatchTimestamps).toHaveLength(2);
+    expect(dispatchTimestamps[1]! - dispatchTimestamps[0]!).toBeGreaterThanOrEqual(4_500);
+
+    // Realtime request bypasses background pacing immediately!
+    const rtStart = Date.now();
+    const pRt = gateway.executeJson(
+      request("r16-gw-rt", { task: "assistant_chat", priority: "realtime" }),
+    );
+    await vi.advanceTimersByTimeAsync(10);
+    await pRt;
+    expect(dispatchTimestamps).toHaveLength(3);
+    expect(dispatchTimestamps[2]! - rtStart).toBeLessThan(100);
+
+    const status = await gateway.resourceStatus();
+    expect(status.provider).toBe("megaseek");
+    if (status.provider === "megaseek") {
+      expect(status.switches.dispatchPacingEnabled).toBe(true);
+      expect(status.switches.dispatchMinSpacingMs).toBe(4_500);
+      expect(status.switches.concurrencyRampEnabled).toBe(true);
+      expect(status.switches.concurrencyRampStaggerMs).toBe(10_000);
+      expect(status.switches.idleSlotBorrow429ProbeMinSpacingMs).toBe(8_000);
+      expect(status.dispatchPacing).toMatchObject({
+        enabled: true,
+        minSpacingMs: 4_500,
+        probeMinSpacingMs: 8_000,
+        effectiveMinSpacingMs: 4_500,
+      });
+      expect(status.rampState).toMatchObject({
+        enabled: true,
+        staggerMs: 10_000,
+      });
+      expect(status.dispatchBurst15m).toMatchObject({
+        dispatches15m: 3,
+        pacingDenials15m: 1,
+      });
+      expect(status.dispatchBurst15m.pacingWaitMs15m).toBeGreaterThanOrEqual(4_400);
+      expect(status.dispatchBurst15m.minDispatchGapMs15m).toBeGreaterThanOrEqual(0);
+    }
   });
 });
