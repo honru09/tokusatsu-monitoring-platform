@@ -63,6 +63,77 @@ export const FILLER_WORKLOAD_ORDER: readonly FillerWorkloadKind[] = [
   "market_content",
 ];
 
+export const DEFAULT_FILLER_ROTATION_WEIGHTS: Readonly<
+  Record<FillerWorkloadKind, number>
+> = {
+  backfill: 4,
+  deep_analysis: 2,
+  duplicate_detection: 2,
+  market_content: 1,
+};
+
+/**
+ * Builds an evenly interleaved smooth weighted round-robin schedule across
+ * enabled filler workloads so stock backfill never starves deep_analysis,
+ * duplicate_detection, or market_content.
+ */
+export function buildWeightedRotationRing(
+  weights: Partial<Record<FillerWorkloadKind, number>> = DEFAULT_FILLER_ROTATION_WEIGHTS,
+  switches?: Partial<Record<FillerWorkloadKind, boolean>>,
+): FillerWorkloadKind[] {
+  const entries = FILLER_WORKLOAD_ORDER.filter(
+    (kind) => switches?.[kind] !== false,
+  ).map((kind) => ({
+    kind,
+    weight: Math.max(
+      1,
+      Math.min(
+        20,
+        Math.floor(weights[kind] ?? DEFAULT_FILLER_ROTATION_WEIGHTS[kind]),
+      ),
+    ),
+    current: 0,
+  }));
+  if (entries.length === 0) return [];
+  const totalWeight = entries.reduce((sum, entry) => sum + entry.weight, 0);
+  const ring: FillerWorkloadKind[] = [];
+  for (let i = 0; i < totalWeight; i += 1) {
+    let best = entries[0]!;
+    for (const entry of entries) {
+      entry.current += entry.weight;
+      if (entry.current > best.current) best = entry;
+    }
+    best.current -= totalWeight;
+    ring.push(best.kind);
+  }
+  return ring;
+}
+
+function parseRotationWeightsEnv(
+  raw: string | undefined,
+): Record<FillerWorkloadKind, number> {
+  const weights: Record<FillerWorkloadKind, number> = {
+    ...DEFAULT_FILLER_ROTATION_WEIGHTS,
+  };
+  if (!raw?.trim()) return weights;
+  for (const part of raw.split(/[,|]/)) {
+    const [rawKind, rawWeight] = part.split(/[:=]/).map((s) => s.trim());
+    if (
+      rawKind &&
+      (FILLER_WORKLOAD_ORDER as readonly string[]).includes(rawKind)
+    ) {
+      const parsed = Number(rawWeight);
+      if (Number.isFinite(parsed) && parsed >= 1) {
+        weights[rawKind as FillerWorkloadKind] = Math.max(
+          1,
+          Math.min(20, Math.floor(parsed)),
+        );
+      }
+    }
+  }
+  return weights;
+}
+
 export const FILLER_CLASSIFIER_TYPES = {
   backfill: "ai_backfill_enrichment",
   deep_analysis: "ai_deep_analysis",
@@ -84,6 +155,8 @@ export type FillerConfig = {
   duplicateGroupBatchSize: number;
   marketSegmentsPerCycle: number;
   batchCharBudget: number;
+  maxBatchesPerCycle: number;
+  rotationWeights: Record<FillerWorkloadKind, number>;
 };
 
 function envFlag(
@@ -127,38 +200,46 @@ export function fillerConfigFromEnv(
     backfillBatchSize: envPositiveInt(
       env,
       "AI_FILLER_BACKFILL_BATCH_SIZE",
-      24,
+      36,
       1,
-      60,
+      80,
     ),
     deepAnalysisBatchSize: envPositiveInt(
       env,
       "AI_FILLER_DEEP_ANALYSIS_BATCH_SIZE",
-      28,
+      40,
       1,
-      60,
+      80,
     ),
     duplicateGroupBatchSize: envPositiveInt(
       env,
       "AI_FILLER_DUPLICATE_GROUP_BATCH_SIZE",
-      20,
+      30,
       1,
-      40,
+      60,
     ),
     marketSegmentsPerCycle: envPositiveInt(
       env,
       "AI_FILLER_MARKET_SEGMENTS_PER_CYCLE",
-      2,
+      4,
       1,
-      8,
+      16,
     ),
     batchCharBudget: envPositiveInt(
       env,
       "AI_FILLER_BATCH_CHAR_BUDGET",
-      90_000,
+      130_000,
       8_000,
-      150_000,
+      160_000,
     ),
+    maxBatchesPerCycle: envPositiveInt(
+      env,
+      "AI_FILLER_MAX_BATCHES_PER_CYCLE",
+      2,
+      1,
+      12,
+    ),
+    rotationWeights: parseRotationWeightsEnv(env.AI_FILLER_ROTATION_WEIGHTS),
   };
 }
 
@@ -535,12 +616,34 @@ export type FillerRunResult = {
 @Injectable()
 export class AiFillerService {
   private readonly logger = new Logger(AiFillerService.name);
+  private autoRotationCursor = 0;
+  private readonly lastRunAtByKind: Partial<Record<FillerWorkloadKind, number>> =
+    {};
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly gateway: AiGatewayService,
     private readonly productAi: ProductAiService,
   ) {}
+
+  private nextAutoCandidates(cfg: FillerConfig): FillerWorkloadKind[] {
+    const ring = buildWeightedRotationRing(cfg.rotationWeights, cfg.switches);
+    if (ring.length === 0) return [];
+    const primary = ring[this.autoRotationCursor % ring.length]!;
+    this.autoRotationCursor = (this.autoRotationCursor + 1) % ring.length;
+    const enabledOthers = FILLER_WORKLOAD_ORDER.filter(
+      (kind) => kind !== primary && cfg.switches[kind],
+    ).sort((left, right) => {
+      const leftLast = this.lastRunAtByKind[left] ?? -1;
+      const rightLast = this.lastRunAtByKind[right] ?? -1;
+      if (leftLast !== rightLast) return leftLast - rightLast;
+      return (
+        FILLER_WORKLOAD_ORDER.indexOf(left) -
+        FILLER_WORKLOAD_ORDER.indexOf(right)
+      );
+    });
+    return [primary, ...enabledOthers];
+  }
 
   config(env: Record<string, string | undefined> = process.env): FillerConfig {
     return fillerConfigFromEnv(env);
@@ -937,8 +1040,13 @@ export class AiFillerService {
     }
 
     const candidates: FillerWorkloadKind[] =
-      requestedKind === "auto" ? [...FILLER_WORKLOAD_ORDER] : [requestedKind];
-    const maxBatches = Math.max(1, Math.min(4, Math.floor(options.maxBatches ?? 1)));
+      requestedKind === "auto"
+        ? this.nextAutoCandidates(cfg)
+        : [requestedKind];
+    const maxBatches = Math.max(
+      1,
+      Math.min(12, Math.floor(options.maxBatches ?? cfg.maxBatchesPerCycle)),
+    );
 
     for (const kind of candidates) {
       if (!cfg.switches[kind]) continue;
@@ -951,6 +1059,9 @@ export class AiFillerService {
           options.shouldContinue,
         );
         if (result.processed > 0 || result.requests > 0 || requestedKind !== "auto") {
+          if (result.processed > 0 || result.requests > 0) {
+            this.lastRunAtByKind[kind] = effectiveNow.getTime();
+          }
           return {
             ...result,
             kind: requestedKind,
@@ -1580,7 +1691,10 @@ export class AiFillerService {
         source: { select: { key: true, displayName: true } },
       },
       orderBy: [{ detectedAt: "desc" }, { id: "asc" }],
-      take: 300,
+      take: Math.min(
+        600,
+        Math.max(300, cfg.duplicateGroupBatchSize * maxBatches * 10),
+      ),
     })) as DuplicateCandidateItem[];
 
     if (candidates.length === 0) {
@@ -1949,7 +2063,7 @@ export class AiFillerService {
               sampleCount: sampleItems.length,
               overallPriceStatsJpy: priceStats,
               toyTypeBreakdown,
-              representativeListings: sampleItems.slice(0, 40).map((item) => ({
+              representativeListings: sampleItems.slice(0, 80).map((item) => ({
                 title: item.titleZh || item.titleRaw,
                 titleRaw: item.titleRaw,
                 priceJpy: item.priceCurrent,

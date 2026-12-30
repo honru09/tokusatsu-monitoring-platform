@@ -12,6 +12,7 @@
 
 import { randomUUID } from "node:crypto";
 import {
+  MEGASEEK_BACKGROUND_MAX_CONCURRENCY,
   MEGASEEK_BACKGROUND_RPM_LIMIT,
   MEGASEEK_HARD_RPM_LIMIT,
   MEGASEEK_MAX_CONCURRENCY,
@@ -56,7 +57,6 @@ export type AdmissionAttemptResult =
         | "rpm_total_cap"
         | "rpm_background_cap"
         | "pacing_spacing"
-        | "recovery_ramp_cap"
         | "redis_unavailable";
       waitMs: number;
       serverNowMs: number;
@@ -73,6 +73,9 @@ export type GlobalAdmissionConfig = {
   degradedBackgroundMaxConcurrency?: number;
   windowMs?: number;
   leaseMs?: number;
+  cleanWindowMs?: number;
+  cleanSuccessesPerStep?: number;
+  idleCleanWindowMs?: number;
   redis?: AdmissionRedisClient;
   redisRequired?: boolean;
   now?: () => number;
@@ -299,6 +302,9 @@ export class GlobalAiAdmissionController {
   private readonly degradedBackgroundMaxConcurrency: number;
   private readonly windowMs: number;
   private readonly leaseMs: number;
+  private readonly cleanWindowMs: number;
+  private readonly cleanSuccessesPerStep: number;
+  private readonly idleCleanWindowMs: number;
   private readonly prefix: string;
   private readonly now: () => number;
   private redis?: AdmissionRedisClient;
@@ -307,6 +313,9 @@ export class GlobalAiAdmissionController {
   // Dynamic backoff state after rate_limit_error (K04/K05)
   private rateMultiplier = 1;
   private backgroundSlotPenalty = 0;
+  private cleanSuccessStreak = 0;
+  private lastRateLimitAtMs = 0;
+  private lastRecoveryStepAtMs = 0;
 
   // Local fallback state (used ONLY when Redis is not configured and not required)
   private localGeneration = 0;
@@ -337,7 +346,10 @@ export class GlobalAiAdmissionController {
     this.maxConcurrency = Math.max(1, Math.floor(config.maxConcurrency ?? MEGASEEK_MAX_CONCURRENCY));
     this.backgroundMaxConcurrency = Math.max(
       1,
-      Math.min(this.maxConcurrency - 1 || 1, Math.floor(config.backgroundMaxConcurrency ?? 1)),
+      Math.min(
+        Math.max(1, this.maxConcurrency - 1),
+        Math.floor(config.backgroundMaxConcurrency ?? MEGASEEK_BACKGROUND_MAX_CONCURRENCY),
+      ),
     );
     this.degradedBackgroundMaxConcurrency = Math.max(
       1,
@@ -345,6 +357,21 @@ export class GlobalAiAdmissionController {
     );
     this.windowMs = Math.max(1_000, Math.floor(config.windowMs ?? 60_000));
     this.leaseMs = Math.max(5_000, Math.floor(config.leaseMs ?? 65_000));
+    this.cleanWindowMs = Math.max(
+      10_000,
+      Math.min(600_000, Math.floor(config.cleanWindowMs ?? 60_000)),
+    );
+    this.cleanSuccessesPerStep = Math.max(
+      1,
+      Math.min(20, Math.floor(config.cleanSuccessesPerStep ?? 3)),
+    );
+    this.idleCleanWindowMs = Math.max(
+      this.cleanWindowMs,
+      Math.min(
+        1_800_000,
+        Math.floor(config.idleCleanWindowMs ?? this.cleanWindowMs * 2),
+      ),
+    );
     this.prefix = config.prefix ?? `tokusatsu:ai-admission:v1:${this.accountKey}`;
     this.now = config.now ?? Date.now;
     this.redis = config.redis;
@@ -374,6 +401,7 @@ export class GlobalAiAdmissionController {
     throttleMultiplier?: number;
     dropBackgroundSlot?: boolean;
   }): Promise<void> {
+    const nowMs = this.now();
     const mult = params.throttleMultiplier ?? 0.8;
     if (mult > 0 && mult < 1) {
       this.rateMultiplier = Math.max(0.25, Number((this.rateMultiplier * mult).toFixed(3)));
@@ -384,18 +412,121 @@ export class GlobalAiAdmissionController {
         this.backgroundSlotPenalty + 1,
       );
     }
+    this.cleanSuccessStreak = 0;
+    this.lastRateLimitAtMs = nowMs;
+    this.lastRecoveryStepAtMs = Math.max(nowMs, params.cooldownUntilMs);
     await this.setCooldown(params.cooldownUntilMs);
   }
 
   /**
-   * Gently step rate back up after clean observation windows.
+   * Gently step rate back up after clean observation windows and restore
+   * penalized background concurrency slots once rateMultiplier reaches 1.0.
    */
-  recordCleanWindow(): void {
-    this.rateMultiplier = Math.min(1, Number((this.rateMultiplier / 0.8).toFixed(3)));
-    if (this.rateMultiplier >= 0.99) {
-      this.rateMultiplier = 1;
+  recordCleanWindow(nowMs = this.now()): void {
+    if (this.rateMultiplier < 1) {
+      this.rateMultiplier = Math.min(1, Number((this.rateMultiplier / 0.8).toFixed(3)));
+      if (this.rateMultiplier >= 0.99) {
+        this.rateMultiplier = 1;
+        this.backgroundSlotPenalty = Math.max(0, this.backgroundSlotPenalty - 1);
+      }
+    } else if (this.backgroundSlotPenalty > 0) {
       this.backgroundSlotPenalty = Math.max(0, this.backgroundSlotPenalty - 1);
     }
+    this.cleanSuccessStreak = 0;
+    this.lastRecoveryStepAtMs = nowMs;
+  }
+
+  /**
+   * Called by AiGatewayService after every successful upstream MegaSeek call.
+   * Once at least `cleanSuccessesPerStep` consecutive successes complete and
+   * a full `cleanWindowMs` has elapsed without 429 after cooldown, steps
+   * `rateMultiplier` (and eventually `backgroundSlotPenalty`) back toward 1.0.
+   */
+  recordSuccess(nowMs = this.now()): {
+    steppedUp: boolean;
+    rateMultiplier: number;
+    backgroundSlotPenalty: number;
+  } {
+    if (this.rateMultiplier >= 1 && this.backgroundSlotPenalty <= 0) {
+      this.cleanSuccessStreak = 0;
+      return {
+        steppedUp: false,
+        rateMultiplier: this.rateMultiplier,
+        backgroundSlotPenalty: this.backgroundSlotPenalty,
+      };
+    }
+    if (this.localCooldownUntilMs > nowMs) {
+      return {
+        steppedUp: false,
+        rateMultiplier: this.rateMultiplier,
+        backgroundSlotPenalty: this.backgroundSlotPenalty,
+      };
+    }
+    this.cleanSuccessStreak += 1;
+    const windowAnchor = Math.max(
+      this.lastRecoveryStepAtMs,
+      this.lastRateLimitAtMs,
+      this.localCooldownUntilMs,
+    );
+    if (
+      this.cleanSuccessStreak >= this.cleanSuccessesPerStep &&
+      nowMs - windowAnchor >= this.cleanWindowMs
+    ) {
+      this.recordCleanWindow(nowMs);
+      return {
+        steppedUp: true,
+        rateMultiplier: this.rateMultiplier,
+        backgroundSlotPenalty: this.backgroundSlotPenalty,
+      };
+    }
+    return {
+      steppedUp: false,
+      rateMultiplier: this.rateMultiplier,
+      backgroundSlotPenalty: this.backgroundSlotPenalty,
+    };
+  }
+
+  /**
+   * Periodic timer hook so a heavily throttled instance (e.g. 0.25x -> 1 RPM)
+   * also recovers after an idle clean window with zero 429s past cooldown.
+   */
+  maybeRecoverOnCleanWindow(nowMs = this.now()): {
+    steppedUp: boolean;
+    rateMultiplier: number;
+    backgroundSlotPenalty: number;
+  } {
+    if (this.rateMultiplier >= 1 && this.backgroundSlotPenalty <= 0) {
+      return {
+        steppedUp: false,
+        rateMultiplier: this.rateMultiplier,
+        backgroundSlotPenalty: this.backgroundSlotPenalty,
+      };
+    }
+    if (this.localCooldownUntilMs > nowMs) {
+      return {
+        steppedUp: false,
+        rateMultiplier: this.rateMultiplier,
+        backgroundSlotPenalty: this.backgroundSlotPenalty,
+      };
+    }
+    const windowAnchor = Math.max(
+      this.lastRecoveryStepAtMs,
+      this.lastRateLimitAtMs,
+      this.localCooldownUntilMs,
+    );
+    if (nowMs - windowAnchor >= this.idleCleanWindowMs) {
+      this.recordCleanWindow(nowMs);
+      return {
+        steppedUp: true,
+        rateMultiplier: this.rateMultiplier,
+        backgroundSlotPenalty: this.backgroundSlotPenalty,
+      };
+    }
+    return {
+      steppedUp: false,
+      rateMultiplier: this.rateMultiplier,
+      backgroundSlotPenalty: this.backgroundSlotPenalty,
+    };
   }
 
   async setCooldown(cooldownUntilMs: number): Promise<void> {
@@ -451,6 +582,7 @@ export class GlobalAiAdmissionController {
       backgroundRpmLimit: backgroundRpm,
       maxConcurrency: this.maxConcurrency,
       backgroundMaxConcurrency,
+      backgroundSlotPenalty: this.backgroundSlotPenalty,
       rateMultiplier: this.rateMultiplier,
       recoveryRampRatio: ramp,
     };
@@ -719,6 +851,7 @@ export class GlobalAiAdmissionController {
       activeCount: active.length,
       activeBackgroundCount: active.filter((e) => e.priority === "background").length,
       cooldownActive: this.localCooldownUntilMs > nowMs,
+      cleanSuccessStreak: this.cleanSuccessStreak,
       limits: this.effectiveLimits("normal", nowMs),
     };
   }

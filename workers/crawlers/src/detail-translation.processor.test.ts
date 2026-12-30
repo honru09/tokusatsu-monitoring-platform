@@ -159,7 +159,10 @@ describe("historical item detail translation", () => {
       wait: async () => undefined,
     });
 
-    expect(fetcher).toHaveBeenCalledTimes(1);
+    // With default BACKGROUND_AI_MAX_CONCURRENCY=2, at most 2 concurrent calls may
+    // enter flight before the shared cooldown halts the remaining item(s).
+    expect(fetcher.mock.calls.length).toBeGreaterThanOrEqual(1);
+    expect(fetcher.mock.calls.length).toBeLessThanOrEqual(2);
     expect(result).toMatchObject({ translated: 0, failed: 3, remaining: 3 });
   });
 

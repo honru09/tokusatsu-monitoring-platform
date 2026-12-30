@@ -3,6 +3,7 @@ import {
   Injectable,
   Logger,
   type OnApplicationBootstrap,
+  type OnApplicationShutdown,
   ServiceUnavailableException,
 } from "@nestjs/common";
 import { Prisma } from "@tokusatsu/db";
@@ -769,7 +770,7 @@ function nextUtcDay(now = new Date()) {
 }
 
 @Injectable()
-export class AiGatewayService implements OnApplicationBootstrap {
+export class AiGatewayService implements OnApplicationBootstrap, OnApplicationShutdown {
   private readonly pending = new Map<string, Promise<AiGatewayResult<Record<string, unknown>>>>();
   private readonly logger = new Logger(AiGatewayService.name);
   private readonly catalogues = new Map<AiProvider, CatalogueCache>();
@@ -815,9 +816,18 @@ export class AiGatewayService implements OnApplicationBootstrap {
     maxConcurrency: MEGASEEK_MAX_CONCURRENCY,
     backgroundMaxConcurrency: readAiOpsSwitches().backgroundMaxConcurrency,
     degradedBackgroundMaxConcurrency: MEGASEEK_DEGRADED_BACKGROUND_MAX_CONCURRENCY,
+    cleanWindowMs: Number.isFinite(Number(process.env.AI_ADMISSION_CLEAN_WINDOW_MS))
+      ? Number(process.env.AI_ADMISSION_CLEAN_WINDOW_MS)
+      : 60_000,
+    cleanSuccessesPerStep: Number.isFinite(
+      Number(process.env.AI_ADMISSION_CLEAN_SUCCESSES_PER_STEP),
+    )
+      ? Number(process.env.AI_ADMISSION_CLEAN_SUCCESSES_PER_STEP)
+      : 3,
     redisRequired: readAiOpsSwitches().globalAdmissionRedisRequired,
   });
   private admissionRedis?: Redis;
+  private cleanWindowRecoveryTimer?: ReturnType<typeof setInterval>;
   private lastKnownQuotaState: GatewayQuotaState = "normal";
   constructor(private readonly prisma: PrismaService) {}
 
@@ -843,9 +853,35 @@ export class AiGatewayService implements OnApplicationBootstrap {
         true,
       );
     }
+    if (
+      process.env.NODE_ENV?.trim().toLowerCase() !== "test" &&
+      !this.cleanWindowRecoveryTimer
+    ) {
+      const configuredInterval = Number(process.env.AI_ADMISSION_CLEAN_WINDOW_MS ?? 60_000);
+      const intervalMs = Math.max(
+        10_000,
+        Math.min(600_000, Number.isFinite(configuredInterval) ? configuredInterval : 60_000),
+      );
+      this.cleanWindowRecoveryTimer = setInterval(() => {
+        const recovered = this.globalAdmission.maybeRecoverOnCleanWindow();
+        if (recovered.steppedUp) {
+          this.logger.log(
+            `Global AI admission clean-window recovery stepped up: rateMultiplier=${recovered.rateMultiplier}, backgroundSlotPenalty=${recovered.backgroundSlotPenalty}`,
+          );
+        }
+      }, intervalMs);
+      this.cleanWindowRecoveryTimer.unref?.();
+    }
     const recovered = await this.reconcileInterruptedRuns();
     if (recovered.count > 0)
       this.logger.warn(`Recovered ${recovered.count} interrupted AI runs`);
+  }
+
+  onApplicationShutdown() {
+    if (this.cleanWindowRecoveryTimer) {
+      clearInterval(this.cleanWindowRecoveryTimer);
+      this.cleanWindowRecoveryTimer = undefined;
+    }
   }
 
   async reconcileInterruptedRuns(now = new Date()) {
@@ -2414,28 +2450,6 @@ export class AiGatewayService implements OnApplicationBootstrap {
     gatewayDeadlineAt: number,
     onDispatched?: () => void,
   ) {
-    return this.callModelWithoutConcurrencyGate(
-      provider,
-      model,
-      request,
-      priority,
-      quotaState,
-      candidateDeadlineAt,
-      gatewayDeadlineAt,
-      onDispatched,
-    );
-  }
-
-  private async callModelWithoutConcurrencyGate(
-    provider: ProviderRuntime,
-    model: string,
-    request: AiGatewayRequest,
-    priority: AiRequestPriority,
-    quotaState: GatewayQuotaState,
-    candidateDeadlineAt: number,
-    gatewayDeadlineAt: number,
-    onDispatched?: () => void,
-  ) {
     // K02 unbypassable egress check right before shaping/dispatching to upstream
     const egressCheck = evaluateExternalEgress({
       provider: provider.id,
@@ -2633,6 +2647,14 @@ export class AiGatewayService implements OnApplicationBootstrap {
                 const payload = JSON.parse(responseText) as ChatPayload;
                 payload.__upstreamHeaders = upstreamHeaders;
                 this.clearCredentialCooldown(provider.id, credentialId);
+                if (provider.id === "megaseek") {
+                  const recovery = this.globalAdmission.recordSuccess();
+                  if (recovery.steppedUp) {
+                    this.logger.log(
+                      `Global AI admission recovered on clean successes: rateMultiplier=${recovery.rateMultiplier}, backgroundSlotPenalty=${recovery.backgroundSlotPenalty}`,
+                    );
+                  }
+                }
                 return payload;
               } catch {
                 throw new ModelCallError(
@@ -3062,11 +3084,12 @@ export class AiGatewayService implements OnApplicationBootstrap {
     const limit = concurrencyLimitForProvider(provider);
     if (gate.active >= limit) return false;
     if (provider === "megaseek" && priority === "background") {
+      const configuredBgLimit = readAiOpsSwitches().backgroundMaxConcurrency;
       const bgLimit =
         quotaState === "degraded"
           ? MEGASEEK_DEGRADED_BACKGROUND_MAX_CONCURRENCY
-          : MEGASEEK_BACKGROUND_MAX_CONCURRENCY;
-      return gate.activeBackground < Math.min(bgLimit, limit);
+          : Math.min(configuredBgLimit, MEGASEEK_BACKGROUND_MAX_CONCURRENCY);
+      return gate.activeBackground < Math.min(bgLimit, Math.max(1, limit - 1));
     }
     return true;
   }
