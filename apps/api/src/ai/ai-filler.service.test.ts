@@ -807,13 +807,15 @@ describe("AiFillerService", () => {
     }
   });
 
-  it("exposes scaled Filler R4 batch/budget/maxBatches/concurrency/cooldown defaults and supports env rollback", () => {
+  it("exposes scaled Filler R8 batch/budget/maxBatches/concurrency/cooldown defaults and supports env rollback", () => {
     const defaults = fillerConfigFromEnv({});
     expect(defaults).toMatchObject({
       enabled: true,
-      backfillBatchSize: 6,
-      deepAnalysisBatchSize: 6,
-      duplicateGroupBatchSize: 8,
+      backfillBatchSize: 10,
+      deepAnalysisBatchSize: 10,
+      duplicateGroupBatchSize: 12,
+      adaptiveHealthyFloor: 8,
+      adaptiveDegradedFloor: 4,
       marketSegmentsPerCycle: 2,
       batchCharBudget: 120_000,
       maxBatchesPerCycle: 4,
@@ -830,9 +832,11 @@ describe("AiFillerService", () => {
     });
 
     const rolledBack = fillerConfigFromEnv({
-      AI_FILLER_BACKFILL_BATCH_SIZE: "16",
-      AI_FILLER_DEEP_ANALYSIS_BATCH_SIZE: "16",
-      AI_FILLER_DUPLICATE_GROUP_BATCH_SIZE: "12",
+      AI_FILLER_BACKFILL_BATCH_SIZE: "6",
+      AI_FILLER_DEEP_ANALYSIS_BATCH_SIZE: "6",
+      AI_FILLER_DUPLICATE_GROUP_BATCH_SIZE: "8",
+      AI_FILLER_ADAPTIVE_HEALTHY_FLOOR: "6",
+      AI_FILLER_ADAPTIVE_DEGRADED_FLOOR: "2",
       AI_FILLER_MARKET_SEGMENTS_PER_CYCLE: "1",
       AI_FILLER_BATCH_CHAR_BUDGET: "90000",
       AI_FILLER_MAX_BATCHES_PER_CYCLE: "1",
@@ -841,9 +845,11 @@ describe("AiFillerService", () => {
       AI_FILLER_FAILURE_COOLDOWN_MS: "3600000",
     });
     expect(rolledBack).toMatchObject({
-      backfillBatchSize: 16,
-      deepAnalysisBatchSize: 16,
-      duplicateGroupBatchSize: 12,
+      backfillBatchSize: 6,
+      deepAnalysisBatchSize: 6,
+      duplicateGroupBatchSize: 8,
+      adaptiveHealthyFloor: 6,
+      adaptiveDegradedFloor: 2,
       marketSegmentsPerCycle: 1,
       batchCharBudget: 90_000,
       maxBatchesPerCycle: 1,
@@ -2105,5 +2111,356 @@ describe("AiFillerService", () => {
     });
     expect(r2.processed).toBe(1);
     expect(r2.failed).toBe(0);
+  });
+
+  it("R8: fillerStatus() exposes top-level successRate alias and recent-window settledRatePerDay (null when no data)", async () => {
+    const prisma = createPrismaMock();
+    const service = new AiFillerService(
+      prisma as never,
+      {} as never,
+      {} as never,
+    );
+
+    // 1. No runs yet -> both top-level fields are null
+    const emptyStatus = await service.fillerStatus(
+      new Date("2026-12-30T12:00:00.000Z"),
+    );
+    expect(emptyStatus.successRate).toBeNull();
+    expect(emptyStatus.successRate).toBe(
+      emptyStatus.todayRunStatsSummary.successRate,
+    );
+    expect(emptyStatus.settledRatePerDay).toBeNull();
+
+    // 2. Mid-day (12:00 UTC, full 1h window): succeeded + partial-measured failed filler tasks count;
+    //    running/cached/unmeasured-failed and non-filler tasks (assistant_chat) are excluded.
+    prisma.aiRun.groupBy
+      .mockResolvedValueOnce([
+        {
+          task: "classification",
+          status: "succeeded",
+          _sum: { quotaReservation: 10_000_000, inputTokens: 4_000_000, outputTokens: 6_000_000 },
+        },
+      ])
+      .mockResolvedValueOnce([
+        {
+          task: "classification",
+          status: "succeeded",
+          _sum: { quotaReservation: 1_000_000, inputTokens: 400_000, outputTokens: 600_000 },
+        },
+        {
+          task: "bulk_filter",
+          status: "failed",
+          _sum: { quotaReservation: 800_000, inputTokens: 300_000, outputTokens: 200_000 },
+        },
+        {
+          task: "bulk_filter",
+          status: "failed",
+          _sum: { quotaReservation: 900_000, inputTokens: null, outputTokens: null },
+        },
+        {
+          task: "translation",
+          status: "running",
+          _sum: { quotaReservation: 500_000, inputTokens: null, outputTokens: null },
+        },
+        {
+          task: "translation",
+          status: "cached",
+          _sum: { quotaReservation: 500_000, inputTokens: null, outputTokens: null },
+        },
+        {
+          task: "assistant_chat",
+          status: "succeeded",
+          _sum: { quotaReservation: 2_000_000, inputTokens: 1_000_000, outputTokens: 1_000_000 },
+        },
+      ]);
+
+    const midDay = await service.fillerStatus(
+      new Date("2026-12-30T12:00:00.000Z"),
+    );
+    // Recent 1h settled = 1,000,000 + min(800,000, 500,000) = 1,500,000 -> * 24 = 36,000,000 / day
+    expect(midDay.settledRatePerDay).toBe(36_000_000);
+
+    // 3. First 30 minutes of UTC day (00:30 UTC): window clamps to dayStart (30m)
+    prisma.aiRun.groupBy
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([
+        {
+          task: "cross_validation",
+          status: "succeeded",
+          _sum: { quotaReservation: 500_000, inputTokens: 250_000, outputTokens: 250_000 },
+        },
+      ]);
+    const earlyDay = await service.fillerStatus(
+      new Date("2026-12-30T00:30:00.000Z"),
+    );
+    // 500,000 in 30m -> * 48 = 24,000,000 / day
+    expect(earlyDay.settledRatePerDay).toBe(24_000_000);
+
+    // 4. After real run stats accumulate, top-level successRate matches todayRunStatsSummary.successRate
+    vi.stubEnv("AI_FILLER_BACKFILL_BATCH_SIZE", "2");
+    vi.stubEnv("AI_FILLER_MAX_BATCHES_PER_CYCLE", "1");
+    const prismaRun = createPrismaMock();
+    prismaRun.item.findMany
+      .mockResolvedValueOnce([
+        makePublicItem({ id: "sr-1" }),
+        makePublicItem({ id: "sr-2" }),
+      ])
+      .mockResolvedValueOnce([]);
+    const runService = new AiFillerService(
+      prismaRun as never,
+      {
+        resourceStatus: vi.fn().mockResolvedValue({
+          configured: true,
+          available: true,
+          quotaState: "normal",
+        }),
+        executeJson: vi.fn(),
+      } as never,
+      {
+        execute: vi.fn().mockResolvedValue({
+          model: "deepseek-v4.1-flash",
+          data: { items: [makeEnrichment("sr-1"), makeEnrichment("sr-2")] },
+        }),
+      } as never,
+    );
+    const runDay = new Date("2026-12-30T12:00:00.000Z");
+    await runService.runFillerCycle({ kind: "backfill", now: runDay });
+    const afterRun = await runService.fillerStatus(runDay);
+    expect(afterRun.successRate).toBe(1);
+    expect(afterRun.successRate).toBe(
+      afterRun.todayRunStatsSummary.successRate,
+    );
+    // Rolls over to null on next UTC day
+    const nextDay = await runService.fillerStatus(
+      new Date("2026-12-31T00:05:00.000Z"),
+    );
+    expect(nextDay.successRate).toBeNull();
+    expect(nextDay.todayRunStatsSummary.successRate).toBeNull();
+  });
+
+  it("R8: ignores GATEWAY_DEADLINE false positives, tolerates isolated TIMEOUT when >=95% healthy, holds healthy floor 8, and recovers fast (+2 per 2 clean batches)", async () => {
+    vi.stubEnv("AI_FILLER_BACKFILL_BATCH_SIZE", "10");
+    vi.stubEnv("AI_FILLER_ADAPTIVE_HEALTHY_FLOOR", "8");
+    vi.stubEnv("AI_FILLER_ADAPTIVE_DEGRADED_FLOOR", "4");
+    vi.stubEnv("AI_FILLER_MAX_BATCHES_PER_CYCLE", "1");
+    vi.stubEnv("AI_FILLER_BATCH_CONCURRENCY", "1");
+
+    let itemSeq = 0;
+    const makeBatch = (count: number) =>
+      Array.from({ length: count }, () =>
+        makePublicItem({ id: `r8-item-${++itemSeq}` }),
+      );
+
+    const prisma = createPrismaMock();
+    prisma.item.findMany.mockImplementation(
+      async (args?: { take?: number; select?: Record<string, unknown> }) => {
+        // Peer query vs primary item query
+        if (args?.select && !("titleZh" in args.select)) {
+          return [];
+        }
+        return makeBatch(args?.take ?? 10);
+      },
+    );
+
+    const gateway = {
+      resourceStatus: vi.fn().mockResolvedValue({
+        configured: true,
+        available: true,
+        quotaState: "normal",
+      }),
+      executeJson: vi.fn(),
+    };
+
+    let mode: "ok" | "deadline_once" | "timeout_once" = "ok";
+    let injected = false;
+    const productAi = {
+      execute: vi.fn(
+        async (_op: string, req: { messages: Array<{ content: string }> }) => {
+          const parsed = JSON.parse(req.messages[1]!.content) as {
+            items: Array<{ itemId: string }>;
+          };
+          if (mode === "deadline_once" && !injected && parsed.items.length >= 10) {
+            injected = true;
+            throw new ServiceUnavailableException({
+              code: "AI_GATEWAY_DEADLINE_EXCEEDED",
+              attempts: [
+                {
+                  provider: "megaseek",
+                  model: "deepseek-v4.1-flash",
+                  attempt: 1,
+                  code: "GATEWAY_DEADLINE",
+                },
+              ],
+            });
+          }
+          if (mode === "timeout_once" && !injected && parsed.items.length >= 8) {
+            injected = true;
+            throw new ServiceUnavailableException({
+              code: "AI_GATEWAY_UNAVAILABLE",
+              attempts: [
+                {
+                  provider: "megaseek",
+                  model: "deepseek-v4.1-flash",
+                  attempt: 1,
+                  code: "TIMEOUT",
+                },
+              ],
+            });
+          }
+          return {
+            model: "deepseek-v4.1-flash",
+            data: {
+              items: parsed.items.map((x) => makeEnrichment(x.itemId)),
+            },
+          };
+        },
+      ),
+    };
+
+    const service = new AiFillerService(
+      prisma as never,
+      gateway as never,
+      productAi as never,
+    );
+
+    // Step 1: Establish >=95% proven healthy history (10/10 succeeded, successRate=1.0)
+    const t0 = new Date("2026-12-30T10:00:00.000Z");
+    await service.runFillerCycle({ kind: "backfill", now: t0 });
+    const st0 = await service.fillerStatus(t0);
+    expect(st0.successRate).toBe(1);
+    expect(st0.adaptiveBatchSizes.backfill).toBe(10);
+
+    // Step 2: Queue-wait GATEWAY_DEADLINE must NOT shrink adaptive batch size (no false positive)
+    mode = "deadline_once";
+    injected = false;
+    const t1 = new Date("2026-12-30T10:01:00.000Z");
+    await service.runFillerCycle({ kind: "backfill", now: t1 });
+    expect((await service.fillerStatus(t1)).adaptiveBatchSizes.backfill).toBe(10);
+
+    // Step 3: 1 isolated transient TIMEOUT while >=95% healthy is tolerated (remains 10)
+    mode = "timeout_once";
+    injected = false;
+    const t2 = new Date("2026-12-30T10:02:00.000Z");
+    await service.runFillerCycle({ kind: "backfill", now: t2 });
+    expect((await service.fillerStatus(t2)).adaptiveBatchSizes.backfill).toBe(10);
+
+    // Step 4: 2nd TIMEOUT within 10 min steps down gently to healthy floor 8 (never 6 or 2)
+    mode = "timeout_once";
+    injected = false;
+    const t3 = new Date("2026-12-30T10:03:00.000Z");
+    await service.runFillerCycle({ kind: "backfill", now: t3 });
+    expect((await service.fillerStatus(t3)).adaptiveBatchSizes.backfill).toBe(8);
+
+    // Step 5: Another pair of timeouts while still >=95% healthy stays floored at 8 (never below 8)
+    mode = "timeout_once";
+    injected = false;
+    await service.runFillerCycle({
+      kind: "backfill",
+      now: new Date("2026-12-30T10:04:00.000Z"),
+    });
+    mode = "timeout_once";
+    injected = false;
+    const t5 = new Date("2026-12-30T10:05:00.000Z");
+    await service.runFillerCycle({ kind: "backfill", now: t5 });
+    expect((await service.fillerStatus(t5)).adaptiveBatchSizes.backfill).toBe(8);
+
+    // Step 6: Fast recovery — just 2 clean batches recover +2 (8 -> 10)
+    mode = "ok";
+    await service.runFillerCycle({
+      kind: "backfill",
+      now: new Date("2026-12-30T10:06:00.000Z"),
+    });
+    expect(
+      (await service.fillerStatus(new Date("2026-12-30T10:06:00.000Z")))
+        .adaptiveBatchSizes.backfill,
+    ).toBe(8);
+    const t7 = new Date("2026-12-30T10:07:00.000Z");
+    await service.runFillerCycle({ kind: "backfill", now: t7 });
+    expect((await service.fillerStatus(t7)).adaptiveBatchSizes.backfill).toBe(10);
+  });
+
+  it("R8: prevents recursive cascade shrink within one batch and caps degraded floor at 4 before snapping back to floor 8 when healthy", async () => {
+    vi.stubEnv("AI_FILLER_BACKFILL_BATCH_SIZE", "10");
+    vi.stubEnv("AI_FILLER_ADAPTIVE_HEALTHY_FLOOR", "8");
+    vi.stubEnv("AI_FILLER_ADAPTIVE_DEGRADED_FLOOR", "4");
+    vi.stubEnv("AI_FILLER_MAX_BATCHES_PER_CYCLE", "1");
+    vi.stubEnv("AI_FILLER_BATCH_CONCURRENCY", "1");
+
+    let itemSeq = 0;
+    const prisma = createPrismaMock();
+    prisma.item.findMany.mockImplementation(
+      async (args?: { take?: number; select?: Record<string, unknown> }) => {
+        if (args?.select && !("titleZh" in args.select)) return [];
+        return Array.from({ length: args?.take ?? 10 }, () =>
+          makePublicItem({ id: `r8-cascade-${++itemSeq}` }),
+        );
+      },
+    );
+
+    let failAbove = 3;
+    const service = new AiFillerService(
+      prisma as never,
+      {
+        resourceStatus: vi.fn().mockResolvedValue({
+          configured: true,
+          available: true,
+          quotaState: "normal",
+        }),
+        executeJson: vi.fn(),
+      } as never,
+      {
+        execute: vi.fn(
+          async (_op: string, req: { messages: Array<{ content: string }> }) => {
+            const parsed = JSON.parse(req.messages[1]!.content) as {
+              items: Array<{ itemId: string }>;
+            };
+            if (parsed.items.length > failAbove) {
+              throw new ServiceUnavailableException({
+                code: "AI_GATEWAY_UNAVAILABLE",
+                attempts: [
+                  {
+                    provider: "megaseek",
+                    model: "deepseek-v4.1-flash",
+                    attempt: 1,
+                    code: "TIMEOUT",
+                  },
+                ],
+              });
+            }
+            return {
+              model: "deepseek-v4.1-flash",
+              data: {
+                items: parsed.items.map((x) => makeEnrichment(x.itemId)),
+              },
+            };
+          },
+        ),
+      } as never,
+    );
+
+    // Cold-start batch of 10 recursively splits (10 -> 5 -> 2+3), but per-batch
+    // shrink guard ensures adaptive limit shrinks ONCE (10 -> 5), never cascading to 2!
+    const t0 = new Date("2026-12-30T11:00:00.000Z");
+    await service.runFillerCycle({ kind: "backfill", now: t0 });
+    expect((await service.fillerStatus(t0)).adaptiveBatchSizes.backfill).toBe(5);
+
+    // Once upstream stabilizes, 2 clean batches while healthy (>=95%) snap up to healthyFloor=8,
+    // and 2 more clean batches restore full 10.
+    failAbove = 100;
+    await service.runFillerCycle({
+      kind: "backfill",
+      now: new Date("2026-12-30T11:01:00.000Z"),
+    });
+    const t2 = new Date("2026-12-30T11:02:00.000Z");
+    await service.runFillerCycle({ kind: "backfill", now: t2 });
+    expect((await service.fillerStatus(t2)).adaptiveBatchSizes.backfill).toBe(8);
+
+    await service.runFillerCycle({
+      kind: "backfill",
+      now: new Date("2026-12-30T11:03:00.000Z"),
+    });
+    const t4 = new Date("2026-12-30T11:04:00.000Z");
+    await service.runFillerCycle({ kind: "backfill", now: t4 });
+    expect((await service.fillerStatus(t4)).adaptiveBatchSizes.backfill).toBe(10);
   });
 });
