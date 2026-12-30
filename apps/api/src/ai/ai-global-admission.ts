@@ -1001,6 +1001,12 @@ export class GlobalAiAdmissionController {
     const minSpacingMs = Math.max(0, Math.floor(params.minSpacingMs ?? 0));
     const callNowMs = this.now();
 
+    // R12: Self-heal any prior 429 backoff on clean windows directly on acquire
+    // so rateMultiplier / backgroundSlotPenalty can never lock if background timers pause.
+    if (this.rateMultiplier < 1 || this.backgroundSlotPenalty > 0) {
+      this.maybeRecoverOnCleanWindow(callNowMs);
+    }
+
     // Realtime arrival immediately revokes idle slot borrowing (without killing
     // in-flight background requests).
     if (params.priority === "realtime") {

@@ -1669,4 +1669,37 @@ describe("AI task timeout budgets", () => {
     expect(response.attempts?.[0]?.message).toContain("TRUNCATED_EMPTY");
     expect(response.attempts?.[0]?.message).toContain("finish_reason=length");
   });
+
+  it("R12: exposes actual usage tokens and split admissionWaitMs/upstreamMs timing on AiGatewayResult for per-kind tok/req & gap telemetry", async () => {
+    configure(megaseekCase, "free");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        Response.json({
+          model: "deepseek-v4.1-flash",
+          choices: [
+            {
+              finish_reason: "stop",
+              message: { content: JSON.stringify({ titleZh: "假面骑士测试" }) },
+            },
+          ],
+          usage: {
+            prompt_tokens: 5_400,
+            completion_tokens: 6_200,
+            total_tokens: 11_600,
+          },
+        }),
+      ),
+    );
+    const { gateway } = service();
+    const res = await gateway.executeJson(request("r12-usage-timing"));
+    expect(res.usage).toEqual({
+      inputTokens: 5_400,
+      outputTokens: 6_200,
+      totalTokens: 11_600,
+    });
+    expect(res.timing).toBeDefined();
+    expect(res.timing!.admissionWaitMs).toBeGreaterThanOrEqual(0);
+    expect(res.timing!.upstreamMs).toBeGreaterThanOrEqual(0);
+  });
 });

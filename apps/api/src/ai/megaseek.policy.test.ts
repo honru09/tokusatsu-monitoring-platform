@@ -201,5 +201,31 @@ describe("MegaSeek resource policy", () => {
       totalInputChars: 11_000,
     });
     expect(dup64Budget).toBe(MEGASEEK_MAX_OUTPUT_TOKENS);
+
+    // R12: deep_analysis receives higher per-item output headroom than backfill
+    const backfillShort6 = estimateBatchOutputBudget({
+      task: "enrichment",
+      mode: "backfill",
+      itemCount: 6,
+      totalInputChars: 4_000,
+      sizeBucket: "short",
+    });
+    const deepShort6 = estimateBatchOutputBudget({
+      task: "enrichment",
+      mode: "deep_analysis",
+      itemCount: 6,
+      totalInputChars: 4_000,
+      sizeBucket: "short",
+    });
+    expect(deepShort6).toBeGreaterThan(backfillShort6);
+    expect(
+      estimateBatchOutputBudget({
+        task: "enrichment",
+        mode: "deep_analysis",
+        itemCount: 12,
+        totalInputChars: 10_000,
+        sizeBucket: "short",
+      }),
+    ).toBe(MEGASEEK_MAX_OUTPUT_TOKENS);
   });
 });

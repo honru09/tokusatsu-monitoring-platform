@@ -265,4 +265,144 @@ describe("extractPrismaErrorSummary (R5)", () => {
       ["c", "d", "e"],
     ]);
   });
+
+  it("R12: retries the same slice ONCE on transient EMPTY_RESPONSE before splitting (0 splits when retry succeeds)", async () => {
+    let attempts = 0;
+    const calls: string[][] = [];
+    const executeSlice = vi.fn(async (slice: readonly string[]) => {
+      attempts += 1;
+      calls.push([...slice]);
+      if (attempts === 1) {
+        throw new ServiceUnavailableException({
+          code: "AI_GATEWAY_UNAVAILABLE",
+          attempts: [
+            {
+              provider: "megaseek",
+              model: "deepseek-v4.1-flash",
+              attempt: 1,
+              code: "EMPTY_RESPONSE",
+              message: "模型返回为空",
+            },
+          ],
+        });
+      }
+      return slice.map((item) => `ok:${item}`);
+    });
+    const onSameSliceRetry = vi.fn();
+    const onSplit = vi.fn();
+
+    const result = await executeSplittableBatch(
+      ["a", "b", "c", "d"],
+      executeSlice,
+      {
+        shouldRetrySameSliceOnce: (_slice, err) => {
+          const detail = extractGatewayErrorDetails(err);
+          return (
+            /\bEMPTY_RESPONSE\b/i.test(detail.code) &&
+            !/TRUNCATED_EMPTY|finish_reason\s*=\s*length/i.test(detail.reason)
+          );
+        },
+        onSameSliceRetry,
+        onSplit,
+      },
+    );
+
+    expect(result.results).toEqual(["ok:a", "ok:b", "ok:c", "ok:d"]);
+    expect(result.splits).toBe(0);
+    expect(result.sameSliceRetries).toBe(1);
+    expect(result.requests).toBe(2);
+    expect(onSameSliceRetry).toHaveBeenCalledTimes(1);
+    expect(onSplit).not.toHaveBeenCalled();
+    expect(calls).toEqual([
+      ["a", "b", "c", "d"],
+      ["a", "b", "c", "d"],
+    ]);
+  });
+
+  it("R12: falls back to split if the single same-slice retry still returns EMPTY_RESPONSE", async () => {
+    const calls: string[][] = [];
+    const executeSlice = vi.fn(async (slice: readonly string[]) => {
+      calls.push([...slice]);
+      if (slice.length > 2) {
+        throw new ServiceUnavailableException({
+          code: "AI_GATEWAY_UNAVAILABLE",
+          attempts: [
+            {
+              provider: "megaseek",
+              model: "deepseek-v4.1-flash",
+              attempt: 1,
+              code: "EMPTY_RESPONSE",
+              message: "模型返回为空",
+            },
+          ],
+        });
+      }
+      return slice.map((item) => `ok:${item}`);
+    });
+
+    const result = await executeSplittableBatch(
+      ["a", "b", "c", "d"],
+      executeSlice,
+      {
+        shouldRetrySameSliceOnce: () => true,
+      },
+    );
+
+    expect(result.results).toEqual(["ok:a", "ok:b", "ok:c", "ok:d"]);
+    expect(result.sameSliceRetries).toBe(1);
+    expect(result.splits).toBe(1);
+    expect(calls).toEqual([
+      ["a", "b", "c", "d"],
+      ["a", "b", "c", "d"],
+      ["a", "b"],
+      ["c", "d"],
+    ]);
+  });
+
+  it("R12: directly regroups into half-batches on truncation without cascading multi-level splits", async () => {
+    const calls: string[][] = [];
+    const executeSlice = vi.fn(async (slice: readonly string[]) => {
+      calls.push([...slice]);
+      // Even half-batches keep truncating to prove no recursive 8->4->2->1 cascade happens
+      if (slice.length === 8 || slice[0] === "e") {
+        throw new ServiceUnavailableException({
+          code: "AI_GATEWAY_UNAVAILABLE",
+          attempts: [
+            {
+              provider: "megaseek",
+              model: "deepseek-v4.1-flash",
+              attempt: 1,
+              code: "TRUNCATED_JSON",
+              message: "[TRUNCATED_JSON] finish_reason=length",
+            },
+          ],
+        });
+      }
+      return slice.map((item) => `ok:${item}`);
+    });
+
+    const result = await executeSplittableBatch(
+      ["a", "b", "c", "d", "e", "f", "g", "h"],
+      executeSlice,
+      {
+        truncationHalfBatchDirect: true,
+        isTruncationError: (err) =>
+          /TRUNCATED_JSON|finish_reason\s*=\s*length/i.test(
+            extractGatewayErrorDetails(err).reason,
+          ),
+      },
+    );
+
+    // 8 -> 4 + 4 (1 split/regroup). First half succeeds; second half truncates and
+    // stops cleanly instead of cascading 4 -> 2+2 -> 1+1+1+1!
+    expect(calls).toEqual([
+      ["a", "b", "c", "d", "e", "f", "g", "h"],
+      ["a", "b", "c", "d"],
+      ["e", "f", "g", "h"],
+    ]);
+    expect(result.splits).toBe(1);
+    expect(result.truncationRegroups).toBe(1);
+    expect(result.results).toEqual(["ok:a", "ok:b", "ok:c", "ok:d"]);
+    expect(result.failedItems.map((f) => f.item)).toEqual(["e", "f", "g", "h"]);
+  });
 });

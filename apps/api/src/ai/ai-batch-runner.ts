@@ -319,6 +319,8 @@ export type SplittableBatchResult<TItem, TResult> = {
   splits: number;
   requests: number;
   interrupted: boolean;
+  sameSliceRetries?: number;
+  truncationRegroups?: number;
 };
 
 export type SplittableBatchOptions<TItem> = {
@@ -331,6 +333,26 @@ export type SplittableBatchOptions<TItem> = {
   allowPartialResults?: boolean;
   /** If true (default), run the smaller sub-slice first after splitting odd-length slices so fast completions bank settled work early. */
   smallBatchFirst?: boolean;
+  /**
+   * R12: When provided and returning true for a failure (e.g. transient upstream
+   * empty response without finish_reason=length), retry the exact same slice ONCE
+   * before falling back to splitting.
+   */
+  shouldRetrySameSliceOnce?: (
+    slice: readonly TItem[],
+    error: unknown,
+  ) => boolean;
+  /** Optional brief delay before retrying the same slice once (default 0ms). */
+  sameSliceRetryDelayMs?: number;
+  onSameSliceRetry?: (slice: readonly TItem[], error: unknown) => void;
+  /**
+   * R12: Identifies truncation failures (finish_reason=length / TRUNCATED_JSON).
+   * When paired with `truncationHalfBatchDirect: true`, a truncated slice is
+   * regrouped directly into half-batches (at most one level) instead of
+   * cascading recursively down to 1-item leaves.
+   */
+  isTruncationError?: (error: unknown) => boolean;
+  truncationHalfBatchDirect?: boolean;
   onSplit?: (slice: readonly TItem[], error: unknown) => void;
 };
 
@@ -349,50 +371,112 @@ export async function executeSplittableBatch<TItem, TResult>(
   const failedItems: Array<{ item: TItem; error: unknown }> = [];
   let splits = 0;
   let requests = 0;
+  let sameSliceRetries = 0;
+  let truncationRegroups = 0;
   let interrupted = false;
 
-  const runSlice = async (slice: readonly TItem[]): Promise<void> => {
+  const runSlice = async (
+    slice: readonly TItem[],
+    truncationDepth = 0,
+  ): Promise<void> => {
     if (slice.length === 0) return;
     if (options.shouldContinue && !options.shouldContinue()) {
       interrupted = true;
       return;
     }
-    requests += 1;
-    try {
-      const output = await executeSlice(slice);
-      if (!options.allowPartialResults && output.length !== slice.length) {
-        throw new Error(
-          `Batch length mismatch: expected ${slice.length}, got ${output.length}`,
-        );
-      }
-      results.push(...output);
-      return;
-    } catch (error) {
-      if (slice.length > minBatchSize && isSplittableBatchError(error)) {
-        splits += 1;
-        options.onSplit?.(slice, error);
-        const mid =
-          options.smallBatchFirst === false
-            ? Math.ceil(slice.length / 2)
-            : Math.floor(slice.length / 2);
-        await runSlice(slice.slice(0, mid));
-        if (!interrupted) await runSlice(slice.slice(mid));
+    let retriedSameSlice = false;
+    for (;;) {
+      if (options.shouldContinue && !options.shouldContinue()) {
+        interrupted = true;
         return;
       }
-      if (
-        !isSplittableBatchError(error) ||
-        options.throwOnLeafFailure === true
-      ) {
-        throw error;
-      }
-      for (const item of slice) {
-        failedItems.push({ item, error });
+      requests += 1;
+      try {
+        const output = await executeSlice(slice);
+        if (!options.allowPartialResults && output.length !== slice.length) {
+          throw new Error(
+            `Batch length mismatch: expected ${slice.length}, got ${output.length}`,
+          );
+        }
+        results.push(...output);
+        return;
+      } catch (error) {
+        // R12: Retry transient empty responses on the same slice ONCE before splitting.
+        if (
+          !retriedSameSlice &&
+          options.shouldRetrySameSliceOnce?.(slice, error) === true &&
+          (!options.shouldContinue || options.shouldContinue())
+        ) {
+          retriedSameSlice = true;
+          sameSliceRetries += 1;
+          options.onSameSliceRetry?.(slice, error);
+          const delayMs = Math.max(
+            0,
+            Math.floor(options.sameSliceRetryDelayMs ?? 0),
+          );
+          if (delayMs > 0) {
+            await new Promise((resolve) => setTimeout(resolve, delayMs));
+          }
+          continue;
+        }
+
+        const isTruncation = options.isTruncationError?.(error) === true;
+        if (slice.length > minBatchSize && isSplittableBatchError(error)) {
+          // R12: Direct half-batch regrouping on truncation — do not cascade-split
+          // a half-batch recursively down to 1-item leaves on repeated truncation.
+          if (
+            options.truncationHalfBatchDirect &&
+            isTruncation &&
+            truncationDepth >= 1
+          ) {
+            if (options.throwOnLeafFailure === true) throw error;
+            for (const item of slice) {
+              failedItems.push({ item, error });
+            }
+            return;
+          }
+          splits += 1;
+          if (options.truncationHalfBatchDirect && isTruncation) {
+            truncationRegroups += 1;
+          }
+          options.onSplit?.(slice, error);
+          const mid =
+            options.smallBatchFirst === false
+              ? Math.ceil(slice.length / 2)
+              : Math.floor(slice.length / 2);
+          const nextTruncationDepth = isTruncation
+            ? truncationDepth + 1
+            : truncationDepth;
+          await runSlice(slice.slice(0, mid), nextTruncationDepth);
+          if (!interrupted) {
+            await runSlice(slice.slice(mid), nextTruncationDepth);
+          }
+          return;
+        }
+        if (
+          !isSplittableBatchError(error) ||
+          options.throwOnLeafFailure === true
+        ) {
+          throw error;
+        }
+        for (const item of slice) {
+          failedItems.push({ item, error });
+        }
+        return;
       }
     }
   };
 
-  await runSlice(items);
-  return { results, failedItems, splits, requests, interrupted };
+  await runSlice(items, 0);
+  return {
+    results,
+    failedItems,
+    splits,
+    requests,
+    interrupted,
+    ...(sameSliceRetries > 0 ? { sameSliceRetries } : {}),
+    ...(truncationRegroups > 0 ? { truncationRegroups } : {}),
+  };
 }
 
 export type PartialFailureValidationResult<TResult> =

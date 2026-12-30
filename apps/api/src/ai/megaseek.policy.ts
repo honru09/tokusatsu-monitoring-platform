@@ -4,7 +4,6 @@ import {
   AI_EXTENDED_TASKS,
   AI_SCOPED_TASKS,
   MEGASEEK_BACKGROUND_DEGRADE_RATIO,
-  MEGASEEK_BACKGROUND_RPM_LIMIT,
   MEGASEEK_BACKGROUND_STOP_RATIO,
   MEGASEEK_DAILY_GROUP,
   MEGASEEK_DAILY_TOKEN_LIMIT,
@@ -217,6 +216,7 @@ export function estimateBatchOutputBudget(input: {
   riskTier?: "high" | "normal";
   sizeBucket?: "short" | "medium" | "long" | "ultra_long";
   memberCount?: number;
+  mode?: "backfill" | "deep_analysis";
 }) {
   const count = Math.max(1, Math.floor(input.itemCount));
   const chars = Math.max(1, Math.floor(input.totalInputChars));
@@ -232,14 +232,23 @@ export function estimateBatchOutputBudget(input: {
   } else if (input.task === "detail") {
     itemBudget = count * 1_100;
   } else if (input.task === "enrichment") {
+    const isDeep = input.mode === "deep_analysis";
     const perItemBase =
       input.sizeBucket === "short"
-        ? 720
+        ? isDeep
+          ? 960
+          : 880
         : input.sizeBucket === "long"
-          ? 1_350
-          : input.sizeBucket === "ultra_long"
+          ? isDeep
             ? 1_850
-            : 900;
+            : 1_540
+          : input.sizeBucket === "ultra_long"
+            ? isDeep
+              ? 2_800
+              : 2_400
+            : isDeep
+              ? 1_150
+              : 1_020;
     itemBudget = count * perItemBase;
   } else {
     // Duplicate / cross_validation: scale with BOTH group count and total
@@ -250,6 +259,8 @@ export function estimateBatchOutputBudget(input: {
   const heavyInput =
     chars > 8_000 ||
     members >= 24 ||
+    (input.task === "enrichment" && count >= 10) ||
+    input.mode === "deep_analysis" ||
     input.sizeBucket === "long" ||
     input.sizeBucket === "ultra_long";
   const reasoningReserve =

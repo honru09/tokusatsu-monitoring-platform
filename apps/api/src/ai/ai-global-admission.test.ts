@@ -632,4 +632,87 @@ describe("K05 Global Concurrency, Rolling-Window Pacing & Redis Fail-Closed", ()
     expect(afterDiag.slotUtilization15m.avgServiceSeconds).toBeCloseTo(110 / 3, 1);
     expect(afterDiag.slotUtilization15m.effectiveRpm).toBeCloseTo(1.5, 2);
   });
+
+  it("R12: keeps rateMultiplier=1 & effBg=3 in clean no-429 window and self-heals post-429 backoff via tryAcquire without locking", async () => {
+    let nowMs = Date.UTC(2026, 11, 30, 15, 0, 0);
+    const redis = new MockAdmissionRedis(nowMs);
+    const controller = new GlobalAiAdmissionController({
+      redis,
+      redisRequired: true,
+      totalRpmLimit: 9,
+      backgroundRpmLimit: 8,
+      maxConcurrency: 3,
+      backgroundMaxConcurrency: 2,
+      idleSlotBorrowEnabled: true,
+      idleSlotBorrowIdleMs: 60_000,
+      idleSlotBorrow429CooldownMs: 15 * 60_000,
+      cleanWindowMs: 60_000,
+      idleCleanWindowMs: 120_000,
+      cleanSuccessesPerStep: 3,
+      leaseMs: 30_000,
+      now: () => nowMs,
+    });
+
+    // Clean window (zero 429): rateMultiplier stays 1 and effBg=3 after 60s warmup
+    nowMs += 60_000;
+    redis.serverNowMs = nowMs;
+    expect(controller.effectiveLimits("normal", nowMs)).toMatchObject({
+      rateMultiplier: 1,
+      backgroundSlotPenalty: 0,
+      effectiveBgConcurrency: 3,
+      borrowedSlot: true,
+      borrowBlockedReason: null,
+    });
+
+    // Trigger 2 consecutive 429 backoffs (1.0 -> 0.8 -> 0.64, bgSlotPenalty=1)
+    await controller.recordRateLimitBackoff({
+      cooldownUntilMs: nowMs + 60_000,
+      throttleMultiplier: 0.8,
+      dropBackgroundSlot: true,
+    });
+    await controller.recordRateLimitBackoff({
+      cooldownUntilMs: nowMs + 60_000,
+      throttleMultiplier: 0.8,
+      dropBackgroundSlot: true,
+    });
+    expect(controller.effectiveLimits("normal", nowMs)).toMatchObject({
+      rateMultiplier: 0.64,
+      backgroundSlotPenalty: 1,
+      effectiveBgConcurrency: 1,
+      borrowedSlot: false,
+    });
+
+    // Even WITHOUT calling maybeRecoverOnCleanWindow timer or recordSuccess,
+    // clean acquires after cooldown + idleCleanWindowMs self-heal 0.64 -> 0.8 -> 1.0
+    nowMs += 60_000 + 120_000;
+    redis.serverNowMs = nowMs;
+    const firstLease = await controller.tryAcquire({ priority: "background" });
+    expect(firstLease.granted).toBe(true);
+    if (firstLease.granted) await firstLease.lease.release();
+    expect(controller.effectiveLimits("normal", nowMs).rateMultiplier).toBe(0.8);
+
+    nowMs += 120_000;
+    redis.serverNowMs = nowMs;
+    const secondLease = await controller.tryAcquire({ priority: "background" });
+    expect(secondLease.granted).toBe(true);
+    if (secondLease.granted) await secondLease.lease.release();
+    expect(controller.effectiveLimits("normal", nowMs)).toMatchObject({
+      rateMultiplier: 1,
+      backgroundSlotPenalty: 0,
+      effectiveBgConcurrency: 2,
+      borrowedSlot: false,
+      borrowBlockedReason: "recent_rate_limit_429",
+    });
+
+    // Once 15m 429 guard clears with zero new 429s -> effBg=3 restores cleanly
+    nowMs += 15 * 60_000;
+    redis.serverNowMs = nowMs;
+    expect(controller.effectiveLimits("normal", nowMs)).toMatchObject({
+      rateMultiplier: 1,
+      backgroundSlotPenalty: 0,
+      effectiveBgConcurrency: 3,
+      borrowedSlot: true,
+      borrowBlockedReason: null,
+    });
+  });
 });

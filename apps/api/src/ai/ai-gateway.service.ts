@@ -149,6 +149,15 @@ export type AiGatewayResult<T> = {
   cached: boolean;
   fallbackUsed: boolean;
   confidence: number | null;
+  usage?: {
+    inputTokens: number;
+    outputTokens: number;
+    totalTokens: number;
+  };
+  timing?: {
+    admissionWaitMs: number;
+    upstreamMs: number;
+  };
 };
 
 export function backgroundModelTimeoutCeilingMs(
@@ -314,6 +323,10 @@ type ChatPayload = {
     completion_tokens?: number;
   };
   __upstreamHeaders?: UpstreamQuotaHeaders;
+  __timing?: {
+    admissionWaitMs: number;
+    upstreamMs: number;
+  };
 };
 
 type AttemptError = {
@@ -2676,6 +2689,25 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
           );
         await Promise.all(persistenceWrites);
         this.clearCooldownProbe(provider.id, candidate.model);
+        const actualUsageForResult = extractActualUsageTokens(response.usage);
+        const inputTokensForResult = finiteNonnegative(
+          response.usage?.prompt_tokens,
+        );
+        const outputTokensForResult = finiteNonnegative(
+          response.usage?.completion_tokens,
+        );
+        const resultUsage =
+          actualUsageForResult !== undefined ||
+          inputTokensForResult !== undefined ||
+          outputTokensForResult !== undefined
+            ? {
+                inputTokens: inputTokensForResult ?? 0,
+                outputTokens: outputTokensForResult ?? 0,
+                totalTokens:
+                  actualUsageForResult ??
+                  (inputTokensForResult ?? 0) + (outputTokensForResult ?? 0),
+              }
+            : undefined;
         return {
           data,
           provider: provider.id,
@@ -2685,6 +2717,8 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
           cached: false,
           fallbackUsed,
           confidence,
+          ...(resultUsage ? { usage: resultUsage } : {}),
+          ...(response.__timing ? { timing: response.__timing } : {}),
         };
       } catch (error) {
         const normalized = this.normalizeError(error);
@@ -3277,6 +3311,8 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
         let globalLease: GlobalAdmissionLease | undefined;
         let timeout: ReturnType<typeof setTimeout> | undefined;
         let leaseRenewTimer: ReturnType<typeof setInterval> | undefined;
+        let admissionWaitMs = 0;
+        let upstreamMs = 0;
         try {
           const perAttemptTimeoutMs = resolveModelTimeoutMs(
             request.task,
@@ -3286,6 +3322,7 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
             65_000,
             Math.min(240_000, perAttemptTimeoutMs + 15_000),
           );
+          const admissionStartMs = Date.now();
           globalLease = await this.acquireGlobalAdmissionLease(
             provider.id,
             priority,
@@ -3315,6 +3352,7 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
             quotaState,
             deadlineAt,
           );
+          admissionWaitMs = Math.max(0, Date.now() - admissionStartMs);
           const remainingMs = deadlineAt - Date.now();
           if (remainingMs <= 0)
             throw gatewayDeadlineAt <= Date.now()
@@ -3337,6 +3375,7 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
               temperature: request.temperature ?? 0.1,
             });
             onDispatched?.();
+            const upstreamStartMs = Date.now();
             const response = await fetch(`${provider.apiUrl}/chat/completions`, {
               method: "POST",
               headers: provider.headers(true, request.task, credentialId),
@@ -3345,6 +3384,7 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
               signal: controller.signal,
             });
             const responseText = await response.text().catch(() => "");
+            upstreamMs = Math.max(0, Date.now() - upstreamStartMs);
             const upstreamHeaders = parseUpstreamQuotaHeaders(response.headers);
             if (!response.ok) {
               const normalized = this.responseError(
@@ -3434,6 +3474,7 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
               try {
                 const payload = JSON.parse(responseText) as ChatPayload;
                 payload.__upstreamHeaders = upstreamHeaders;
+                payload.__timing = { admissionWaitMs, upstreamMs };
                 this.clearCredentialCooldown(provider.id, credentialId);
                 if (provider.id === "megaseek") {
                   const recovery = this.globalAdmission.recordSuccess();
