@@ -22,6 +22,7 @@ import {
   buildWeightedRotationRing,
   classifyEnrichmentSizeBucket,
   classifySplitCause,
+  deriveEnrichmentBucketCapFromOutputBudget,
   estimateEnrichmentOutputWeight,
   fillerConfigFromEnv,
   marketBriefDbPeriodStart,
@@ -31,7 +32,9 @@ import {
   sanitizeJsonValueForPrisma,
   sanitizeMarketBriefModel,
   sanitizeMarketBriefResult,
+  selectNarrowPeerMarketContext,
   selectNarrowPeerPrices,
+  summarizeItemPriceHistory,
   summarizePrices,
   timeoutForEnrichmentBatch,
 } from "./ai-filler.service.js";
@@ -814,12 +817,12 @@ describe("AiFillerService", () => {
     }
   });
 
-  it("exposes scaled Filler R9 batch/budget/maxBatches/concurrency/cooldown defaults and supports env rollback", () => {
+  it("exposes scaled Filler batch/budget/maxBatches/concurrency/cooldown defaults and supports env rollback", () => {
     const defaults = fillerConfigFromEnv({});
     expect(defaults).toMatchObject({
       enabled: true,
       backfillBatchSize: 14,
-      deepAnalysisBatchSize: 14,
+      deepAnalysisBatchSize: 12,
       duplicateGroupBatchSize: 16,
       adaptiveHealthyFloor: 10,
       adaptiveDegradedFloor: 4,
@@ -2471,10 +2474,10 @@ describe("AiFillerService", () => {
     expect((await service.fillerStatus(t4)).adaptiveBatchSizes.backfill).toBe(10);
   });
 
-  it("R9: defaults to 14/14/16 batch sizes, healthyFloor=10, maxBatches=6, batchConcurrency=3; shrinks on output truncation, auto-falls back to legacy 10/10/12 when <95%, and reports borrowedSlot/effectiveBgConcurrency", async () => {
+  it("R9: defaults to 14/12/16 batch sizes, healthyFloor=10, maxBatches=6, batchConcurrency=3; shrinks on output truncation, auto-falls back to legacy 10/10/12 when <95%, and reports borrowedSlot/effectiveBgConcurrency", async () => {
     const defaults = fillerConfigFromEnv({});
     expect(defaults.backfillBatchSize).toBe(14);
-    expect(defaults.deepAnalysisBatchSize).toBe(14);
+    expect(defaults.deepAnalysisBatchSize).toBe(12);
     expect(defaults.duplicateGroupBatchSize).toBe(16);
     expect(defaults.adaptiveHealthyFloor).toBe(10);
     expect(defaults.maxBatchesPerCycle).toBe(6);
@@ -2482,6 +2485,7 @@ describe("AiFillerService", () => {
 
     vi.stubEnv("AI_FILLER_MAX_BATCHES_PER_CYCLE", "1");
     vi.stubEnv("AI_FILLER_BATCH_CONCURRENCY", "1");
+    vi.stubEnv("AI_FILLER_TRUNCATION_HALF_BATCH_DIRECT", "false");
 
     let seq = 0;
     const prisma = createPrismaMock();
@@ -2617,16 +2621,24 @@ describe("AiFillerService", () => {
     expect(degradedStatus.adaptiveBatchSizes.duplicate_detection).toBe(12);
   });
 
-  it("R10: buckets enrichment items by size & risk (short<=20, medium<=14, long<=8, high-risk long<=5) with output weight budget, avoiding long-item timeout splits and supporting env rollback", async () => {
+  it("R10: buckets enrichment items by size & risk (R12 calibrated backfill short<=14, medium<=12, long<=8, high-risk long<=5) with output weight budget, avoiding long-item timeout splits and supporting env rollback", async () => {
     const defaults = fillerConfigFromEnv({});
     expect(defaults).toMatchObject({
       prefetchEnabled: true,
+      prefetchTtlMs: 180_000,
+      prefetchQueueDepth: 2,
       pipelineMultiKind: true,
       sizeBucketingEnabled: true,
-      shortBatchMax: 20,
-      mediumBatchMax: 14,
+      outputBudgetSizingEnabled: true,
+      outputTokenBudget: 16_384,
+      shortBatchMax: 14,
+      mediumBatchMax: 12,
       longBatchMax: 8,
+      deepShortBatchMax: 12,
+      deepMediumBatchMax: 10,
+      deepLongBatchMax: 6,
       highRiskBatchMax: 10,
+      deepHighRiskBatchMax: 8,
       batchOutputWeightBudget: 12_800,
       descMaxChars: 600,
       dupMaxItemsPerBatch: 64,
@@ -2635,9 +2647,12 @@ describe("AiFillerService", () => {
       timeoutHeavyMs: 180_000,
       timeoutDupMs: 150_000,
       outputRichness: "balanced",
+      emptyRetryOnceEnabled: true,
+      truncationHalfBatchDirect: true,
+      richInputContextEnabled: true,
     });
 
-    // Unit-check bucket classification & max-item calculation
+    // Unit-check bucket classification & max-item calculation (R12 calibrated from 16,384 output budget)
     expect(classifyEnrichmentSizeBucket({ rawDescLen: 40, prunedDescLen: 40 })).toBe("short");
     expect(classifyEnrichmentSizeBucket({ rawDescLen: 300, prunedDescLen: 260 })).toBe("medium");
     expect(classifyEnrichmentSizeBucket({ rawDescLen: 900, prunedDescLen: 550 })).toBe("long");
@@ -2645,16 +2660,8 @@ describe("AiFillerService", () => {
 
     expect(
       bucketMaxItemsForEnrichment({
+        mode: "backfill",
         sizeBucket: "short",
-        riskTier: "normal",
-        effectiveBatchSize: 14,
-        configuredBatchSize: 14,
-        cfg: defaults,
-      }),
-    ).toBe(20);
-    expect(
-      bucketMaxItemsForEnrichment({
-        sizeBucket: "medium",
         riskTier: "normal",
         effectiveBatchSize: 14,
         configuredBatchSize: 14,
@@ -2663,6 +2670,17 @@ describe("AiFillerService", () => {
     ).toBe(14);
     expect(
       bucketMaxItemsForEnrichment({
+        mode: "backfill",
+        sizeBucket: "medium",
+        riskTier: "normal",
+        effectiveBatchSize: 14,
+        configuredBatchSize: 14,
+        cfg: defaults,
+      }),
+    ).toBe(12);
+    expect(
+      bucketMaxItemsForEnrichment({
+        mode: "backfill",
         sizeBucket: "long",
         riskTier: "normal",
         effectiveBatchSize: 14,
@@ -2672,6 +2690,7 @@ describe("AiFillerService", () => {
     ).toBe(8);
     expect(
       bucketMaxItemsForEnrichment({
+        mode: "backfill",
         sizeBucket: "medium",
         riskTier: "high",
         effectiveBatchSize: 14,
@@ -2681,6 +2700,7 @@ describe("AiFillerService", () => {
     ).toBe(8);
     expect(
       bucketMaxItemsForEnrichment({
+        mode: "backfill",
         sizeBucket: "long",
         riskTier: "high",
         effectiveBatchSize: 14,
@@ -2691,7 +2711,7 @@ describe("AiFillerService", () => {
 
     // Pack dual budget enforces output weight ceiling (12,800)
     const longWeight = estimateEnrichmentOutputWeight("long", "normal");
-    expect(longWeight).toBe(1_450);
+    expect(longWeight).toBe(1_540);
     const dualPacked = packEntriesByDualBudget(
       Array.from({ length: 12 }, (_, i) => ({ id: i })),
       () => ({ chars: 1_000, weight: longWeight }),
@@ -2699,15 +2719,15 @@ describe("AiFillerService", () => {
     );
     expect(dualPacked.map((b) => b.length)).toEqual([8, 4]);
 
-    // End-to-end mixed backfill cycle: 16 short + 10 long items
+    // End-to-end mixed backfill cycle: 14 short + 10 long items
     // Without size bucketing, 10 long items would mix into a 14-item batch and time out!
-    // With R10 size bucketing, short packs into 1 batch of 16 and long packs into 8 + 2 (0 splits!).
+    // With R10/R12 size bucketing, short packs into 1 batch of 14 and long packs into 8 + 2 (0 splits!).
     vi.stubEnv("AI_FILLER_BACKFILL_BATCH_SIZE", "14");
     vi.stubEnv("AI_FILLER_MAX_BATCHES_PER_CYCLE", "6");
     vi.stubEnv("AI_FILLER_BATCH_CONCURRENCY", "3");
     vi.stubEnv("AI_FILLER_PREFETCH_ENABLED", "false");
 
-    const shortItems = Array.from({ length: 16 }, (_, idx) =>
+    const shortItems = Array.from({ length: 14 }, (_, idx) =>
       makePublicItem({
         id: `short-${idx + 1}`,
         descriptionRaw: "美品です。",
@@ -2771,12 +2791,12 @@ describe("AiFillerService", () => {
     const t0 = new Date("2026-12-30T13:00:00.000Z");
     const res = await service.runFillerCycle({ kind: "backfill", now: t0 });
     expect(res).toMatchObject({
-      processed: 26,
+      processed: 24,
       failed: 0,
       splits: 0,
       requests: 3,
     });
-    expect(observedBatchSizes.sort((a, b) => a - b)).toEqual([2, 8, 16]);
+    expect(observedBatchSizes.sort((a, b) => a - b)).toEqual([2, 8, 14]);
 
     const status = await service.fillerStatus(t0);
     expect(status.adaptiveBatchSizes.backfill).toBe(14);
@@ -2969,8 +2989,11 @@ describe("AiFillerService", () => {
     expect(balancedPrompt).toContain("peerPriceStatsJpy");
     expect(compactPrompt).toContain("<=60字");
     expect(compactPrompt).toContain("<=30字");
-    expect(estimateEnrichmentOutputWeight("short", "normal", "compact")).toBe(520);
-    expect(estimateEnrichmentOutputWeight("short", "normal", "balanced")).toBe(600);
+    expect(estimateEnrichmentOutputWeight("short", "normal", "compact")).toBe(680);
+    expect(estimateEnrichmentOutputWeight("short", "normal", "balanced")).toBe(880);
+    expect(
+      estimateEnrichmentOutputWeight("short", "normal", "balanced", "deep_analysis"),
+    ).toBe(960);
 
     expect(
       classifySplitCause({ code: "INVALID_JSON", reason: "[TRUNCATED_JSON] cut" }),
@@ -2995,17 +3018,17 @@ describe("AiFillerService", () => {
     expect(timeoutForEnrichmentBatch("medium", "high", cfg)).toBe(180_000);
     expect(timeoutForEnrichmentBatch("long", "normal", cfg)).toBe(180_000);
 
-    // 2. Mixed cycle with short(22) + medium(15) + long(10) and maxBatches=3:
-    //    Should select the 3 FULLEST batches [short:20, medium:14, long:8] instead of
-    //    executing tiny 2-item/1-item scraps, pass per-tier timeouts, and isolate long split!
+    // 2. Mixed cycle with short(16) + medium(14) + long(10) and maxBatches=3:
+    //    Should select the 3 FULLEST batches [short:14, medium:12, long:8] instead of
+    //    executing tiny 2-item scraps, pass per-tier timeouts, and isolate long split!
     vi.stubEnv("AI_FILLER_MAX_BATCHES_PER_CYCLE", "3");
     vi.stubEnv("AI_FILLER_BATCH_CONCURRENCY", "1");
     vi.stubEnv("AI_FILLER_PREFETCH_ENABLED", "false");
 
-    const shortPool = Array.from({ length: 22 }, (_, i) =>
+    const shortPool = Array.from({ length: 16 }, (_, i) =>
       makePublicItem({ id: `r11-s-${i + 1}`, descriptionRaw: "美品です。" }),
     );
-    const mediumPool = Array.from({ length: 15 }, (_, i) =>
+    const mediumPool = Array.from({ length: 14 }, (_, i) =>
       makePublicItem({
         id: `r11-m-${i + 1}`,
         descriptionRaw: "仮面ライダー変身ベルト中古品です。動作良好。".repeat(12),
@@ -3088,21 +3111,21 @@ describe("AiFillerService", () => {
 
     const t0 = new Date("2026-12-30T14:00:00.000Z");
     const res = await service.runFillerCycle({ kind: "backfill", now: t0 });
-    // Fullest 3 batches: 20 short + 14 medium + 8 long = 42 items (zero 1-2 item scrap batches!)
+    // Fullest 3 batches: 14 short + 12 medium + 8 long = 34 items (zero 2-item scrap batches!)
     expect(res).toMatchObject({
-      processed: 42,
+      processed: 34,
       failed: 0,
       splits: 1,
     });
     expect(observedCalls[0]).toMatchObject({
       prefix: "r11-s",
-      count: 20,
+      count: 14,
       timeoutMs: 120_000,
       maxTokens: 16_384,
     });
     expect(observedCalls[1]).toMatchObject({
       prefix: "r11-m",
-      count: 14,
+      count: 12,
       timeoutMs: 150_000,
       maxTokens: 16_384,
     });
@@ -3114,12 +3137,12 @@ describe("AiFillerService", () => {
     });
 
     const status = await service.fillerStatus(t0);
-    // Long split steps ONLY long bucket 8 -> 6; short stays 20, medium stays 14, backfill global stays 14!
+    // R12 direct half-batch truncation shrink steps ONLY long bucket 8 -> 4; short stays 14, medium stays 12, backfill global stays 14!
     expect(status.adaptiveBatchSizes.backfill).toBe(14);
     expect(status.cycleTiming15m.adaptiveBucketCaps.backfill).toEqual({
-      short: 20,
-      medium: 14,
-      long: 6,
+      short: 14,
+      medium: 12,
+      long: 4,
       high_risk: 8,
     });
     expect(status.cycleTiming15m.splitCauses15m).toEqual({ truncation: 1 });
@@ -3131,12 +3154,12 @@ describe("AiFillerService", () => {
     expect(status.cycleTiming15m.sizeBucketStats.short).toMatchObject({
       batches: 1,
       splits: 0,
-      avgItemsPerBatch: 20,
+      avgItemsPerBatch: 14,
     });
     expect(status.cycleTiming15m.sizeBucketStats.medium).toMatchObject({
       batches: 1,
       splits: 0,
-      avgItemsPerBatch: 14,
+      avgItemsPerBatch: 12,
     });
     expect(status.cycleTiming15m.sizeBucketStats.long).toMatchObject({
       batches: 1,
@@ -3144,7 +3167,12 @@ describe("AiFillerService", () => {
       causes: { truncation: 1 },
     });
 
-    // 3. Upsized short(20) truncation steps short 20 -> 18 without dragging medium(14) down
+    // 3. R11 rollback compatibility: when outputBudgetSizingEnabled=false, shortBatchMax=20,
+    //    truncationHalfBatchDirect=false, short(20) truncation steps 20 -> 18 without dragging medium down
+    vi.stubEnv("AI_FILLER_OUTPUT_BUDGET_SIZING_ENABLED", "false");
+    vi.stubEnv("AI_FILLER_SHORT_BATCH_MAX", "20");
+    vi.stubEnv("AI_FILLER_MEDIUM_BATCH_MAX", "14");
+    vi.stubEnv("AI_FILLER_TRUNCATION_HALF_BATCH_DIRECT", "false");
     prisma.item.findMany
       .mockResolvedValueOnce(
         Array.from({ length: 20 }, (_, i) =>
@@ -3276,6 +3304,440 @@ describe("AiFillerService", () => {
       splits: 0,
       avgItemsPerBatch: 16,
       avgMembersPerBatch: 64,
+    });
+  });
+
+  it("R12: calibrates backfill vs deep_analysis caps from 16384 output budget, retries transient empty once (0 splits), directly regroups on truncation without cascade, enriches public prompt context, tracks per-kind 15m tok/req, and fixes prefetch + split gap/slotWait telemetry", async () => {
+    // 1. Output-budget-derived bucket caps: backfill vs deep_analysis separately calibrated
+    const bfShort = deriveEnrichmentBucketCapFromOutputBudget({
+      mode: "backfill",
+      sizeBucket: "short",
+      riskTier: "normal",
+    });
+    const deepShort = deriveEnrichmentBucketCapFromOutputBudget({
+      mode: "deep_analysis",
+      sizeBucket: "short",
+      riskTier: "normal",
+    });
+    const bfMed = deriveEnrichmentBucketCapFromOutputBudget({
+      mode: "backfill",
+      sizeBucket: "medium",
+      riskTier: "normal",
+    });
+    const deepMed = deriveEnrichmentBucketCapFromOutputBudget({
+      mode: "deep_analysis",
+      sizeBucket: "medium",
+      riskTier: "normal",
+    });
+    expect(bfShort.maxItems).toBe(14);
+    expect(deepShort.maxItems).toBe(12);
+    expect(bfMed.maxItems).toBe(12);
+    expect(deepMed.maxItems).toBe(10);
+    expect(deepShort.maxItems).toBeLessThan(bfShort.maxItems);
+
+    const cfgDefaults = fillerConfigFromEnv({});
+    expect(
+      bucketMaxItemsForEnrichment({
+        mode: "deep_analysis",
+        sizeBucket: "short",
+        riskTier: "normal",
+        effectiveBatchSize: 12,
+        configuredBatchSize: 12,
+        cfg: cfgDefaults,
+      }),
+    ).toBe(12);
+    expect(
+      bucketMaxItemsForEnrichment({
+        mode: "deep_analysis",
+        sizeBucket: "medium",
+        riskTier: "normal",
+        effectiveBatchSize: 12,
+        configuredBatchSize: 12,
+        cfg: cfgDefaults,
+      }),
+    ).toBe(10);
+    expect(
+      bucketMaxItemsForEnrichment({
+        mode: "deep_analysis",
+        sizeBucket: "long",
+        riskTier: "normal",
+        effectiveBatchSize: 12,
+        configuredBatchSize: 12,
+        cfg: cfgDefaults,
+      }),
+    ).toBe(6);
+
+    // 2. Public peer market context + price history summarizer (strictly public data)
+    const peerCtx = selectNarrowPeerMarketContext(
+      {
+        id: "target-1",
+        productId: "prod-csm-1",
+        titleRaw: "CSM ファイズギア 変身ベルト",
+        normalizedTitle: "csm faiz gear",
+        conditionGrade: ConditionGrade.used,
+        categoryIp: CategoryIp.kamen_rider,
+        categoryToyType: ToyType.dx_belt,
+        priceCurrent: 22_000,
+      },
+      [
+        {
+          id: "peer-1",
+          productId: "prod-csm-1",
+          titleRaw: "CSM ファイズギア 完品 test@example.com",
+          priceCurrent: 28_000,
+          status: "active",
+          conditionGrade: ConditionGrade.like_new,
+          source: { displayName: "Mercari" },
+        },
+        {
+          id: "peer-2",
+          productId: "prod-csm-1",
+          titleRaw: "CSM ファイズギア 美品",
+          priceCurrent: 30_000,
+          status: "sold",
+          conditionGrade: ConditionGrade.used,
+          source: { displayName: "Yahoo Auctions" },
+        },
+        {
+          id: "peer-3",
+          productId: "prod-csm-1",
+          titleRaw: "CSM ファイズギア 説明書あり",
+          priceCurrent: 32_000,
+          status: "active",
+          conditionGrade: ConditionGrade.used,
+          source: { displayName: "Rakuma" },
+        },
+      ],
+    );
+    expect(peerCtx).not.toBeNull();
+    expect(peerCtx!.summary.medianJpy).toBe(30_000);
+    expect(peerCtx!.activePeerCount).toBe(2);
+    expect(peerCtx!.soldPeerCount).toBe(1);
+    expect(peerCtx!.priceBandPosition).toBe("below_p25");
+    expect(peerCtx!.discountVsMedianPct).toBeCloseTo(26.7, 1);
+    expect(peerCtx!.comparablePeers).toHaveLength(3);
+    // Contact email in public peer title must be redacted before egress
+    expect(
+      peerCtx!.comparablePeers.some((p) => p.titleRaw.includes("test@example.com")),
+    ).toBe(false);
+
+    const histSummary = summarizeItemPriceHistory(
+      [
+        { itemId: "target-1", priceCurrent: 28_000, observedAt: new Date("2026-12-20T00:00:00Z") },
+        { itemId: "target-1", priceCurrent: 25_000, observedAt: new Date("2026-12-25T00:00:00Z") },
+      ],
+      22_000,
+    );
+    expect(histSummary).toMatchObject({
+      observationCount: 2,
+      firstPriceJpy: 28_000,
+      minPriceJpy: 22_000,
+      maxPriceJpy: 28_000,
+      priceChangeJpy: -6_000,
+      priceChangePct: -21.4,
+    });
+
+    // 3. End-to-end R12 cycle:
+    //    - transient EMPTY_RESPONSE retries exact same batch ONCE -> 0 splits & no cap shrink!
+    //    - rich public input context (peerMarketContext, priceHistoryContext, attributeContext) sent to LLM
+    //    - per-kind 15m avgTokensPerRequest + split gap/slotWait telemetry recorded
+    //    - rotation-aware prefetch hits on subsequent same-kind & complementary-kind cycles!
+    vi.stubEnv("AI_FILLER_MAX_BATCHES_PER_CYCLE", "2");
+    vi.stubEnv("AI_FILLER_BATCH_CONCURRENCY", "1");
+    vi.stubEnv("AI_FILLER_EMPTY_RETRY_DELAY_MS", "0");
+    vi.stubEnv("AI_FILLER_PREFETCH_ENABLED", "true");
+    vi.stubEnv("AI_FILLER_PREFETCH_QUEUE_DEPTH", "2");
+
+    let itemSeq = 0;
+    const prisma = createPrismaMock() as ReturnType<typeof createPrismaMock> & {
+      itemPriceHistory: { findMany: ReturnType<typeof vi.fn> };
+    };
+    prisma.itemPriceHistory = {
+      findMany: vi.fn(async (args: { where?: { itemId?: { in?: string[] } } }) =>
+        (args?.where?.itemId?.in ?? []).map((id) => ({
+          itemId: id,
+          priceCurrent: 12_000,
+          observedAt: new Date("2026-12-24T00:00:00Z"),
+        })),
+      ),
+    };
+    prisma.item.findMany.mockImplementation(
+      async (args?: { take?: number; select?: Record<string, unknown> }) => {
+        // Peer query selects priceCurrent without titleZh
+        if (args?.select && !("titleZh" in args.select)) {
+          return [
+            {
+              id: "p-a",
+              productId: "prod-1",
+              titleRaw: "DX ゼロワンドライバー 美品",
+              priceCurrent: 9_800,
+              status: "active",
+              conditionGrade: ConditionGrade.used,
+              source: { displayName: "Mercari" },
+            },
+            {
+              id: "p-b",
+              productId: "prod-1",
+              titleRaw: "DX ゼロワンドライバー 完品",
+              priceCurrent: 10_500,
+              status: "sold",
+              conditionGrade: ConditionGrade.like_new,
+              source: { displayName: "Yahoo Auctions" },
+            },
+            {
+              id: "p-c",
+              productId: "prod-1",
+              titleRaw: "DX ゼロワンドライバー 箱付",
+              priceCurrent: 11_200,
+              status: "active",
+              conditionGrade: ConditionGrade.used,
+              source: { displayName: "Rakuma" },
+            },
+          ];
+        }
+        const count = Math.min(args?.take ?? 14, 14);
+        return Array.from({ length: count }, () =>
+          makePublicItem({
+            id: `r12-item-${++itemSeq}`,
+            productId: "prod-1",
+            titleRaw: "DX ゼロワンドライバー プログライズキー付",
+            descriptionRaw: "動作確認済み。",
+            priceCurrent: 8_500,
+            priceTotalEst: 8_500,
+            categoryIp: CategoryIp.kamen_rider,
+            categoryToyType: ToyType.dx_belt,
+            imageCount: 6,
+            status: "active",
+            detectedAt: new Date("2026-12-28T00:00:00Z"),
+            product: {
+              canonicalName: "DX Hiden Zero-One Driver",
+              titleZh: "DX 飞电零一驱动器",
+              productLine: "dx",
+              modelNumber: "DX-01",
+              releaseYear: 2019,
+            },
+          }),
+        );
+      },
+    );
+
+    let failedTransientEmptyOnce = false;
+    const capturedUserPayloads: Array<{
+      mode: string;
+      items: Array<Record<string, unknown>>;
+    }> = [];
+    const productAi = {
+      execute: vi.fn(
+        async (_op: string, req: { messages: Array<{ content: string }> }) => {
+          const parsed = JSON.parse(req.messages[1]!.content) as {
+            mode: string;
+            items: Array<{ itemId: string } & Record<string, unknown>>;
+          };
+          capturedUserPayloads.push(parsed);
+          if (!failedTransientEmptyOnce) {
+            failedTransientEmptyOnce = true;
+            throw new ServiceUnavailableException({
+              code: "AI_GATEWAY_UNAVAILABLE",
+              attempts: [
+                {
+                  provider: "megaseek",
+                  model: "deepseek-v4.1-flash",
+                  attempt: 1,
+                  code: "EMPTY_RESPONSE",
+                  message: "模型返回为空",
+                },
+              ],
+            });
+          }
+          const isDeep = parsed.mode === "deep_analysis";
+          return {
+            model: "deepseek-v4.1-flash",
+            usage: {
+              inputTokens: isDeep ? 5_800 : 6_200,
+              outputTokens: isDeep ? 6_000 : 5_600,
+              totalTokens: 11_800,
+            },
+            timing: {
+              admissionWaitMs: 40,
+              upstreamMs: 320,
+            },
+            data: { items: parsed.items.map((x) => makeEnrichment(x.itemId)) },
+          };
+        },
+      ),
+    };
+
+    const service = new AiFillerService(
+      prisma as never,
+      {
+        resourceStatus: vi.fn().mockResolvedValue({
+          configured: true,
+          available: true,
+          quotaState: "normal",
+        }),
+        executeJson: vi.fn(),
+      } as never,
+      productAi as never,
+    );
+
+    const t0 = new Date("2026-12-30T15:00:00.000Z");
+    // Cycle 1: backfill (hits transient empty once -> retries exact same 14-item batch -> 0 splits!)
+    const res1 = await service.runFillerCycle({ kind: "backfill", now: t0 });
+    expect(res1).toMatchObject({
+      processed: 14,
+      failed: 0,
+      splits: 0,
+      requests: 2,
+    });
+    // Verify rich public input context reached prompt
+    const sampleItemPayload = capturedUserPayloads[0]!.items[0]!;
+    expect(sampleItemPayload.peerMarketContext).toBeDefined();
+    expect(sampleItemPayload.priceHistoryContext).toBeDefined();
+    expect(sampleItemPayload.attributeContext).toMatchObject({
+      imageCount: 6,
+      status: "active",
+      catalogProduct: {
+        canonicalName: "DX Hiden Zero-One Driver",
+        titleZh: "DX 飞电零一驱动器",
+        modelNumber: "DX-01",
+        releaseYear: 2019,
+      },
+    });
+
+    // Wait a tick for background smart prefetch (backfill + deep_analysis) to land
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    // Cycle 2: SAME kind backfill again -> MUST hit prefetched queue (zero DB wait!)
+    const t1 = new Date("2026-12-30T15:01:00.000Z");
+    const res2 = await service.runFillerCycle({ kind: "backfill", now: t1 });
+    expect(res2.details).toMatchObject({ prefetchHit: true });
+
+    // Cycle 3: complementary deep_analysis -> MUST ALSO hit prefetched queue AND pack each batch <=12!
+    const t2 = new Date("2026-12-30T15:02:00.000Z");
+    const res3 = await service.runFillerCycle({ kind: "deep_analysis", now: t2 });
+    expect(res3.details).toMatchObject({ prefetchHit: true });
+    const deepBatchLengths = capturedUserPayloads
+      .filter((p) => p.mode === "deep_analysis")
+      .map((p) => p.items.length);
+    expect(deepBatchLengths.length).toBeGreaterThanOrEqual(1);
+    expect(Math.max(...deepBatchLengths)).toBeLessThanOrEqual(12);
+
+    const st = await service.fillerStatus(t2);
+    // Transient empty retry must NOT shrink backfill short cap (stays 14)
+    expect(st.cycleTiming15m.adaptiveBucketCaps.backfill.short).toBe(14);
+    expect(st.cycleTiming15m.adaptiveBucketCaps.deep_analysis.short).toBe(12);
+    expect(st.cycleTiming15m.sameSliceRetries15m).toBe(1);
+    expect(st.cycleTiming15m.splits15m).toBe(0);
+    expect(st.cycleTiming15m.splitRate15m).toBe(0);
+    // Prefetch hit rate improved: 2 hits out of 3 fetches (>= 0.66)
+    expect(st.cycleTiming15m.prefetchHits15m).toBe(2);
+    expect(st.cycleTiming15m.prefetchMisses15m).toBe(1);
+    expect(st.cycleTiming15m.prefetchHitRate15m).toBeCloseTo(2 / 3, 2);
+    // Per-kind 15m tok/req observability
+    expect(st.cycleTiming15m.avgTokensPerRequest15m).toBe(11_800);
+    expect(st.cycleTiming15m.byKind.backfill.avgTokensPerRequest).toBe(11_800);
+    expect(st.cycleTiming15m.byKind.backfill.avgInputTokensPerRequest).toBe(6_200);
+    expect(st.cycleTiming15m.byKind.backfill.avgOutputTokensPerRequest).toBe(5_600);
+    expect(st.cycleTiming15m.byKind.deep_analysis.avgTokensPerRequest).toBe(11_800);
+    // Split gap vs slotWait observability
+    expect(st.cycleTiming15m.batchGapDefinition).toBe(
+      "slot_release_to_next_dispatch_excluding_slot_wait",
+    );
+    expect(st.cycleTiming15m.avgAdmissionWaitMs).toBe(40);
+    expect(st.cycleTiming15m.avgUpstreamLlmMs).toBe(320);
+    expect(st.cycleTiming15m.avgSlotWaitMs).toBeGreaterThanOrEqual(40);
+
+    // 4. Truncation on deep_analysis short(12) directly regroups into 6+6, halves cap 12->6,
+    //    and pre-dispatch regroups the 2nd queued batch in the SAME cycle so it causes 0 extra splits!
+    vi.stubEnv("AI_FILLER_PREFETCH_ENABLED", "false");
+    vi.stubEnv("AI_FILLER_MAX_BATCHES_PER_CYCLE", "2");
+    vi.stubEnv("AI_FILLER_BATCH_CONCURRENCY", "1");
+    const prismaTrunc = createPrismaMock();
+    prismaTrunc.item.findMany
+      .mockResolvedValueOnce(
+        Array.from({ length: 24 }, (_, i) =>
+          makePublicItem({
+            id: `r12-deep-${i + 1}`,
+            descriptionRaw: "美品。",
+          }),
+        ),
+      )
+      .mockResolvedValue([]);
+    const deepCallSizes: number[] = [];
+    const productAiTrunc = {
+      execute: vi.fn(
+        async (_op: string, req: { messages: Array<{ content: string }> }) => {
+          const parsed = JSON.parse(req.messages[1]!.content) as {
+            items: Array<{ itemId: string }>;
+          };
+          deepCallSizes.push(parsed.items.length);
+          if (parsed.items.length > 6) {
+            throw new ServiceUnavailableException({
+              code: "AI_GATEWAY_UNAVAILABLE",
+              attempts: [
+                {
+                  provider: "megaseek",
+                  model: "deepseek-v4.1-flash",
+                  attempt: 1,
+                  code: "EMPTY_RESPONSE",
+                  message: "[TRUNCATED_EMPTY] finish_reason=length",
+                },
+              ],
+            });
+          }
+          return {
+            model: "deepseek-v4.1-flash",
+            usage: { inputTokens: 5_200, outputTokens: 5_800, totalTokens: 11_000 },
+            data: { items: parsed.items.map((x) => makeEnrichment(x.itemId)) },
+          };
+        },
+      ),
+    };
+    const truncService = new AiFillerService(
+      prismaTrunc as never,
+      {
+        resourceStatus: vi.fn().mockResolvedValue({
+          configured: true,
+          available: true,
+          quotaState: "normal",
+        }),
+        executeJson: vi.fn(),
+      } as never,
+      productAiTrunc as never,
+    );
+    const truncRes = await truncService.runFillerCycle({
+      kind: "deep_analysis",
+      now: t2,
+    });
+    // Batch 1 (12) truncates -> regroups directly to 6+6 (1 split), halves deep short cap 12->6.
+    // Batch 2 (12) sees live bucket cap=6 BEFORE dispatch -> pre-regroups into 6+6 with ZERO splits!
+    expect(deepCallSizes).toEqual([12, 6, 6, 6, 6]);
+    expect(truncRes).toMatchObject({
+      processed: 24,
+      failed: 0,
+      splits: 1,
+    });
+    const truncStatus = await truncService.fillerStatus(t2);
+    expect(truncStatus.cycleTiming15m.truncationRegroups15m).toBe(1);
+    expect(truncStatus.cycleTiming15m.adaptiveBucketCaps.deep_analysis.short).toBe(6);
+
+    // 5. Env rollback verification: AI_FILLER_RICH_INPUT_CONTEXT_ENABLED=false omits rich fields
+    vi.stubEnv("AI_FILLER_RICH_INPUT_CONTEXT_ENABLED", "false");
+    const rolledCfg = fillerConfigFromEnv({
+      AI_FILLER_RICH_INPUT_CONTEXT_ENABLED: "false",
+      AI_FILLER_EMPTY_RETRY_ONCE_ENABLED: "false",
+      AI_FILLER_TRUNCATION_HALF_BATCH_DIRECT: "false",
+      AI_FILLER_OUTPUT_BUDGET_SIZING_ENABLED: "false",
+      AI_FILLER_SHORT_BATCH_MAX: "20",
+      AI_FILLER_DEEP_SHORT_BATCH_MAX: "14",
+    });
+    expect(rolledCfg).toMatchObject({
+      richInputContextEnabled: false,
+      emptyRetryOnceEnabled: false,
+      truncationHalfBatchDirect: false,
+      outputBudgetSizingEnabled: false,
+      shortBatchMax: 20,
+      deepShortBatchMax: 14,
     });
   });
 });
