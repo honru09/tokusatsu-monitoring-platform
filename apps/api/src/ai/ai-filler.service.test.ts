@@ -2,6 +2,7 @@ import { ServiceUnavailableException } from "@nestjs/common";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   AiFillerService,
+  DEFAULT_FILLER_CYCLE_TIME_BUDGET_MS,
   DEFAULT_FILLER_FAILURE_COOLDOWN_MS,
   FILLER_CLASSIFIER_TYPES,
   FILLER_FAILURE_CLASSIFIER_TYPES,
@@ -9,6 +10,7 @@ import {
   buildWeightedRotationRing,
   fillerConfigFromEnv,
   mergeDeepAnalysisDetailsZh,
+  redactPublicListingText,
   summarizePrices,
 } from "./ai-filler.service.js";
 
@@ -786,16 +788,18 @@ describe("AiFillerService", () => {
     }
   });
 
-  it("exposes scaled Filler R3 batch/budget/maxBatches/cooldown defaults and supports env rollback", () => {
+  it("exposes scaled Filler R4 batch/budget/maxBatches/concurrency/cooldown defaults and supports env rollback", () => {
     const defaults = fillerConfigFromEnv({});
     expect(defaults).toMatchObject({
       enabled: true,
-      backfillBatchSize: 48,
-      deepAnalysisBatchSize: 52,
-      duplicateGroupBatchSize: 40,
-      marketSegmentsPerCycle: 6,
-      batchCharBudget: 150_000,
-      maxBatchesPerCycle: 4,
+      backfillBatchSize: 24,
+      deepAnalysisBatchSize: 24,
+      duplicateGroupBatchSize: 20,
+      marketSegmentsPerCycle: 2,
+      batchCharBudget: 120_000,
+      maxBatchesPerCycle: 2,
+      batchConcurrency: 2,
+      cycleTimeBudgetMs: DEFAULT_FILLER_CYCLE_TIME_BUDGET_MS,
       failureCooldownMs: DEFAULT_FILLER_FAILURE_COOLDOWN_MS,
       rotationWeights: {
         backfill: 4,
@@ -806,21 +810,25 @@ describe("AiFillerService", () => {
     });
 
     const rolledBack = fillerConfigFromEnv({
-      AI_FILLER_BACKFILL_BATCH_SIZE: "24",
-      AI_FILLER_DEEP_ANALYSIS_BATCH_SIZE: "28",
-      AI_FILLER_DUPLICATE_GROUP_BATCH_SIZE: "20",
-      AI_FILLER_MARKET_SEGMENTS_PER_CYCLE: "2",
+      AI_FILLER_BACKFILL_BATCH_SIZE: "16",
+      AI_FILLER_DEEP_ANALYSIS_BATCH_SIZE: "16",
+      AI_FILLER_DUPLICATE_GROUP_BATCH_SIZE: "12",
+      AI_FILLER_MARKET_SEGMENTS_PER_CYCLE: "1",
       AI_FILLER_BATCH_CHAR_BUDGET: "90000",
       AI_FILLER_MAX_BATCHES_PER_CYCLE: "1",
+      AI_FILLER_BATCH_CONCURRENCY: "1",
+      AI_FILLER_CYCLE_TIME_BUDGET_MS: "90000",
       AI_FILLER_FAILURE_COOLDOWN_MS: "3600000",
     });
     expect(rolledBack).toMatchObject({
-      backfillBatchSize: 24,
-      deepAnalysisBatchSize: 28,
-      duplicateGroupBatchSize: 20,
-      marketSegmentsPerCycle: 2,
+      backfillBatchSize: 16,
+      deepAnalysisBatchSize: 16,
+      duplicateGroupBatchSize: 12,
+      marketSegmentsPerCycle: 1,
       batchCharBudget: 90_000,
       maxBatchesPerCycle: 1,
+      batchConcurrency: 1,
+      cycleTimeBudgetMs: 90_000,
       failureCooldownMs: 3_600_000,
     });
   });
@@ -1287,5 +1295,302 @@ describe("AiFillerService", () => {
       requests: 0,
       successRate: null,
     });
+  });
+
+  it("R4: isolates single-item DB transaction failures without aborting sibling items and records PERSIST error in lastErrors", async () => {
+    const items = [
+      makePublicItem({ id: "iso-1" }),
+      makePublicItem({ id: "iso-2" }),
+      makePublicItem({ id: "iso-3" }),
+    ];
+    const prisma = createPrismaMock();
+    prisma.item.findMany
+      .mockResolvedValueOnce(items)
+      .mockResolvedValueOnce([{ priceCurrent: 3500 }]);
+    let txIndex = 0;
+    prisma.$transaction.mockImplementation(async (ops: Promise<unknown>[]) => {
+      txIndex += 1;
+      if (txIndex === 2) {
+        const err = new Error("Record to update not found.") as Error & {
+          code?: string;
+        };
+        err.code = "P2025";
+        throw err;
+      }
+      return Promise.all(ops);
+    });
+    const gateway = {
+      resourceStatus: vi.fn().mockResolvedValue({
+        configured: true,
+        available: true,
+        quotaState: "normal",
+      }),
+      executeJson: vi.fn(),
+    };
+    const productAi = {
+      execute: vi.fn().mockResolvedValue({
+        model: "deepseek-v4.1-flash",
+        data: {
+          items: [
+            makeEnrichment("iso-1"),
+            makeEnrichment("iso-2"),
+            makeEnrichment("iso-3"),
+          ],
+        },
+      }),
+    };
+    const service = new AiFillerService(
+      prisma as never,
+      gateway as never,
+      productAi as never,
+    );
+
+    const now = new Date("2026-12-30T07:00:00.000Z");
+    const result = await service.runFillerCycle({ kind: "backfill", now });
+    expect(result).toMatchObject({
+      executedKind: "backfill",
+      processed: 2,
+      failed: 1,
+      requests: 1,
+      splits: 0,
+    });
+    // Cooldown marker written for failed item iso-2
+    expect(prisma.itemClassification.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          itemId: "iso-2",
+          classifierType: FILLER_FAILURE_CLASSIFIER_TYPES.backfill,
+        }),
+      }),
+    );
+
+    const status = await service.fillerStatus(now);
+    expect(status.lastCycleAt).toBe(now.toISOString());
+    expect(status.lastBatchAt).toBe(now.toISOString());
+    expect(status.lastErrors.backfill).toHaveLength(1);
+    expect(status.lastErrors.backfill[0]).toMatchObject({
+      code: "PERSIST_P2025",
+      at: now.toISOString(),
+    });
+  });
+
+  it("R4: records stats per batch immediately (before cycle ends), caps lastErrors at 3 sanitized entries, and exposes market failure reasons", async () => {
+    vi.stubEnv("AI_FILLER_BACKFILL_BATCH_SIZE", "1");
+    vi.stubEnv("AI_FILLER_MAX_BATCHES_PER_CYCLE", "2");
+    vi.stubEnv("AI_FILLER_BATCH_CONCURRENCY", "1");
+    vi.stubEnv("AI_FILLER_MARKET_SEGMENTS_PER_CYCLE", "1");
+
+    const prisma = createPrismaMock();
+    prisma.item.findMany
+      .mockResolvedValueOnce([
+        makePublicItem({ id: "pb-1" }),
+        makePublicItem({ id: "pb-2" }),
+      ])
+      .mockResolvedValueOnce([{ priceCurrent: 3500 }]);
+
+    const gateway = {
+      resourceStatus: vi.fn().mockResolvedValue({
+        configured: true,
+        available: true,
+        quotaState: "normal",
+      }),
+      executeJson: vi.fn(),
+    };
+
+    let releaseSecondBatch!: () => void;
+    const secondBatchStarted = new Promise<void>((resolve) => {
+      releaseSecondBatch = resolve;
+    });
+    let resolveSecondBatchCall!: () => void;
+    const secondBatchGate = new Promise<void>((resolve) => {
+      resolveSecondBatchCall = resolve;
+    });
+
+    let callNo = 0;
+    const productAi = {
+      execute: vi.fn(async () => {
+        callNo += 1;
+        if (callNo === 1) {
+          return {
+            model: "deepseek-v4.1-flash",
+            data: { items: [makeEnrichment("pb-1")] },
+          };
+        }
+        releaseSecondBatch();
+        await secondBatchGate;
+        return {
+          model: "deepseek-v4.1-flash",
+          data: { items: [makeEnrichment("pb-2")] },
+        };
+      }),
+    };
+
+    const service = new AiFillerService(
+      prisma as never,
+      gateway as never,
+      productAi as never,
+    );
+
+    const now = new Date("2026-12-30T08:00:00.000Z");
+    const cyclePromise = service.runFillerCycle({ kind: "backfill", now });
+    await secondBatchStarted;
+
+    // Mid-cycle: batch #1 stats are ALREADY recorded in fillerStatus() before batch #2 completes!
+    const midStatus = await service.fillerStatus(now);
+    expect(midStatus.todayRunStatsByCategory.backfill).toEqual({
+      processed: 1,
+      failed: 0,
+      splits: 0,
+      requests: 1,
+      successRate: 1,
+    });
+    expect(midStatus.lastBatchAt).toBe(now.toISOString());
+    expect(midStatus.lastCycleAt).toBeNull();
+
+    resolveSecondBatchCall();
+    await cyclePromise;
+
+    const afterStatus = await service.fillerStatus(now);
+    expect(afterStatus.todayRunStatsByCategory.backfill).toEqual({
+      processed: 2,
+      failed: 0,
+      splits: 0,
+      requests: 2,
+      successRate: 1,
+    });
+    expect(afterStatus.lastCycleAt).toBe(now.toISOString());
+
+    // Now test market_content failure reasons capped at 3 and sanitized (no PII/secrets)
+    prisma.item.findMany.mockResolvedValue([
+      makePublicItem({ id: "mc-1", priceCurrent: 2000 }),
+      makePublicItem({ id: "mc-2", priceCurrent: 3000 }),
+      makePublicItem({ id: "mc-3", priceCurrent: 4000 }),
+    ]);
+    let failIdx = 0;
+    gateway.executeJson.mockImplementation(async () => {
+      failIdx += 1;
+      throw new ServiceUnavailableException({
+        code: "AI_GATEWAY_UNAVAILABLE",
+        attempts: [
+          {
+            provider: "megaseek",
+            model: "deepseek-v4.1-flash",
+            attempt: 1,
+            code: "TIMEOUT",
+            message: `fail#${failIdx} contact shop@example.com 090-1234-5678 Bearer sk-secret1234567890`,
+          },
+        ],
+      });
+    });
+
+    await service.runFillerCycle({ kind: "market_content", now });
+    const marketStatus = await service.fillerStatus(now);
+    expect(marketStatus.lastErrors.market_content).toHaveLength(3);
+    for (const err of marketStatus.lastErrors.market_content) {
+      expect(err.code).toBe("AI_GATEWAY_UNAVAILABLE:TIMEOUT");
+      expect(err.reason).not.toContain("shop@example.com");
+      expect(err.reason).not.toContain("090-1234-5678");
+      expect(err.reason).not.toContain("sk-secret1234567890");
+    }
+  });
+
+  it("R4: runs batches in parallel up to bgConc in normal mode, throttles to 1 in degraded mode, and strictly enforces maxBatches cap", async () => {
+    vi.stubEnv("AI_FILLER_BACKFILL_BATCH_SIZE", "2");
+    vi.stubEnv("AI_FILLER_MAX_BATCHES_PER_CYCLE", "2");
+    vi.stubEnv("AI_FILLER_BATCH_CONCURRENCY", "2");
+    vi.stubEnv("BACKGROUND_AI_MAX_CONCURRENCY", "2");
+
+    // 6 items across different sources & risk tiers -> packed & strictly capped at maxBatches=2
+    const items = [
+      makePublicItem({ id: "p1", source: { key: "mercari", displayName: "Mercari" } }),
+      makePublicItem({ id: "p2", source: { key: "yahoo_auctions", displayName: "Yahoo" } }),
+      makePublicItem({ id: "p3", source: { key: "rakuma", displayName: "Rakuma" } }),
+      makePublicItem({ id: "p4", source: { key: "surugaya", displayName: "Surugaya" } }),
+    ];
+    const prisma = createPrismaMock();
+    prisma.item.findMany
+      .mockResolvedValueOnce(items)
+      .mockResolvedValueOnce([{ priceCurrent: 3500 }]);
+
+    const gateway = {
+      resourceStatus: vi.fn().mockResolvedValue({
+        configured: true,
+        available: true,
+        quotaState: "normal",
+      }),
+      executeJson: vi.fn(),
+    };
+
+    let active = 0;
+    let peakActive = 0;
+    const productAi = {
+      execute: vi.fn(
+        async (_op: string, input: { messages: Array<{ content: string }> }) => {
+          active += 1;
+          peakActive = Math.max(peakActive, active);
+          await new Promise((resolve) => setTimeout(resolve, 25));
+          const parsed = JSON.parse(input.messages[1]!.content) as {
+            items: Array<{ itemId: string }>;
+          };
+          active -= 1;
+          return {
+            model: "deepseek-v4.1-flash",
+            data: {
+              items: parsed.items.map((x) => makeEnrichment(x.itemId)),
+            },
+          };
+        },
+      ),
+    };
+    const service = new AiFillerService(
+      prisma as never,
+      gateway as never,
+      productAi as never,
+    );
+
+    const normalRes = await service.runFillerCycle({
+      kind: "backfill",
+      now: new Date("2026-12-30T09:00:00.000Z"),
+    });
+    expect(normalRes).toMatchObject({ processed: 4, requests: 2 });
+    expect(peakActive).toBe(2);
+
+    // Degraded (80% quota): batchConcurrency is forced down to 1 even when env=2
+    vi.stubEnv("AI_SPRINT_DISABLED", "false");
+    vi.stubEnv("AI_SPRINT_SHADOW", "false");
+    prisma.item.findMany
+      .mockResolvedValueOnce(items)
+      .mockResolvedValueOnce([{ priceCurrent: 3500 }]);
+    gateway.resourceStatus.mockResolvedValue({
+      configured: true,
+      available: true,
+      quotaState: "degraded",
+      ledger: {
+        effectiveLimit: 100_000_000,
+        conservativeCommittedTokens: 82_000_000,
+        safeAvailableTokens: 17_000_000,
+        reconciliationDriftRatio: 0,
+      },
+    });
+    active = 0;
+    peakActive = 0;
+    // Pass late UTC hour (22:00 UTC, within 4h late borrow window) so K16 allows degraded sprint run
+    const degradedRes = await service.runFillerCycle({
+      kind: "backfill",
+      now: new Date("2026-12-30T22:00:00.000Z"),
+    });
+    expect(degradedRes).toMatchObject({ processed: 4, requests: 2 });
+    expect(peakActive).toBe(1);
+  });
+
+  it("R4: redacts embedded store contact PII from public listing text before prompt assembly", () => {
+    const cleaned = redactPublicListingText(
+      "仮面ライダー DXベルト 問い合わせ info@store.jp TEL 03-1234-5678 〒101-0021 東京都千代田区外神田1-2-3 LINE ID: shop_abc",
+    );
+    expect(cleaned).toContain("仮面ライダー DXベルト");
+    expect(cleaned).not.toContain("info@store.jp");
+    expect(cleaned).not.toContain("03-1234-5678");
+    expect(cleaned).not.toContain("101-0021");
+    expect(cleaned).not.toContain("shop_abc");
   });
 });

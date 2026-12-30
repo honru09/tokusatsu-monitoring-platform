@@ -1163,12 +1163,51 @@ describe("GatewayTokenBucket", () => {
 });
 
 describe("AI task timeout budgets", () => {
-  it("gives complete background translation more time without slowing public chat fallback", () => {
+  it("gives complete background translation and batch analysis tasks generous time without slowing public chat fallback", () => {
     delete process.env.AI_BACKGROUND_MODEL_TIMEOUT_MS;
     process.env.AI_MODEL_TIMEOUT_MS = "30000";
 
     expect(modelTimeoutForTask("translation")).toBe(45_000);
     expect(modelTimeoutForTask("classification")).toBe(45_000);
+    expect(modelTimeoutForTask("bulk_filter")).toBe(90_000);
+    expect(modelTimeoutForTask("cross_validation")).toBe(90_000);
+    expect(modelTimeoutForTask("market_analysis")).toBe(90_000);
     expect(modelTimeoutForTask("assistant_chat")).toBe(30_000);
+
+    process.env.AI_BACKGROUND_MODEL_TIMEOUT_MS = "110000";
+    expect(modelTimeoutForTask("classification")).toBe(110_000);
+    expect(modelTimeoutForTask("market_analysis")).toBe(110_000);
+    expect(modelTimeoutForTask("assistant_chat")).toBe(30_000);
+  });
+
+  it("R4: does not place the sole primary model into cooldown on per-request INVALID_JSON truncation", async () => {
+    configure(megaseekCase, "free");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        Response.json({
+          model: "deepseek-v4.1-flash",
+          choices: [{ message: { content: '{"items":[{"itemId":"1"' } }],
+          usage: { prompt_tokens: 100, completion_tokens: 50, total_tokens: 150 },
+        }),
+      ),
+    );
+    const { gateway, prisma } = service();
+
+    const err = await gateway
+      .executeJson(request("truncated-json-no-cooldown"))
+      .catch((value: unknown) => value);
+    const response = (
+      err as { getResponse(): { attempts?: Array<{ code: string; message?: string }> } }
+    ).getResponse();
+    expect(response.attempts?.[0]).toMatchObject({
+      code: "INVALID_JSON",
+    });
+    expect(response.attempts?.[0]?.message).toContain("TRUNCATED_JSON");
+
+    const modelUpdate = prisma.aiModelState.updateMany.mock.calls.find(
+      ([input]) => input.data?.lastErrorCode === "INVALID_JSON",
+    )?.[0];
+    expect(modelUpdate?.data.cooldownUntil).toBeUndefined();
   });
 });

@@ -794,91 +794,63 @@ export function batchItemEnrichmentSchema(expectedIds: readonly string[]) {
 
 export function batchDuplicateDetectionSchema(expectedGroupIds: readonly string[]) {
   const allowed = expectedIdSet(expectedGroupIds);
-  return strictSchema(
+  return recordResponseSchema(
     "internal.batch-duplicate-detection",
-    (record, issues) => {
-      const groups = required(
-        record,
-        "groups",
-        "groups",
-        issues,
-        arrayValue(
-          (entry, path, entryIssues) => {
-            const row = recordValue(entry, path, entryIssues);
-            if (!row) return undefined;
-            const groupId = required(
-              row,
-              "groupId",
-              `${path}.groupId`,
-              entryIssues,
-              textValue(200),
-            );
-            if (groupId && !allowed.has(groupId))
-              issue(entryIssues, `${path}.groupId`, "not_allowed");
-            return {
-              groupId,
-              sameProduct: required(
-                row,
-                "sameProduct",
-                `${path}.sameProduct`,
-                entryIssues,
-                booleanValue,
-              ),
-              confidence: required(
-                row,
-                "confidence",
-                `${path}.confidence`,
-                entryIssues,
-                numberValue(0, 1),
-              ),
-              canonicalTitleZh: required(
-                row,
-                "canonicalTitleZh",
-                `${path}.canonicalTitleZh`,
-                entryIssues,
-                textValue(500),
-              ),
-              canonicalItemId: required(
-                row,
-                "canonicalItemId",
-                `${path}.canonicalItemId`,
-                entryIssues,
-                nullable(textValue(200)),
-              ),
-              duplicateItemIds: required(
-                row,
-                "duplicateItemIds",
-                `${path}.duplicateItemIds`,
-                entryIssues,
-                arrayValue(textValue(200), { minimum: 0, maximum: 20, unique: true }),
-              ),
-              reasonZh: required(
-                row,
-                "reasonZh",
-                `${path}.reasonZh`,
-                entryIssues,
-                textValue(1_000),
-              ),
-            };
-          },
-          { minimum: allowed.size, maximum: allowed.size },
-        ),
-      );
-      if (Array.isArray(groups)) {
-        const ids = groups.map((entry) => entry.groupId);
-        if (new Set(ids).size !== ids.length)
-          issue(issues, "groups", "duplicate");
-        for (const id of allowed)
-          if (!ids.includes(id)) issue(issues, `groups[${id}]`, "missing");
+    1,
+    (value) => {
+      if (!value || typeof value !== "object" || Array.isArray(value)) {
+        return { success: false, issues: [{ path: "$", code: "type" }] };
       }
-      return { groups };
+      const record = value as Record<string, unknown>;
+      if (!Object.prototype.hasOwnProperty.call(record, "groups")) {
+        return {
+          success: false,
+          issues: [{ path: "groups", code: "required" }],
+        };
+      }
+      if (!Array.isArray(record.groups)) {
+        return {
+          success: false,
+          issues: [{ path: "groups", code: "type" }],
+        };
+      }
+      const seenGroupIds = new Set<string>();
+      const salvaged: Array<Record<string, unknown>> = [];
+      for (const entry of record.groups) {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry))
+          continue;
+        const row = entry as Record<string, unknown>;
+        const groupId = salvageOptionalText(row.groupId, 200);
+        if (!groupId || !allowed.has(groupId) || seenGroupIds.has(groupId))
+          continue;
+        if (typeof row.sameProduct !== "boolean") continue;
+        seenGroupIds.add(groupId);
+        salvaged.push({
+          groupId,
+          sameProduct: row.sameProduct,
+          confidence: salvageConfidence(row.confidence),
+          canonicalTitleZh:
+            salvageOptionalText(row.canonicalTitleZh, 500) ?? "",
+          canonicalItemId: salvageOptionalText(row.canonicalItemId, 200),
+          duplicateItemIds: salvageStringList(row.duplicateItemIds, 20, 200),
+          reasonZh: salvageOptionalText(row.reasonZh, 1_000) ?? "",
+        });
+      }
+      if (salvaged.length === 0) {
+        return {
+          success: false,
+          issues: [{ path: "groups", code: "empty_after_salvage" }],
+        };
+      }
+      return { success: true, value: { groups: salvaged } };
     },
   );
 }
 
 /**
  * Lenient salvage validator for market content briefs:
- * requires core `titleZh` and `summaryZh`, while salvaging `kind`, `segmentKey`,
+ * requires core `titleZh` (or `title`) and `summaryZh` (or `summary`), while
+ * salvaging optional wrapper objects (`brief`/`data`), `kind`, `segmentKey`,
  * `priceGuide`, highlight/risk/keyword arrays (deduplicated), and `confidence`.
  */
 export const MARKET_CONTENT_BRIEF_SCHEMA = recordResponseSchema(
@@ -888,11 +860,30 @@ export const MARKET_CONTENT_BRIEF_SCHEMA = recordResponseSchema(
     if (!value || typeof value !== "object" || Array.isArray(value)) {
       return { success: false, issues: [{ path: "$", code: "type" }] };
     }
-    const record = value as Record<string, unknown>;
+    const rawRecord = value as Record<string, unknown>;
+    const wrapped =
+      rawRecord.titleZh === undefined &&
+      rawRecord.summaryZh === undefined &&
+      rawRecord.brief &&
+      typeof rawRecord.brief === "object" &&
+      !Array.isArray(rawRecord.brief)
+        ? (rawRecord.brief as Record<string, unknown>)
+        : rawRecord.titleZh === undefined &&
+            rawRecord.summaryZh === undefined &&
+            rawRecord.data &&
+            typeof rawRecord.data === "object" &&
+            !Array.isArray(rawRecord.data)
+          ? (rawRecord.data as Record<string, unknown>)
+          : rawRecord;
+    const record = wrapped;
     const issues: ResponseSchemaIssue[] = [];
-    const titleZh = salvageOptionalText(record.titleZh, 400);
+    const titleZh =
+      salvageOptionalText(record.titleZh, 400) ??
+      salvageOptionalText(record.title, 400);
     if (!titleZh) issues.push({ path: "titleZh", code: "required" });
-    const summaryZh = salvageOptionalText(record.summaryZh, 3_000);
+    const summaryZh =
+      salvageOptionalText(record.summaryZh, 3_000) ??
+      salvageOptionalText(record.summary, 3_000);
     if (!summaryZh) issues.push({ path: "summaryZh", code: "required" });
     if (issues.length > 0) return { success: false, issues };
 

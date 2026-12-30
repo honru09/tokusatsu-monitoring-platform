@@ -13,6 +13,18 @@ describe("K06 Quality Contracts, Evidence Grounding & Conflict Detection", () =>
       ok: true,
       value: { a: 1 },
     });
+    expect(
+      extractSingleJsonObject('```json\n{"a": 1}\n```\n以上为分析结果'),
+    ).toEqual({
+      ok: true,
+      value: { a: 1 },
+    });
+    expect(
+      extractSingleJsonObject('```json\n{"a": 1}\n```\n{"b": 2}'),
+    ).toMatchObject({
+      ok: false,
+      code: "MULTIPLE_JSON_OBJECTS",
+    });
     expect(extractSingleJsonObject('```json\n{"a": 1')).toMatchObject({
       ok: false,
       code: "TRUNCATED_JSON",

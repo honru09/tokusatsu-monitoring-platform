@@ -63,7 +63,7 @@ describe("ai-filler worker processor", () => {
         headers: expect.objectContaining({
           "x-ai-internal-token": "secret-token",
         }),
-        body: JSON.stringify({ kind: "auto", maxBatches: 4 }),
+        body: JSON.stringify({ kind: "auto", maxBatches: 2 }),
       }),
     );
 

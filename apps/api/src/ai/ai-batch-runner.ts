@@ -54,6 +54,7 @@ const NON_SPLITTABLE_GATEWAY_CODES = new Set([
 
 const SPLITTABLE_ATTEMPT_CODES = new Set([
   "INVALID_JSON",
+  "TRUNCATED_JSON",
   "INVALID_PROVIDER_JSON",
   "OUTPUT_SCHEMA_INVALID",
   "EMPTY_RESPONSE",
@@ -77,6 +78,60 @@ export function extractGatewayErrorCode(error: unknown): string | undefined {
     if (typeof code === "string") return code;
   }
   return undefined;
+}
+
+export function extractGatewayErrorDetails(error: unknown): {
+  code: string;
+  reason: string;
+} {
+  const topCode = extractGatewayErrorCode(error);
+  if (error instanceof HttpException) {
+    const response = error.getResponse();
+    if (response && typeof response === "object") {
+      const record = response as {
+        code?: unknown;
+        message?: unknown;
+        attempts?: unknown;
+      };
+      const attempts = Array.isArray(record.attempts) ? record.attempts : [];
+      const lastAttempt =
+        attempts.length > 0 &&
+        attempts[attempts.length - 1] &&
+        typeof attempts[attempts.length - 1] === "object"
+          ? (attempts[attempts.length - 1] as {
+              code?: unknown;
+              message?: unknown;
+            })
+          : undefined;
+      const attemptCode =
+        typeof lastAttempt?.code === "string" ? lastAttempt.code : undefined;
+      const code =
+        topCode && attemptCode && attemptCode !== topCode
+          ? `${topCode}:${attemptCode}`
+          : (attemptCode ?? topCode ?? `HTTP_${error.getStatus()}`);
+      const attemptMessage =
+        typeof lastAttempt?.message === "string" && lastAttempt.message.trim()
+          ? lastAttempt.message.trim()
+          : undefined;
+      const topMessage =
+        typeof record.message === "string" && record.message.trim()
+          ? record.message.trim()
+          : error.message;
+      return {
+        code,
+        reason: (attemptMessage ?? topMessage ?? code).slice(0, 160),
+      };
+    }
+  }
+  if (error instanceof Error) {
+    const code = topCode ?? error.name ?? "ERROR";
+    return {
+      code,
+      reason: (error.message || code).slice(0, 160),
+    };
+  }
+  const text = String(error ?? "unknown_error").slice(0, 160);
+  return { code: topCode ?? "UNKNOWN_ERROR", reason: text };
 }
 
 export function isSplittableBatchError(error: unknown): boolean {

@@ -26,6 +26,7 @@ import { ProductAiService } from "./product-ai.service.js";
 import {
   executeSplittableBatch,
   extractGatewayErrorCode,
+  extractGatewayErrorDetails,
   packBatchesByBudget,
 } from "./ai-batch-runner.js";
 import {
@@ -147,6 +148,8 @@ export const FILLER_FAILURE_CLASSIFIER_TYPES = {
 } as const;
 
 export const DEFAULT_FILLER_FAILURE_COOLDOWN_MS = 6 * 60 * 60_000;
+export const DEFAULT_FILLER_CYCLE_TIME_BUDGET_MS = 180_000;
+const MAX_LAST_ERRORS_PER_CATEGORY = 3;
 
 const MARKET_HARD_STOP_CODES = new Set([
   "AI_GATEWAY_NOT_CONFIGURED",
@@ -165,6 +168,93 @@ const DEEP_ANALYSIS_DETAIL_PATHS = new Set([
   "ai.condition_summary",
 ]);
 
+/**
+ * Redacts embedded store contact PII (emails, phone numbers, postal addresses,
+ * social handles) from untrusted public marketplace listing text BEFORE building
+ * AI prompts so a single store footer cannot leak contact info or block a whole
+ * public batch at the K02 egress guard. Raw DB fields are never mutated.
+ */
+export function redactPublicListingText(
+  value: string | null | undefined,
+): string | null {
+  if (typeof value !== "string") return null;
+  const redacted = value
+    .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, "[已脱敏]")
+    .replace(
+      /(?:\b0[789]0[-\s]?\d{4}[-\s]?\d{4}\b|\b(?:\+81|0)\d{1,4}[-\s]\d{2,4}[-\s]\d{3,4}\b|\b1[3-9]\d[-\s]?\d{4}[-\s]?\d{4}\b)/g,
+      "[已脱敏]",
+    )
+    .replace(
+      /(?:〒\s*\d{3}[-－]\d{4}\s*[^\s,，。]{2,}|(?:東京都|大阪府|京都府|北海道|[^\s]{2,3}県)[^\s,，。]{2,12}\d{1,4}[-－丁目番地号]+\d{1,4}|(?:收货地址|发货地址|家庭住址|寄件地址)\s*[:：]\s*\S+)/gu,
+      "[已脱敏]",
+    )
+    .replace(
+      /(?:LINE\s*ID\s*[:：=]?\s*[A-Za-z0-9._-]{3,}|WeChat\s*[:：=]?\s*[A-Za-z0-9._-]{4,}|微信(?:号)?\s*[:：]\s*[A-Za-z0-9._-]{4,})/gi,
+      "[已脱敏]",
+    )
+    .trim();
+  return redacted || null;
+}
+
+function sanitizeFillerErrorReason(raw: string): string {
+  return (
+    redactPublicListingText(
+      raw
+        // eslint-disable-next-line no-control-regex
+        .replace(/[\u0000-\u001F\u007F]/g, " ")
+        .replace(/Bearer\s+[A-Za-z0-9._-]{8,}/gi, "Bearer [REDACTED]")
+        .replace(/\b(?:sk|ms)-[A-Za-z0-9_-]{8,}\b/gi, "[REDACTED]")
+        .replace(/https?:\/\/[^\s]+/gi, "[URL]")
+        .replace(/\s+/g, " ")
+        .trim(),
+    ) ?? "unknown_error"
+  ).slice(0, 160);
+}
+
+async function runWithConcurrency<T>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<void>,
+  shouldContinue?: () => boolean,
+): Promise<void> {
+  const limit = Math.max(1, Math.min(items.length, Math.floor(concurrency)));
+  if (limit <= 1) {
+    for (let i = 0; i < items.length; i += 1) {
+      if (shouldContinue && !shouldContinue()) break;
+      await worker(items[i]!, i);
+    }
+    return;
+  }
+  let cursor = 0;
+  let fatalError: unknown;
+  let hasFatal = false;
+  const runWorker = async () => {
+    while (!hasFatal) {
+      if (shouldContinue && !shouldContinue()) break;
+      const idx = cursor;
+      if (idx >= items.length) break;
+      cursor += 1;
+      try {
+        await worker(items[idx]!, idx);
+      } catch (error) {
+        if (!hasFatal) {
+          hasFatal = true;
+          fatalError = error;
+        }
+        break;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: limit }, () => runWorker()));
+  if (hasFatal) throw fatalError;
+}
+
+export type FillerErrorRecord = {
+  code: string;
+  at: string;
+  reason: string;
+};
+
 export type FillerConfig = {
   enabled: boolean;
   switches: Record<FillerWorkloadKind, boolean>;
@@ -174,6 +264,8 @@ export type FillerConfig = {
   marketSegmentsPerCycle: number;
   batchCharBudget: number;
   maxBatchesPerCycle: number;
+  batchConcurrency: number;
+  cycleTimeBudgetMs: number;
   failureCooldownMs: number;
   rotationWeights: Record<FillerWorkloadKind, number>;
 };
@@ -219,44 +311,58 @@ export function fillerConfigFromEnv(
     backfillBatchSize: envPositiveInt(
       env,
       "AI_FILLER_BACKFILL_BATCH_SIZE",
-      48,
+      24,
       1,
       80,
     ),
     deepAnalysisBatchSize: envPositiveInt(
       env,
       "AI_FILLER_DEEP_ANALYSIS_BATCH_SIZE",
-      52,
+      24,
       1,
       80,
     ),
     duplicateGroupBatchSize: envPositiveInt(
       env,
       "AI_FILLER_DUPLICATE_GROUP_BATCH_SIZE",
-      40,
+      20,
       1,
       60,
     ),
     marketSegmentsPerCycle: envPositiveInt(
       env,
       "AI_FILLER_MARKET_SEGMENTS_PER_CYCLE",
-      6,
+      2,
       1,
       16,
     ),
     batchCharBudget: envPositiveInt(
       env,
       "AI_FILLER_BATCH_CHAR_BUDGET",
-      150_000,
+      120_000,
       8_000,
       165_000,
     ),
     maxBatchesPerCycle: envPositiveInt(
       env,
       "AI_FILLER_MAX_BATCHES_PER_CYCLE",
-      4,
+      2,
       1,
       12,
+    ),
+    batchConcurrency: envPositiveInt(
+      env,
+      "AI_FILLER_BATCH_CONCURRENCY",
+      2,
+      1,
+      4,
+    ),
+    cycleTimeBudgetMs: envPositiveInt(
+      env,
+      "AI_FILLER_CYCLE_TIME_BUDGET_MS",
+      DEFAULT_FILLER_CYCLE_TIME_BUDGET_MS,
+      30_000,
+      240_000,
     ),
     failureCooldownMs: envPositiveInt(
       env,
@@ -699,6 +805,17 @@ export class AiFillerService {
     FillerWorkloadKind,
     FillerCategoryRunCounters
   > = createEmptyRunCounters();
+  private lastCycleAt: string | null = null;
+  private lastBatchAt: string | null = null;
+  private readonly lastErrorsByCategory: Record<
+    FillerWorkloadKind,
+    FillerErrorRecord[]
+  > = {
+    backfill: [],
+    deep_analysis: [],
+    duplicate_detection: [],
+    market_content: [],
+  };
   private readonly failedMarketTargetCooldowns = new Map<string, number>();
 
   constructor(
@@ -726,6 +843,31 @@ export class AiFillerService {
     target.failed += Math.max(0, delta.failed);
     target.splits += Math.max(0, delta.splits);
     target.requests += Math.max(0, delta.requests);
+    if (
+      delta.processed > 0 ||
+      delta.failed > 0 ||
+      delta.splits > 0 ||
+      delta.requests > 0
+    ) {
+      this.lastBatchAt = now.toISOString();
+    }
+  }
+
+  private recordCategoryError(
+    kind: FillerWorkloadKind,
+    code: string,
+    reason: string,
+    at: Date,
+  ) {
+    const list = this.lastErrorsByCategory[kind];
+    list.unshift({
+      code: (code || "UNKNOWN_ERROR").slice(0, 64),
+      at: at.toISOString(),
+      reason: sanitizeFillerErrorReason(reason),
+    });
+    if (list.length > MAX_LAST_ERRORS_PER_CATEGORY) {
+      list.length = MAX_LAST_ERRORS_PER_CATEGORY;
+    }
   }
 
   private buildTodayRunStats(now: Date) {
@@ -755,6 +897,14 @@ export class AiFillerService {
       todayRunStatsByCategory: byCategory,
       todayRunStatsSummary: toCategoryRunStats(totalCounters),
       todayRunStatsNote: "in_memory_utc_day_resets_on_restart" as const,
+      lastCycleAt: this.lastCycleAt,
+      lastBatchAt: this.lastBatchAt,
+      lastErrors: {
+        backfill: [...this.lastErrorsByCategory.backfill],
+        deep_analysis: [...this.lastErrorsByCategory.deep_analysis],
+        duplicate_detection: [...this.lastErrorsByCategory.duplicate_detection],
+        market_content: [...this.lastErrorsByCategory.market_content],
+      },
     };
   }
 
@@ -1182,6 +1332,20 @@ export class AiFillerService {
       1,
       Math.min(12, Math.floor(options.maxBatches ?? cfg.maxBatchesPerCycle)),
     );
+    const effectiveBatchConcurrency =
+      quotaState === "degraded"
+        ? 1
+        : Math.max(
+            1,
+            Math.min(cfg.batchConcurrency, opsSwitches.backgroundMaxConcurrency),
+          );
+    const cycleStartedMs = Date.now();
+    const cycleDeadlineMs = cycleStartedMs + cfg.cycleTimeBudgetMs;
+    const boundedShouldContinue = () =>
+      (options.shouldContinue ? options.shouldContinue() : true) &&
+      Date.now() < cycleDeadlineMs;
+    const useSyntheticNow = options.now !== undefined;
+    const currentNow = () => (useSyntheticNow ? effectiveNow : new Date());
 
     for (const kind of candidates) {
       if (!cfg.switches[kind]) continue;
@@ -1191,29 +1355,25 @@ export class AiFillerService {
           cfg,
           quotaState,
           maxBatches,
-          options.shouldContinue,
+          effectiveBatchConcurrency,
+          boundedShouldContinue,
           effectiveNow,
+          currentNow,
         );
-        if (
-          result.processed > 0 ||
-          result.failed > 0 ||
-          result.splits > 0 ||
-          result.requests > 0
-        ) {
-          this.recordCategoryRunStats(kind, result, effectiveNow);
-        }
         if (
           result.processed > 0 ||
           result.requests > 0 ||
           result.failed > 0 ||
           requestedKind !== "auto"
         ) {
+          const finishedNow = currentNow();
+          this.lastCycleAt = finishedNow.toISOString();
           if (
             result.processed > 0 ||
             result.requests > 0 ||
             result.failed > 0
           ) {
-            this.lastRunAtByKind[kind] = effectiveNow.getTime();
+            this.lastRunAtByKind[kind] = finishedNow.getTime();
           }
           return {
             ...result,
@@ -1223,6 +1383,10 @@ export class AiFillerService {
         }
       } catch (error) {
         const code = extractGatewayErrorCode(error);
+        const detail = extractGatewayErrorDetails(error);
+        const failedNow = currentNow();
+        this.recordCategoryError(kind, detail.code, detail.reason, failedNow);
+        this.lastCycleAt = failedNow.toISOString();
         if (code === "AI_BACKGROUND_QUOTA_STOPPED") {
           return {
             kind: requestedKind,
@@ -1243,6 +1407,7 @@ export class AiFillerService {
       }
     }
 
+    this.lastCycleAt = currentNow().toISOString();
     return {
       kind: requestedKind,
       skipped: "no_pending_filler_work",
@@ -1260,8 +1425,10 @@ export class AiFillerService {
     cfg: FillerConfig,
     quotaState: GatewayQuotaState,
     maxBatches: number,
+    batchConcurrency: number,
     shouldContinue?: () => boolean,
     now = new Date(),
+    currentNow: () => Date = () => now,
   ): Promise<FillerRunResult> {
     if (kind === "backfill") {
       return this.runBackfillOrDeepAnalysis(
@@ -1269,8 +1436,10 @@ export class AiFillerService {
         cfg,
         quotaState,
         maxBatches,
+        batchConcurrency,
         shouldContinue,
         now,
+        currentNow,
       );
     }
     if (kind === "deep_analysis") {
@@ -1279,8 +1448,10 @@ export class AiFillerService {
         cfg,
         quotaState,
         maxBatches,
+        batchConcurrency,
         shouldContinue,
         now,
+        currentNow,
       );
     }
     if (kind === "duplicate_detection") {
@@ -1288,11 +1459,20 @@ export class AiFillerService {
         cfg,
         quotaState,
         maxBatches,
+        batchConcurrency,
         shouldContinue,
         now,
+        currentNow,
       );
     }
-    return this.runMarketContent(cfg, quotaState, shouldContinue, now);
+    return this.runMarketContent(
+      cfg,
+      quotaState,
+      batchConcurrency,
+      shouldContinue,
+      now,
+      currentNow,
+    );
   }
 
   private async recordFailedAttemptMarker(
@@ -1364,8 +1544,10 @@ export class AiFillerService {
     cfg: FillerConfig,
     quotaState: GatewayQuotaState,
     maxBatches: number,
+    batchConcurrency: number,
     shouldContinue?: () => boolean,
     now = new Date(),
+    currentNow: () => Date = () => now,
   ): Promise<FillerRunResult> {
     const batchSize =
       mode === "backfill" ? cfg.backfillBatchSize : cfg.deepAnalysisBatchSize;
@@ -1452,7 +1634,7 @@ export class AiFillerService {
     const batcherCfg = unifiedBatcherConfigFromEnv();
     const promptPayloads = items.map((item) => {
       const prunedDescription = item.descriptionRaw
-        ? pruneDetailTextForBatch(item.descriptionRaw, 1_800)
+        ? pruneDetailTextForBatch(item.descriptionRaw, 1_400)
         : null;
       const structured = extractionCfg.enabled
         ? extractStructuredProductFacts({
@@ -1470,11 +1652,11 @@ export class AiFillerService {
         structured,
         payload: {
           itemId: item.id,
-          titleRaw: item.titleRaw,
-          descriptionRaw: prunedDescription?.text ?? null,
+          titleRaw: redactPublicListingText(item.titleRaw) ?? item.titleRaw,
+          descriptionRaw: redactPublicListingText(prunedDescription?.text),
           descriptionIncompleteRiskEvidence:
             prunedDescription?.incompleteRiskEvidence ?? false,
-          conditionRaw: item.conditionRaw?.slice(0, 300) ?? null,
+          conditionRaw: redactPublicListingText(item.conditionRaw?.slice(0, 300)),
           priceCurrentJpy: item.priceCurrent,
           shippingFeeJpy: item.shippingFee,
           priceTotalEstJpy: item.priceTotalEst,
@@ -1512,7 +1694,9 @@ export class AiFillerService {
         text: `${entry.item.titleRaw}\n${entry.prunedDescription?.text ?? ""}`,
         payload: entry,
         priorityHint: "background",
-        sourceKey: entry.item.source.key,
+        // Keep stock filler packed across marketplaces (each item payload still
+        // carries platform) instead of fragmenting into 20+ tiny per-source batches.
+        sourceKey: "stock",
       })),
       {
         task: "enrichment",
@@ -1522,28 +1706,94 @@ export class AiFillerService {
       },
     );
 
-    const batches =
-      batcherCfg.enabled && !batcherCfg.shadowMode
-        ? unifiedPlan.batches.map((planned) => ({
+    type PlannedFillerBatch = {
+      groupKey: string;
+      deadlineBucket: "immediate" | "fresh_micro" | "backlog";
+      language: "ja" | "zh" | "en" | "mixed";
+      lengthTier: "short" | "medium" | "long" | "ultra_long";
+      riskTier: "high" | "normal";
+      entries: typeof promptPayloads;
+    };
+
+    const rawBatches: PlannedFillerBatch[] = [];
+    if (batcherCfg.enabled && !batcherCfg.shadowMode) {
+      const highRiskEntries: typeof promptPayloads = [];
+      const normalEntries: typeof promptPayloads = [];
+      for (const planned of unifiedPlan.batches) {
+        const entries = planned.items.map((item) => item.payload);
+        if (planned.isolatedUltraLong) {
+          rawBatches.push({
             groupKey: planned.groupKey,
             deadlineBucket: planned.deadlineBucket,
             language: planned.language,
             lengthTier: planned.lengthTier,
             riskTier: planned.riskTier,
-            entries: planned.items.map((item) => item.payload),
-          }))
-        : packBatchesByBudget(
-            promptPayloads,
-            (entry) => JSON.stringify(entry.payload).length,
-            { maxItems: batchSize, maxChars: cfg.batchCharBudget },
-          ).map((entries) => ({
-            groupKey: "enrichment:legacy:mixed:medium:normal:any",
-            deadlineBucket: "backlog" as const,
-            language: "mixed" as const,
-            lengthTier: "medium" as const,
-            riskTier: "normal" as const,
             entries,
-          }));
+          });
+        } else if (planned.riskTier === "high") {
+          highRiskEntries.push(...entries);
+        } else {
+          normalEntries.push(...entries);
+        }
+      }
+      if (highRiskEntries.length > 0) {
+        for (const packed of packBatchesByBudget(
+          highRiskEntries,
+          (entry) => JSON.stringify(entry.payload).length,
+          {
+            maxItems: Math.min(batchSize, 12),
+            maxChars: cfg.batchCharBudget,
+          },
+        )) {
+          rawBatches.push({
+            groupKey: "enrichment:backlog:mixed:medium:high:stock",
+            deadlineBucket: "backlog",
+            language: "mixed",
+            lengthTier: "medium",
+            riskTier: "high",
+            entries: packed,
+          });
+        }
+      }
+      if (normalEntries.length > 0) {
+        for (const packed of packBatchesByBudget(
+          normalEntries,
+          (entry) => JSON.stringify(entry.payload).length,
+          {
+            maxItems: batchSize,
+            maxChars: cfg.batchCharBudget,
+          },
+        )) {
+          rawBatches.push({
+            groupKey: "enrichment:backlog:mixed:medium:normal:stock",
+            deadlineBucket: "backlog",
+            language: "mixed",
+            lengthTier: "medium",
+            riskTier: "normal",
+            entries: packed,
+          });
+        }
+      }
+    } else {
+      for (const entries of packBatchesByBudget(
+        promptPayloads,
+        (entry) => JSON.stringify(entry.payload).length,
+        { maxItems: batchSize, maxChars: cfg.batchCharBudget },
+      )) {
+        rawBatches.push({
+          groupKey: "enrichment:legacy:mixed:medium:normal:any",
+          deadlineBucket: "backlog",
+          language: "mixed",
+          lengthTier: "medium",
+          riskTier: "normal",
+          entries,
+        });
+      }
+    }
+
+    // Strictly cap batches executed per cycle so one filler HTTP cycle stays short
+    // and never explodes into 20+ sequential batches.
+    const batches = rawBatches.slice(0, maxBatches);
 
     const recorder = new BatchTelemetryRecorder();
     const persistedIds = new Set<string>();
@@ -1553,134 +1803,234 @@ export class AiFillerService {
     let requests = 0;
     let interrupted = false;
 
-    for (const batch of batches) {
-      if (shouldContinue && !shouldContinue()) {
-        interrupted = true;
-        break;
-      }
-      const startedAt = Date.now();
-      const droppedInBatch = new Map<string, string>();
-      const outcome = await executeSplittableBatch(
-        batch.entries,
-        async (slice) => {
-          const pendingSlice = slice.filter(
-            (entry) => !persistedIds.has(entry.item.id),
-          );
-          if (pendingSlice.length === 0) return [];
-          const expectedIds = pendingSlice.map((entry) => entry.item.id);
-          const operation =
-            mode === "backfill" ? "automatic_classification" : "procurement_filter";
-          const execution = await this.productAi.execute<{
-            items?: unknown;
-          }>(operation, {
-            responseSchema: batchItemEnrichmentSchema(expectedIds),
-            dataClass: "public_market",
-            costPolicy: "free_only",
-            priority: "background",
-            maxTokens: MEGASEEK_MAX_OUTPUT_TOKENS,
-            messages: [
-              {
-                role: "system",
-                content:
-                  '你是日本特摄中古商品批量翻译与深度采购分析引擎。一次请求内对输入的全部公开商品逐条完成：1) 完整中文翻译（titleZh/descriptionZh/conditionZh/shippingZh，保留数字、数量、角色、版本、缺件与瑕疵）；2) 规范化名称 normalizedTitle 与枚举分类（categoryIp/categoryToyType/manufacturer/conditionGrade/quantityEst）；3) 深度分析（sellingPointsZh 核心卖点、jianlouRationaleZh 捡漏评分理由、priceComparisonZh 严格依据输入 peerPriceStatsJpy 的同类比价结论、conditionSummaryZh 成色与风险简评）。严禁编造输入中不存在的价格、数量、运费或配件；peerPriceStatsJpy 为 null 或 count<3 时 priceComparisonZh 必须明确写“同类样本不足”。若 deterministicFacts 提示空箱/本体缺失/任选其一/ジャンク，绝不可写为完整品捡漏。必须覆盖全部 itemId 且顺序一致，只输出严格 JSON：{"items":[{"itemId":"...","titleZh":"...","descriptionZh":"...|null","conditionZh":"...|null","shippingZh":"...|null","normalizedTitle":"...|null","categoryIp":"...","categoryToyType":"...","manufacturer":"...","conditionGrade":"...","quantityEst":整数或null,"sellingPointsZh":"...","jianlouRationaleZh":"...","priceComparisonZh":"...","conditionSummaryZh":"...","confidence":0到1}]}。',
-              },
-              {
-                role: "user",
-                content: JSON.stringify({
-                  mode,
-                  items: pendingSlice.map((entry) => entry.payload),
-                }),
-              },
-            ],
-          });
+    const batchShouldContinue = () =>
+      !interrupted && (shouldContinue ? shouldContinue() : true);
 
-          const rawItems = Array.isArray(execution.data.items)
-            ? (execution.data.items as BatchEnrichmentEntry[])
-            : [];
-          const byId = new Map(
-            rawItems.map((entry) => [entry.itemId, entry]),
+    await runWithConcurrency(
+      batches,
+      batchConcurrency,
+      async (batch) => {
+        if (!batchShouldContinue()) {
+          interrupted = true;
+          return;
+        }
+        const startedAt = Date.now();
+        const droppedInBatch = new Map<string, string>();
+        let outcome:
+          | Awaited<ReturnType<typeof executeSplittableBatch<(typeof promptPayloads)[number], BatchEnrichmentEntry>>>
+          | undefined;
+        let batchHardInterrupted = false;
+        let batchErrorRequests = 0;
+
+        try {
+          outcome = await executeSplittableBatch(
+            batch.entries,
+            async (slice) => {
+              const pendingSlice = slice.filter(
+                (entry) => !persistedIds.has(entry.item.id),
+              );
+              if (pendingSlice.length === 0) return [];
+              const expectedIds = pendingSlice.map((entry) => entry.item.id);
+              const operation =
+                mode === "backfill"
+                  ? "automatic_classification"
+                  : "procurement_filter";
+              const execution = await this.productAi.execute<{
+                items?: unknown;
+              }>(operation, {
+                responseSchema: batchItemEnrichmentSchema(expectedIds),
+                dataClass: "public_market",
+                costPolicy: "free_only",
+                priority: "background",
+                maxTokens: MEGASEEK_MAX_OUTPUT_TOKENS,
+                messages: [
+                  {
+                    role: "system",
+                    content:
+                      '你是日本特摄中古商品批量翻译与深度采购分析引擎。一次请求内对输入的全部公开商品逐条完成：1) 简明中文翻译（titleZh 准确完整；descriptionZh 提炼关键事实/缺件/瑕疵<=180字；conditionZh/shippingZh 简短）；2) 规范化名称 normalizedTitle 与枚举分类（categoryIp/categoryToyType/manufacturer/conditionGrade/quantityEst）；3) 简明深度分析（sellingPointsZh/jianlouRationaleZh/priceComparisonZh/conditionSummaryZh 每项<=80字，严格依据输入 peerPriceStatsJpy，为 null 或 count<3 时明确写“同类样本不足”）。严禁编造输入中不存在的价格、数量、运费或配件；若 deterministicFacts 提示空箱/本体缺失/任选其一/ジャンク，绝不可写为完整品捡漏。必须覆盖全部 itemId 且顺序一致，只输出严格 JSON：{"items":[{"itemId":"...","titleZh":"...","descriptionZh":"...|null","conditionZh":"...|null","shippingZh":"...|null","normalizedTitle":"...|null","categoryIp":"...","categoryToyType":"...","manufacturer":"...","conditionGrade":"...","quantityEst":整数或null,"sellingPointsZh":"...","jianlouRationaleZh":"...","priceComparisonZh":"...","conditionSummaryZh":"...","confidence":0到1}]}。',
+                  },
+                  {
+                    role: "user",
+                    content: JSON.stringify({
+                      mode,
+                      items: pendingSlice.map((entry) => entry.payload),
+                    }),
+                  },
+                ],
+              });
+
+              const rawItems = Array.isArray(execution.data.items)
+                ? (execution.data.items as BatchEnrichmentEntry[])
+                : [];
+              const byId = new Map(
+                rawItems.map((entry) => [entry.itemId, entry]),
+              );
+              const persisted: BatchEnrichmentEntry[] = [];
+              for (const { item } of pendingSlice) {
+                if (persistedIds.has(item.id)) continue;
+                const enriched = byId.get(item.id);
+                if (!enriched) {
+                  droppedInBatch.set(item.id, "missing_or_dropped_by_salvage");
+                  continue;
+                }
+                // Isolate per-item DB persistence so one failing transaction
+                // never aborts sibling items in the same paid AI batch.
+                try {
+                  await this.persistItemEnrichment(
+                    item,
+                    enriched,
+                    execution.model,
+                    mode,
+                    now,
+                  );
+                  persistedIds.add(item.id);
+                  droppedInBatch.delete(item.id);
+                  persisted.push(enriched);
+                } catch (persistError) {
+                  const detail = extractGatewayErrorDetails(persistError);
+                  const persistCode = detail.code.startsWith("PERSIST_")
+                    ? detail.code
+                    : `PERSIST_${detail.code}`;
+                  droppedInBatch.set(
+                    item.id,
+                    `${persistCode}: ${detail.reason}`,
+                  );
+                  this.recordCategoryError(
+                    mode,
+                    persistCode,
+                    `persist item failed: ${detail.reason}`,
+                    currentNow(),
+                  );
+                  this.logger.warn(
+                    `Per-item persistence failed in ${mode} for item ${item.id} (${persistCode}): ${sanitizeFillerErrorReason(detail.reason)}`,
+                  );
+                }
+              }
+              return persisted;
+            },
+            {
+              minBatchSize: 1,
+              allowPartialResults: true,
+              shouldContinue: batchShouldContinue,
+              onSplit: (slice, splitError) => {
+                const detail = extractGatewayErrorDetails(splitError);
+                this.recordCategoryError(
+                  mode,
+                  detail.code,
+                  `split(${slice.length}): ${detail.reason}`,
+                  currentNow(),
+                );
+                this.logger.warn(
+                  `Splitting ${mode} batch of ${slice.length} items after ${detail.code}: ${sanitizeFillerErrorReason(detail.reason)}`,
+                );
+              },
+            },
           );
-          const persisted: BatchEnrichmentEntry[] = [];
-          for (const { item } of pendingSlice) {
-            if (persistedIds.has(item.id)) continue;
-            const enriched = byId.get(item.id);
-            if (!enriched) {
-              droppedInBatch.set(item.id, "missing_or_dropped_by_salvage");
-              continue;
+        } catch (batchError) {
+          const code = extractGatewayErrorCode(batchError);
+          if (code === "AI_BACKGROUND_QUOTA_STOPPED") {
+            throw batchError;
+          }
+          const detail = extractGatewayErrorDetails(batchError);
+          this.recordCategoryError(
+            mode,
+            detail.code,
+            detail.reason,
+            currentNow(),
+          );
+          this.logger.warn(
+            `${mode} batch interrupted by ${detail.code}: ${sanitizeFillerErrorReason(detail.reason)}`,
+          );
+          batchHardInterrupted = true;
+          interrupted = true;
+          batchErrorRequests = 1;
+        }
+
+        if (outcome) {
+          for (const failedEntry of outcome.failedItems) {
+            const failedItemId = failedEntry.item.item.id;
+            const detail = extractGatewayErrorDetails(failedEntry.error);
+            if (!persistedIds.has(failedItemId)) {
+              droppedInBatch.set(
+                failedItemId,
+                `${detail.code}: ${detail.reason}`,
+              );
             }
-            await this.persistItemEnrichment(
-              item,
-              enriched,
-              execution.model,
+          }
+          if (outcome.failedItems.length > 0) {
+            const sampleErr = extractGatewayErrorDetails(
+              outcome.failedItems[0]!.error,
+            );
+            this.recordCategoryError(
               mode,
+              sampleErr.code,
+              `leaf_failed(${outcome.failedItems.length}): ${sampleErr.reason}`,
+              currentNow(),
+            );
+          }
+          for (const [failedItemId, reason] of droppedInBatch.entries()) {
+            if (persistedIds.has(failedItemId)) continue;
+            await this.recordFailedAttemptMarker(
+              failedItemId,
+              failureClassifierType,
+              reason,
               now,
             );
-            persistedIds.add(item.id);
-            droppedInBatch.delete(item.id);
-            persisted.push(enriched);
           }
-          return persisted;
-        },
-        {
-          minBatchSize: 1,
-          allowPartialResults: true,
-          shouldContinue,
-          onSplit: (slice) =>
-            this.logger.warn(
-              `Splitting ${mode} batch of ${slice.length} items after parse/schema error`,
-            ),
-        },
-      );
+        }
 
-      for (const failedEntry of outcome.failedItems) {
-        const failedItemId = failedEntry.item.item.id;
-        if (!persistedIds.has(failedItemId)) {
-          droppedInBatch.set(
-            failedItemId,
-            failedEntry.error instanceof Error
-              ? failedEntry.error.message
-              : String(failedEntry.error),
+        const batchProcessed = outcome?.results.length ?? 0;
+        const batchFailedCount = droppedInBatch.size;
+        const batchSplits = outcome?.splits ?? 0;
+        const batchRequests = (outcome?.requests ?? 0) + batchErrorRequests;
+        processed += batchProcessed;
+        failed += batchFailedCount;
+        splits += batchSplits;
+        requests += batchRequests;
+
+        // Record per-batch stats immediately (never wait until cycle end).
+        if (
+          batchProcessed > 0 ||
+          batchFailedCount > 0 ||
+          batchSplits > 0 ||
+          batchRequests > 0
+        ) {
+          this.recordCategoryRunStats(
+            mode,
+            {
+              processed: batchProcessed,
+              failed: batchFailedCount,
+              splits: batchSplits,
+              requests: batchRequests,
+            },
+            currentNow(),
           );
         }
-      }
-      for (const [failedItemId, reason] of droppedInBatch.entries()) {
-        if (persistedIds.has(failedItemId)) continue;
-        await this.recordFailedAttemptMarker(
-          failedItemId,
-          failureClassifierType,
-          reason,
-          now,
-        );
-      }
 
-      const batchFailedCount = droppedInBatch.size;
-      processed += outcome.results.length;
-      failed += batchFailedCount;
-      splits += outcome.splits;
-      requests += outcome.requests;
-      recorder.record({
-        groupKey: batch.groupKey,
-        task: "enrichment",
-        deadlineBucket: batch.deadlineBucket,
-        language: batch.language,
-        lengthTier: batch.lengthTier,
-        riskTier: batch.riskTier,
-        plannedItems: batch.entries.length,
-        sentItems: batch.entries.length,
-        passedItems: outcome.results.length,
-        failedItems: batchFailedCount,
-        retriedBadItems: 0,
-        cacheHits: 0,
-        truncatedItems: batch.entries.filter(
-          (entry) => entry.prunedDescription?.truncated,
-        ).length,
-        durationMs: Date.now() - startedAt,
-      });
-      if (outcome.interrupted) {
-        interrupted = true;
-        break;
-      }
-    }
+        recorder.record({
+          groupKey: batch.groupKey,
+          task: "enrichment",
+          deadlineBucket: batch.deadlineBucket,
+          language: batch.language,
+          lengthTier: batch.lengthTier,
+          riskTier: batch.riskTier,
+          plannedItems: batch.entries.length,
+          sentItems: batch.entries.length,
+          passedItems: batchProcessed,
+          failedItems: batchFailedCount,
+          retriedBadItems: 0,
+          cacheHits: 0,
+          truncatedItems: batch.entries.filter(
+            (entry) => entry.prunedDescription?.truncated,
+          ).length,
+          durationMs: Date.now() - startedAt,
+        });
+        if (outcome?.interrupted || batchHardInterrupted) {
+          interrupted = true;
+        }
+      },
+      batchShouldContinue,
+    );
 
     return {
       kind: mode,
@@ -1906,8 +2256,10 @@ export class AiFillerService {
     cfg: FillerConfig,
     quotaState: GatewayQuotaState,
     maxBatches: number,
+    batchConcurrency: number,
     shouldContinue?: () => boolean,
     now = new Date(),
+    currentNow: () => Date = () => now,
   ): Promise<FillerRunResult> {
     const cooldownCutoff = new Date(now.getTime() - cfg.failureCooldownMs);
     const candidates = (await this.prisma.item.findMany({
@@ -1964,8 +2316,10 @@ export class AiFillerService {
       cfg.duplicateGroupBatchSize * maxBatches,
     );
 
+    let singletonsMarked = 0;
+    let singletonsFailed = 0;
     if (singletons.length > 0) {
-      await Promise.all(
+      const settled = await Promise.allSettled(
         singletons.map((item) =>
           this.prisma.itemClassification.create({
             data: {
@@ -1982,18 +2336,44 @@ export class AiFillerService {
           }),
         ),
       );
+      for (const outcome of settled) {
+        if (outcome.status === "fulfilled") {
+          singletonsMarked += 1;
+        } else {
+          singletonsFailed += 1;
+          const detail = extractGatewayErrorDetails(outcome.reason);
+          this.recordCategoryError(
+            "duplicate_detection",
+            `PERSIST_${detail.code}`,
+            `singleton persist failed: ${detail.reason}`,
+            currentNow(),
+          );
+        }
+      }
+      if (singletonsMarked > 0 || singletonsFailed > 0) {
+        this.recordCategoryRunStats(
+          "duplicate_detection",
+          {
+            processed: singletonsMarked,
+            failed: singletonsFailed,
+            splits: 0,
+            requests: 0,
+          },
+          currentNow(),
+        );
+      }
     }
 
     if (selectedGroups.length === 0) {
       return {
         kind: "duplicate_detection",
         quotaState,
-        processed: singletons.length,
-        failed: 0,
+        processed: singletonsMarked,
+        failed: singletonsFailed,
         splits: 0,
         requests: 0,
         interrupted: false,
-        details: { singletonsMarked: singletons.length, groupsEvaluated: 0 },
+        details: { singletonsMarked, groupsEvaluated: 0 },
       };
     }
 
@@ -2009,195 +2389,319 @@ export class AiFillerService {
         maxItems: cfg.duplicateGroupBatchSize,
         maxChars: cfg.batchCharBudget,
       },
-    );
+    ).slice(0, maxBatches);
 
-    let processedItems = singletons.length;
+    let processedItems = singletonsMarked;
     let duplicatesFlagged = 0;
-    let failed = 0;
+    let failed = singletonsFailed;
     let splits = 0;
     let requests = 0;
     let interrupted = false;
 
     const persistedGroupIds = new Set<string>();
-    for (const batch of groupBatches) {
-      if (shouldContinue && !shouldContinue()) {
-        interrupted = true;
-        break;
-      }
-      const outcome = await executeSplittableBatch(
-        batch,
-        async (slice) => {
-          const pendingGroups = slice.filter(
-            (group) => !persistedGroupIds.has(group.groupId),
-          );
-          if (pendingGroups.length === 0) return [];
-          const expectedGroupIds = pendingGroups.map((group) => group.groupId);
-          type DuplicateVerdict = {
-            groupId: string;
-            sameProduct: boolean;
-            confidence: number;
-            canonicalTitleZh: string;
-            canonicalItemId: string | null;
-            duplicateItemIds: string[];
-            reasonZh: string;
-          };
-          const execution = await this.gateway.executeJson<{
-            groups?: unknown;
-          }>({
-            task: "cross_validation",
-            dataClass: "public_market",
-            costPolicy: "free_only",
-            priority: "background",
-            maxTokens: MEGASEEK_MAX_OUTPUT_TOKENS,
-            responseSchema: batchDuplicateDetectionSchema(expectedGroupIds),
-            messages: [
-              {
-                role: "system",
-                content:
-                  '你是日本特摄中古商品同款归并审核员。输入是若干组标题相似的公开在售商品。逐组判断组内商品是否属于同一款具体商品（版本/系列/型号/单品vs打包一致），给出规范中文名 canonicalTitleZh、代表商品 canonicalItemId 与应归并的 duplicateItemIds（仅限输入中的 id，不含 canonicalItemId），以及中文判断理由 reasonZh。若仅是同IP不同型号/不同打包数量，sameProduct 必须为 false。只输出严格 JSON：{"groups":[{"groupId":"...","sameProduct":true或false,"confidence":0到1,"canonicalTitleZh":"...","canonicalItemId":"...|null","duplicateItemIds":["..."],"reasonZh":"..."}]}。',
+    const dupShouldContinue = () =>
+      !interrupted && (shouldContinue ? shouldContinue() : true);
+
+    await runWithConcurrency(
+      groupBatches,
+      batchConcurrency,
+      async (batch) => {
+        if (!dupShouldContinue()) {
+          interrupted = true;
+          return;
+        }
+        let batchProcessedItems = 0;
+        let batchFailedGroups = 0;
+        let batchErrorRequests = 0;
+        let batchHardInterrupted = false;
+        let outcome:
+          | Awaited<ReturnType<typeof executeSplittableBatch<DuplicateCandidateGroup, Record<string, unknown>>>>
+          | undefined;
+
+        try {
+          outcome = await executeSplittableBatch(
+            batch,
+            async (slice) => {
+              const pendingGroups = slice.filter(
+                (group) => !persistedGroupIds.has(group.groupId),
+              );
+              if (pendingGroups.length === 0) return [];
+              const expectedGroupIds = pendingGroups.map(
+                (group) => group.groupId,
+              );
+              type DuplicateVerdict = {
+                groupId: string;
+                sameProduct: boolean;
+                confidence: number;
+                canonicalTitleZh: string;
+                canonicalItemId: string | null;
+                duplicateItemIds: string[];
+                reasonZh: string;
+              };
+              const execution = await this.gateway.executeJson<{
+                groups?: unknown;
+              }>({
+                task: "cross_validation",
+                dataClass: "public_market",
+                costPolicy: "free_only",
+                priority: "background",
+                maxTokens: MEGASEEK_MAX_OUTPUT_TOKENS,
+                responseSchema: batchDuplicateDetectionSchema(expectedGroupIds),
+                messages: [
+                  {
+                    role: "system",
+                    content:
+                      '你是日本特摄中古商品同款归并审核员。输入是若干组标题相似的公开在售商品。逐组判断组内商品是否属于同一款具体商品（版本/系列/型号/单品vs打包一致），给出规范中文名 canonicalTitleZh、代表商品 canonicalItemId 与应归并的 duplicateItemIds（仅限输入中的 id，不含 canonicalItemId），以及简短中文判断理由 reasonZh（<=80字）。若仅是同IP不同型号/不同打包数量，sameProduct 必须为 false。只输出严格 JSON：{"groups":[{"groupId":"...","sameProduct":true或false,"confidence":0到1,"canonicalTitleZh":"...","canonicalItemId":"...|null","duplicateItemIds":["..."],"reasonZh":"..."}]}。',
+                  },
+                  {
+                    role: "user",
+                    content: JSON.stringify({
+                      groups: pendingGroups.map((group) => ({
+                        groupId: group.groupId,
+                        titleSimilarity: group.maxSimilarity,
+                        items: group.items.map((item) => ({
+                          id: item.id,
+                          titleRaw:
+                            redactPublicListingText(item.titleRaw) ??
+                            item.titleRaw,
+                          titleZh: item.titleZh,
+                          priceCurrentJpy: item.priceCurrent,
+                          shippingFeeJpy: item.shippingFee,
+                          conditionGrade: item.conditionGrade,
+                          platform: item.source.displayName,
+                          descriptionSnippet: redactPublicListingText(
+                            item.descriptionRaw?.slice(0, 400),
+                          ),
+                        })),
+                      })),
+                    }),
+                  },
+                ],
+              });
+
+              const parsedGroups = Array.isArray(execution.data.groups)
+                ? (execution.data.groups as DuplicateVerdict[])
+                : [];
+              const byGroupId = new Map(
+                parsedGroups.map((entry) => [entry.groupId, entry]),
+              );
+              const persisted: DuplicateVerdict[] = [];
+              for (const group of pendingGroups) {
+                if (persistedGroupIds.has(group.groupId)) continue;
+                const verdict = byGroupId.get(group.groupId);
+                if (!verdict) {
+                  batchFailedGroups += 1;
+                  for (const member of group.items) {
+                    await this.recordFailedAttemptMarker(
+                      member.id,
+                      FILLER_FAILURE_CLASSIFIER_TYPES.duplicate_detection,
+                      "missing_or_dropped_by_salvage",
+                      now,
+                    );
+                  }
+                  continue;
+                }
+                const validIds = new Set(group.items.map((item) => item.id));
+                const canonicalId =
+                  verdict.canonicalItemId &&
+                  validIds.has(verdict.canonicalItemId)
+                    ? verdict.canonicalItemId
+                    : group.items[0]!.id;
+                const dupIds = verdict.duplicateItemIds.filter(
+                  (id) => validIds.has(id) && id !== canonicalId,
+                );
+                const isConfirmedDuplicate =
+                  verdict.sameProduct &&
+                  verdict.confidence >= 0.8 &&
+                  dupIds.length > 0;
+
+                // Isolate per-group DB writes so one failing group never kills sibling groups.
+                try {
+                  for (const member of group.items) {
+                    await this.prisma.itemClassification.create({
+                      data: {
+                        itemId: member.id,
+                        classifierType:
+                          FILLER_CLASSIFIER_TYPES.duplicate_detection,
+                        modelVersion: execution.model,
+                        result: {
+                          groupId: group.groupId,
+                          sameProduct: verdict.sameProduct,
+                          canonicalItemId: canonicalId,
+                          canonicalTitleZh: verdict.canonicalTitleZh,
+                          duplicateItemIds: dupIds,
+                          reasonZh: verdict.reasonZh,
+                        } as Prisma.InputJsonValue,
+                        confidence: verdict.confidence,
+                        conflict: false,
+                      },
+                    });
+                  }
+
+                  if (isConfirmedDuplicate) {
+                    await this.prisma.item.updateMany({
+                      where: { id: { in: dupIds } },
+                      data: { suspectedDuplicate: true },
+                    });
+                    await this.prisma.reviewQueue.upsert({
+                      where: {
+                        itemId_status: {
+                          itemId: canonicalId,
+                          status: "pending",
+                        },
+                      },
+                      update: {
+                        reasons: ["ai:同款归并建议"],
+                        fieldConfidences: {
+                          duplicateMerge: verdict.confidence,
+                        } as Prisma.InputJsonValue,
+                        suggestedChanges: {
+                          duplicateMerge: {
+                            groupId: group.groupId,
+                            canonicalItemId: canonicalId,
+                            canonicalTitleZh: verdict.canonicalTitleZh,
+                            duplicateItemIds: dupIds,
+                            confidence: verdict.confidence,
+                            reasonZh: verdict.reasonZh,
+                          },
+                        } as Prisma.InputJsonValue,
+                      },
+                      create: {
+                        itemId: canonicalId,
+                        status: "pending",
+                        reasons: ["ai:同款归并建议"],
+                        fieldConfidences: {
+                          duplicateMerge: verdict.confidence,
+                        } as Prisma.InputJsonValue,
+                        suggestedChanges: {
+                          duplicateMerge: {
+                            groupId: group.groupId,
+                            canonicalItemId: canonicalId,
+                            canonicalTitleZh: verdict.canonicalTitleZh,
+                            duplicateItemIds: dupIds,
+                            confidence: verdict.confidence,
+                            reasonZh: verdict.reasonZh,
+                          },
+                        } as Prisma.InputJsonValue,
+                      },
+                    });
+                    duplicatesFlagged += dupIds.length;
+                  }
+                  persistedGroupIds.add(group.groupId);
+                  batchProcessedItems += group.items.length;
+                  persisted.push(verdict);
+                } catch (persistError) {
+                  batchFailedGroups += 1;
+                  const detail = extractGatewayErrorDetails(persistError);
+                  const persistCode = detail.code.startsWith("PERSIST_")
+                    ? detail.code
+                    : `PERSIST_${detail.code}`;
+                  this.recordCategoryError(
+                    "duplicate_detection",
+                    persistCode,
+                    `group ${group.groupId}: ${detail.reason}`,
+                    currentNow(),
+                  );
+                  for (const member of group.items) {
+                    await this.recordFailedAttemptMarker(
+                      member.id,
+                      FILLER_FAILURE_CLASSIFIER_TYPES.duplicate_detection,
+                      `${persistCode}: ${detail.reason}`,
+                      now,
+                    );
+                  }
+                }
+              }
+              return persisted;
+            },
+            {
+              minBatchSize: 1,
+              allowPartialResults: true,
+              shouldContinue: dupShouldContinue,
+              onSplit: (slice, splitError) => {
+                const detail = extractGatewayErrorDetails(splitError);
+                this.recordCategoryError(
+                  "duplicate_detection",
+                  detail.code,
+                  `split(${slice.length}): ${detail.reason}`,
+                  currentNow(),
+                );
               },
-              {
-                role: "user",
-                content: JSON.stringify({
-                  groups: pendingGroups.map((group) => ({
-                    groupId: group.groupId,
-                    titleSimilarity: group.maxSimilarity,
-                    items: group.items.map((item) => ({
-                      id: item.id,
-                      titleRaw: item.titleRaw,
-                      titleZh: item.titleZh,
-                      priceCurrentJpy: item.priceCurrent,
-                      shippingFeeJpy: item.shippingFee,
-                      conditionGrade: item.conditionGrade,
-                      platform: item.source.displayName,
-                      descriptionSnippet:
-                        item.descriptionRaw?.slice(0, 400) ?? null,
-                    })),
-                  })),
-                }),
-              },
-            ],
-          });
-
-          const parsedGroups = Array.isArray(execution.data.groups)
-            ? (execution.data.groups as DuplicateVerdict[])
-            : [];
-          const byGroupId = new Map(
-            parsedGroups.map((entry) => [entry.groupId, entry]),
+            },
           );
-          for (const group of pendingGroups) {
-            if (persistedGroupIds.has(group.groupId)) continue;
-            const verdict = byGroupId.get(group.groupId);
-            if (!verdict) continue;
-            const validIds = new Set(group.items.map((item) => item.id));
-            const canonicalId =
-              verdict.canonicalItemId && validIds.has(verdict.canonicalItemId)
-                ? verdict.canonicalItemId
-                : group.items[0]!.id;
-            const dupIds = verdict.duplicateItemIds.filter(
-              (id) => validIds.has(id) && id !== canonicalId,
-            );
-            const isConfirmedDuplicate =
-              verdict.sameProduct &&
-              verdict.confidence >= 0.8 &&
-              dupIds.length > 0;
-
-            for (const member of group.items) {
-              await this.prisma.itemClassification.create({
-                data: {
-                  itemId: member.id,
-                  classifierType: FILLER_CLASSIFIER_TYPES.duplicate_detection,
-                  modelVersion: execution.model,
-                  result: {
-                    groupId: group.groupId,
-                    sameProduct: verdict.sameProduct,
-                    canonicalItemId: canonicalId,
-                    canonicalTitleZh: verdict.canonicalTitleZh,
-                    duplicateItemIds: dupIds,
-                    reasonZh: verdict.reasonZh,
-                  } as Prisma.InputJsonValue,
-                  confidence: verdict.confidence,
-                  conflict: false,
-                },
-              });
-            }
-
-            if (isConfirmedDuplicate) {
-              await this.prisma.item.updateMany({
-                where: { id: { in: dupIds } },
-                data: { suspectedDuplicate: true },
-              });
-              await this.prisma.reviewQueue.upsert({
-                where: {
-                  itemId_status: { itemId: canonicalId, status: "pending" },
-                },
-                update: {
-                  reasons: ["ai:同款归并建议"],
-                  fieldConfidences: {
-                    duplicateMerge: verdict.confidence,
-                  } as Prisma.InputJsonValue,
-                  suggestedChanges: {
-                    duplicateMerge: {
-                      groupId: group.groupId,
-                      canonicalItemId: canonicalId,
-                      canonicalTitleZh: verdict.canonicalTitleZh,
-                      duplicateItemIds: dupIds,
-                      confidence: verdict.confidence,
-                      reasonZh: verdict.reasonZh,
-                    },
-                  } as Prisma.InputJsonValue,
-                },
-                create: {
-                  itemId: canonicalId,
-                  status: "pending",
-                  reasons: ["ai:同款归并建议"],
-                  fieldConfidences: {
-                    duplicateMerge: verdict.confidence,
-                  } as Prisma.InputJsonValue,
-                  suggestedChanges: {
-                    duplicateMerge: {
-                      groupId: group.groupId,
-                      canonicalItemId: canonicalId,
-                      canonicalTitleZh: verdict.canonicalTitleZh,
-                      duplicateItemIds: dupIds,
-                      confidence: verdict.confidence,
-                      reasonZh: verdict.reasonZh,
-                    },
-                  } as Prisma.InputJsonValue,
-                },
-              });
-              duplicatesFlagged += dupIds.length;
-            }
-            persistedGroupIds.add(group.groupId);
-            processedItems += group.items.length;
+        } catch (batchError) {
+          const code = extractGatewayErrorCode(batchError);
+          if (code === "AI_BACKGROUND_QUOTA_STOPPED") {
+            throw batchError;
           }
-          return parsedGroups;
-        },
-        { minBatchSize: 1, allowPartialResults: true, shouldContinue },
-      );
+          const detail = extractGatewayErrorDetails(batchError);
+          this.recordCategoryError(
+            "duplicate_detection",
+            detail.code,
+            detail.reason,
+            currentNow(),
+          );
+          batchHardInterrupted = true;
+          interrupted = true;
+          batchErrorRequests = 1;
+        }
 
-      for (const failedGroup of outcome.failedItems) {
-        const reason =
-          failedGroup.error instanceof Error
-            ? failedGroup.error.message
-            : String(failedGroup.error);
-        for (const member of failedGroup.item.items) {
-          await this.recordFailedAttemptMarker(
-            member.id,
-            FILLER_FAILURE_CLASSIFIER_TYPES.duplicate_detection,
-            reason,
-            now,
+        if (outcome) {
+          for (const failedGroup of outcome.failedItems) {
+            const detail = extractGatewayErrorDetails(failedGroup.error);
+            for (const member of failedGroup.item.items) {
+              await this.recordFailedAttemptMarker(
+                member.id,
+                FILLER_FAILURE_CLASSIFIER_TYPES.duplicate_detection,
+                `${detail.code}: ${detail.reason}`,
+                now,
+              );
+            }
+          }
+          if (outcome.failedItems.length > 0) {
+            const sampleErr = extractGatewayErrorDetails(
+              outcome.failedItems[0]!.error,
+            );
+            this.recordCategoryError(
+              "duplicate_detection",
+              sampleErr.code,
+              `leaf_failed(${outcome.failedItems.length}): ${sampleErr.reason}`,
+              currentNow(),
+            );
+          }
+          batchFailedGroups += outcome.failedItems.length;
+        }
+
+        const batchSplits = outcome?.splits ?? 0;
+        const batchRequests = (outcome?.requests ?? 0) + batchErrorRequests;
+        processedItems += batchProcessedItems;
+        failed += batchFailedGroups;
+        splits += batchSplits;
+        requests += batchRequests;
+
+        if (
+          batchProcessedItems > 0 ||
+          batchFailedGroups > 0 ||
+          batchSplits > 0 ||
+          batchRequests > 0
+        ) {
+          this.recordCategoryRunStats(
+            "duplicate_detection",
+            {
+              processed: batchProcessedItems,
+              failed: batchFailedGroups,
+              splits: batchSplits,
+              requests: batchRequests,
+            },
+            currentNow(),
           );
         }
-      }
-      failed += outcome.failedItems.length;
-      splits += outcome.splits;
-      requests += outcome.requests;
-      if (outcome.interrupted) {
-        interrupted = true;
-        break;
-      }
-    }
+        if (outcome?.interrupted || batchHardInterrupted) {
+          interrupted = true;
+        }
+      },
+      dupShouldContinue,
+    );
 
     return {
       kind: "duplicate_detection",
@@ -2208,7 +2712,7 @@ export class AiFillerService {
       requests,
       interrupted,
       details: {
-        singletonsMarked: singletons.length,
+        singletonsMarked,
         groupsEvaluated: selectedGroups.length,
         duplicatesFlagged,
       },
@@ -2218,8 +2722,10 @@ export class AiFillerService {
   private async runMarketContent(
     cfg: FillerConfig,
     quotaState: GatewayQuotaState,
+    batchConcurrency: number,
     shouldContinue?: () => boolean,
     now = new Date(),
+    currentNow: () => Date = () => now,
   ): Promise<FillerRunResult> {
     const nowMs = now.getTime();
     for (const [key, until] of this.failedMarketTargetCooldowns.entries()) {
@@ -2228,13 +2734,14 @@ export class AiFillerService {
 
     const dayStart = utcDayStart(now);
     const weekStart = utcWeekStart(now);
-    const targets: Array<{
+    type MarketTarget = {
       kind: "price_guide" | "weekly_report";
       segment: MarketSegmentSpec;
       period: string;
       periodStart: Date;
       periodEnd: Date;
-    }> = [];
+    };
+    const targets: MarketTarget[] = [];
 
     for (const segment of MARKET_CONTENT_SEGMENTS) {
       targets.push({
@@ -2264,171 +2771,249 @@ export class AiFillerService {
       Math.max(cfg.marketSegmentsPerCycle + 4, cfg.marketSegmentsPerCycle * 2),
     );
 
-    for (const target of targets) {
-      if (generated >= cfg.marketSegmentsPerCycle || attempts >= maxAttempts) {
-        break;
-      }
+    let cursor = 0;
+    while (
+      cursor < targets.length &&
+      generated < cfg.marketSegmentsPerCycle &&
+      attempts < maxAttempts &&
+      !interrupted
+    ) {
       if (shouldContinue && !shouldContinue()) {
         interrupted = true;
         break;
       }
-      const cooldownKey = `${target.period}:${target.periodStart.toISOString()}`;
-      const cooledUntil = this.failedMarketTargetCooldowns.get(cooldownKey);
-      if (cooledUntil !== undefined && cooledUntil > nowMs) {
-        targetsSkippedCooldown += 1;
-        continue;
-      }
 
-      const existing = await this.prisma.aiBrief.findUnique({
-        where: {
-          period_periodStart: {
-            period: target.period,
-            periodStart: target.periodStart,
-          },
-        },
-        select: { id: true },
-      });
-      if (existing) continue;
-
-      const sampleItems = await this.prisma.item.findMany({
-        where: {
-          ...publicFillerItemWhere(),
-          ...target.segment.where,
-        },
-        select: {
-          id: true,
-          titleRaw: true,
-          titleZh: true,
-          priceCurrent: true,
-          shippingFee: true,
-          quantityEst: true,
-          conditionGrade: true,
-          categoryToyType: true,
-          listingType: true,
-          status: true,
-          detectedAt: true,
-          source: { select: { displayName: true } },
-        },
-        orderBy: [{ detectedAt: "desc" }, { id: "asc" }],
-        take: 120,
-      });
-      if (sampleItems.length < 3) continue;
-
-      const priceStats = summarizePrices(
-        sampleItems.map((item) => item.priceCurrent),
+      const waveLimit = Math.max(
+        1,
+        Math.min(
+          batchConcurrency,
+          cfg.marketSegmentsPerCycle - generated,
+          maxAttempts - attempts,
+        ),
       );
-      const byToyType = new Map<string, number[]>();
-      for (const item of sampleItems) {
-        const list = byToyType.get(item.categoryToyType) ?? [];
-        list.push(item.priceCurrent);
-        byToyType.set(item.categoryToyType, list);
-      }
-      const toyTypeBreakdown = [...byToyType.entries()].map(
-        ([toyType, prices]) => ({
-          toyType,
-          stats: summarizePrices(prices),
-        }),
-      );
+      const wave: Array<{
+        target: MarketTarget;
+        cooldownKey: string;
+        sampleItems: Array<{
+          id: string;
+          titleRaw: string;
+          titleZh: string | null;
+          priceCurrent: number;
+          shippingFee: number | null;
+          quantityEst: number | null;
+          conditionGrade: ConditionGrade;
+          categoryToyType: ToyType;
+          listingType: string;
+          status: string;
+          detectedAt: Date;
+          source: { displayName: string };
+        }>;
+      }> = [];
 
-      attempts += 1;
-      requests += 1;
-      try {
-        const execution = await this.gateway.executeJson<
-          Record<string, unknown>
-        >({
-          task: "market_analysis",
-          dataClass: "public_market",
-          costPolicy: "free_only",
-          priority: "background",
-          maxTokens: MEGASEEK_MAX_OUTPUT_TOKENS,
-          responseSchema: MARKET_CONTENT_BRIEF_SCHEMA,
-          messages: [
-            {
-              role: "system",
-              content:
-                '你是日本特摄中古行情研究员。只依据输入的公开在售商品统计与样本，生成简体中文价格指南或周报素材（仅落库供内部审核，不自动发布）。严格引用输入中的真实日元价格区间与样本数，严禁编造未出现的成交价或销量。只输出严格 JSON：{"kind":"price_guide|weekly_report","segmentKey":"...","titleZh":"...","summaryZh":"...","priceGuide":[{"subCategoryZh":"...","priceBandJpy":"...","jianlouThresholdJpy":"...","notesZh":"..."}],"weeklyHighlightsZh":["..."],"risksZh":["..."],"suggestedKeywords":["..."],"confidence":0到1}。',
-            },
-            {
-              role: "user",
-              content: JSON.stringify({
-                kind: target.kind,
-                segmentKey: target.segment.key,
-                segmentLabelZh: target.segment.labelZh,
-                periodStart: target.periodStart.toISOString(),
-                sampleCount: sampleItems.length,
-                overallPriceStatsJpy: priceStats,
-                toyTypeBreakdown,
-                representativeListings: sampleItems.slice(0, 80).map((item) => ({
-                  title: item.titleZh || item.titleRaw,
-                  titleRaw: item.titleRaw,
-                  priceJpy: item.priceCurrent,
-                  shippingFeeJpy: item.shippingFee,
-                  quantityEst: item.quantityEst,
-                  condition: item.conditionGrade,
-                  toyType: item.categoryToyType,
-                  listingType: item.listingType,
-                  platform: item.source.displayName,
-                })),
-              }),
-            },
-          ],
-        });
+      while (cursor < targets.length && wave.length < waveLimit) {
+        const target = targets[cursor]!;
+        cursor += 1;
+        const cooldownKey = `${target.period}:${target.periodStart.toISOString()}`;
+        const cooledUntil = this.failedMarketTargetCooldowns.get(cooldownKey);
+        if (cooledUntil !== undefined && cooledUntil > nowMs) {
+          targetsSkippedCooldown += 1;
+          continue;
+        }
 
-        const normalizedResult = {
-          ...execution.data,
-          kind: target.kind,
-          segmentKey:
-            typeof execution.data.segmentKey === "string" &&
-            execution.data.segmentKey.trim() &&
-            execution.data.segmentKey !== "unknown"
-              ? execution.data.segmentKey
-              : target.segment.key,
-          published: false,
-          generatedBy: "ai_filler",
-          sampleCount: sampleItems.length,
-          overallPriceStatsJpy: priceStats,
-        };
-
-        await this.prisma.aiBrief.upsert({
+        const existing = await this.prisma.aiBrief.findUnique({
           where: {
             period_periodStart: {
               period: target.period,
               periodStart: target.periodStart,
             },
           },
-          update: {
-            periodEnd: target.periodEnd,
-            model: execution.model,
-            result: normalizedResult as Prisma.InputJsonValue,
-          },
-          create: {
-            period: target.period,
-            periodStart: target.periodStart,
-            periodEnd: target.periodEnd,
-            model: execution.model,
-            result: normalizedResult as Prisma.InputJsonValue,
-          },
+          select: { id: true },
         });
-        this.failedMarketTargetCooldowns.delete(cooldownKey);
-        generated += 1;
-      } catch (error) {
-        const code = extractGatewayErrorCode(error);
-        if (code === "AI_BACKGROUND_QUOTA_STOPPED") {
-          throw error;
-        }
-        if (code && MARKET_HARD_STOP_CODES.has(code)) {
-          interrupted = true;
-          break;
-        }
-        failed += 1;
-        this.failedMarketTargetCooldowns.set(
-          cooldownKey,
-          target.periodEnd.getTime(),
-        );
-        this.logger.warn(
-          `Market content target ${target.period} (${target.periodStart.toISOString()}) failed; cooling down for period: ${error instanceof Error ? error.message.slice(0, 200) : String(error).slice(0, 200)}`,
-        );
-        continue;
+        if (existing) continue;
+
+        const sampleItems = await this.prisma.item.findMany({
+          where: {
+            ...publicFillerItemWhere(),
+            ...target.segment.where,
+          },
+          select: {
+            id: true,
+            titleRaw: true,
+            titleZh: true,
+            priceCurrent: true,
+            shippingFee: true,
+            quantityEst: true,
+            conditionGrade: true,
+            categoryToyType: true,
+            listingType: true,
+            status: true,
+            detectedAt: true,
+            source: { select: { displayName: true } },
+          },
+          orderBy: [{ detectedAt: "desc" }, { id: "asc" }],
+          take: 120,
+        });
+        if (sampleItems.length < 3) continue;
+
+        wave.push({ target, cooldownKey, sampleItems });
+      }
+
+      if (wave.length === 0) break;
+
+      let quotaStoppedError: unknown = null;
+      await Promise.all(
+        wave.map(async ({ target, cooldownKey, sampleItems }) => {
+          const priceStats = summarizePrices(
+            sampleItems.map((item) => item.priceCurrent),
+          );
+          const byToyType = new Map<string, number[]>();
+          for (const item of sampleItems) {
+            const list = byToyType.get(item.categoryToyType) ?? [];
+            list.push(item.priceCurrent);
+            byToyType.set(item.categoryToyType, list);
+          }
+          const toyTypeBreakdown = [...byToyType.entries()].map(
+            ([toyType, prices]) => ({
+              toyType,
+              stats: summarizePrices(prices),
+            }),
+          );
+
+          attempts += 1;
+          requests += 1;
+          try {
+            const execution = await this.gateway.executeJson<
+              Record<string, unknown>
+            >({
+              task: "market_analysis",
+              dataClass: "public_market",
+              costPolicy: "free_only",
+              priority: "background",
+              maxTokens: MEGASEEK_MAX_OUTPUT_TOKENS,
+              responseSchema: MARKET_CONTENT_BRIEF_SCHEMA,
+              messages: [
+                {
+                  role: "system",
+                  content:
+                    '你是日本特摄中古行情研究员。只依据输入的公开在售商品统计与样本，生成简明简体中文价格指南或周报素材（仅落库供内部审核，不自动发布）。严格引用输入中的真实日元价格区间与样本数，严禁编造未出现的成交价或销量。只输出严格 JSON：{"kind":"price_guide|weekly_report","segmentKey":"...","titleZh":"...","summaryZh":"...","priceGuide":[{"subCategoryZh":"...","priceBandJpy":"...","jianlouThresholdJpy":"...","notesZh":"..."}],"weeklyHighlightsZh":["..."],"risksZh":["..."],"suggestedKeywords":["..."],"confidence":0到1}。',
+                },
+                {
+                  role: "user",
+                  content: JSON.stringify({
+                    kind: target.kind,
+                    segmentKey: target.segment.key,
+                    segmentLabelZh: target.segment.labelZh,
+                    periodStart: target.periodStart.toISOString(),
+                    sampleCount: sampleItems.length,
+                    overallPriceStatsJpy: priceStats,
+                    toyTypeBreakdown,
+                    representativeListings: sampleItems
+                      .slice(0, 40)
+                      .map((item) => ({
+                        title:
+                          redactPublicListingText(
+                            item.titleZh || item.titleRaw,
+                          ) ?? item.titleRaw,
+                        titleRaw:
+                          redactPublicListingText(item.titleRaw) ??
+                          item.titleRaw,
+                        priceJpy: item.priceCurrent,
+                        shippingFeeJpy: item.shippingFee,
+                        quantityEst: item.quantityEst,
+                        condition: item.conditionGrade,
+                        toyType: item.categoryToyType,
+                        listingType: item.listingType,
+                        platform: item.source.displayName,
+                      })),
+                  }),
+                },
+              ],
+            });
+
+            const normalizedResult = {
+              ...execution.data,
+              kind: target.kind,
+              segmentKey:
+                typeof execution.data.segmentKey === "string" &&
+                execution.data.segmentKey.trim() &&
+                execution.data.segmentKey !== "unknown"
+                  ? execution.data.segmentKey
+                  : target.segment.key,
+              published: false,
+              generatedBy: "ai_filler",
+              sampleCount: sampleItems.length,
+              overallPriceStatsJpy: priceStats,
+            };
+
+            await this.prisma.aiBrief.upsert({
+              where: {
+                period_periodStart: {
+                  period: target.period,
+                  periodStart: target.periodStart,
+                },
+              },
+              update: {
+                periodEnd: target.periodEnd,
+                model: execution.model,
+                result: normalizedResult as Prisma.InputJsonValue,
+              },
+              create: {
+                period: target.period,
+                periodStart: target.periodStart,
+                periodEnd: target.periodEnd,
+                model: execution.model,
+                result: normalizedResult as Prisma.InputJsonValue,
+              },
+            });
+            this.failedMarketTargetCooldowns.delete(cooldownKey);
+            generated += 1;
+            this.recordCategoryRunStats(
+              "market_content",
+              { processed: 1, failed: 0, splits: 0, requests: 1 },
+              currentNow(),
+            );
+          } catch (error) {
+            const code = extractGatewayErrorCode(error);
+            const detail = extractGatewayErrorDetails(error);
+            const errNow = currentNow();
+            this.recordCategoryError(
+              "market_content",
+              detail.code,
+              `${target.period}: ${detail.reason}`,
+              errNow,
+            );
+            if (code === "AI_BACKGROUND_QUOTA_STOPPED") {
+              quotaStoppedError = error;
+              return;
+            }
+            if (code && MARKET_HARD_STOP_CODES.has(code)) {
+              interrupted = true;
+              this.recordCategoryRunStats(
+                "market_content",
+                { processed: 0, failed: 0, splits: 0, requests: 1 },
+                errNow,
+              );
+              return;
+            }
+            failed += 1;
+            this.failedMarketTargetCooldowns.set(
+              cooldownKey,
+              target.periodEnd.getTime(),
+            );
+            this.recordCategoryRunStats(
+              "market_content",
+              { processed: 0, failed: 1, splits: 0, requests: 1 },
+              errNow,
+            );
+            this.logger.warn(
+              `Market content target ${target.period} (${target.periodStart.toISOString()}) failed (${detail.code}); cooling down for period: ${sanitizeFillerErrorReason(detail.reason)}`,
+            );
+          }
+        }),
+      );
+
+      if (quotaStoppedError) {
+        throw quotaStoppedError;
       }
     }
 
