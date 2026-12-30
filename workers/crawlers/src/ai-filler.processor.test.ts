@@ -3,6 +3,7 @@ import {
   aiFillerPauseState,
   processAiFiller,
   resetAiFillerPauseForTests,
+  resolveAiFillerTransportBackoffMs,
   resolveAiFillerWorkerConfig,
 } from "./ai-filler.processor.js";
 
@@ -255,12 +256,75 @@ describe("ai-filler worker processor", () => {
     const siblingOk = await processAiFiller({ fetcher, now: () => now });
     expect(siblingOk).toMatchObject({ executedKind: "backfill", processed: 14 });
 
-    // 3. Genuine connection refused still sets global 60s transport pause
+    // 3. Genuine connection refused sets progressive short backoff (5s first attempt, not 60s)
     const connErr = await processAiFiller({ fetcher, now: () => now });
     expect(connErr).toMatchObject({
       skipped: "ai_gateway_transport_error",
       deferred: true,
     });
     expect(aiFillerPauseState(now)?.reason).toBe("ai_gateway_transport_error");
+  });
+
+  it("R15: uses progressive transport/503 retry backoff (5s->10s->20s->40s->60s) so API deploy restarts recover in <10s, resets on success, and supports env rollback to 60s", async () => {
+    vi.stubEnv("BACKGROUND_AI_FREE_AUTOMATION_ENABLED", "true");
+    vi.stubEnv("AI_FILLER_ENABLED", "true");
+    vi.stubEnv("AI_INTERNAL_TOKEN", "secret-token");
+    vi.stubEnv("API_INTERNAL_URL", "http://api:3001");
+
+    expect(resolveAiFillerTransportBackoffMs(1, {})).toBe(5_000);
+    expect(resolveAiFillerTransportBackoffMs(2, {})).toBe(10_000);
+    expect(resolveAiFillerTransportBackoffMs(3, {})).toBe(20_000);
+    expect(resolveAiFillerTransportBackoffMs(4, {})).toBe(40_000);
+    expect(resolveAiFillerTransportBackoffMs(5, {})).toBe(60_000);
+    expect(
+      resolveAiFillerTransportBackoffMs(1, {
+        AI_FILLER_TRANSPORT_RETRY_BASE_MS: "60000",
+      }),
+    ).toBe(60_000);
+
+    let nowMs = Date.parse("2026-12-31T02:00:00.000Z");
+    const fetcher = vi
+      .fn<typeof fetch>()
+      .mockRejectedValueOnce(new Error("connect ECONNREFUSED 127.0.0.1:3001"))
+      .mockResolvedValueOnce(new Response("starting", { status: 503 }))
+      .mockResolvedValueOnce(
+        Response.json({
+          kind: "auto",
+          executedKind: "backfill",
+          quotaState: "normal",
+          processed: 14,
+          requests: 1,
+        }),
+      )
+      .mockRejectedValueOnce(new Error("connect ECONNREFUSED 127.0.0.1:3001"));
+
+    // 1st failure -> 5s pause
+    const f1 = await processAiFiller({ fetcher, now: () => nowMs });
+    expect(f1).toMatchObject({
+      skipped: "ai_gateway_transport_error",
+      retryAfter: new Date(nowMs + 5_000).toISOString(),
+    });
+
+    // 2nd failure (503 after 5s) -> 10s pause
+    nowMs += 5_000;
+    const f2 = await processAiFiller({ fetcher, now: () => nowMs });
+    expect(f2).toMatchObject({
+      skipped: "gateway_http_503",
+      retryAfter: new Date(nowMs + 10_000).toISOString(),
+    });
+
+    // Success after 10s -> resets consecutiveTransportFailures back to 0!
+    nowMs += 10_000;
+    const ok = await processAiFiller({ fetcher, now: () => nowMs });
+    expect(ok).toMatchObject({ executedKind: "backfill", processed: 14 });
+    expect(aiFillerPauseState(nowMs)).toBeNull();
+
+    // Subsequent failure starts fresh at 5s again
+    nowMs += 1_000;
+    const f3 = await processAiFiller({ fetcher, now: () => nowMs });
+    expect(f3).toMatchObject({
+      skipped: "ai_gateway_transport_error",
+      retryAfter: new Date(nowMs + 5_000).toISOString(),
+    });
   });
 });

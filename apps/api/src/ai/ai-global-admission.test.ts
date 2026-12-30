@@ -992,4 +992,63 @@ describe("K05 Global Concurrency, Rolling-Window Pacing & Redis Fail-Closed", ()
       1,
     );
   });
+
+  it("R15: unlocks cold-boot slot-3 borrow after 10s startup warmup while preserving full 60s realtime protection, wakes lease waiters event-driven, and retains 60m utilization spans", async () => {
+    let nowMs = Date.UTC(2026, 11, 31, 6, 0, 0);
+    const controller = new GlobalAiAdmissionController({
+      backgroundRpmLimit: 8,
+      backgroundMaxConcurrency: 2,
+      idleSlotBorrowEnabled: true,
+      idleSlotBorrowIdleMs: 60_000,
+      idleSlotBorrowStartupWarmupMs: 10_000,
+      now: () => nowMs,
+    });
+
+    // At t=5s (<10s), cold boot still blocks with startup_idle_warmup
+    nowMs += 5_000;
+    expect(controller.effectiveLimits("normal", nowMs)).toMatchObject({
+      effectiveBgConcurrency: 2,
+      borrowedSlot: false,
+      borrowBlockedReason: "startup_idle_warmup",
+    });
+
+    // At t=10s (zero realtime traffic), cold-boot warmup finishes and slot 3 unlocks!
+    nowMs += 5_000;
+    expect(controller.effectiveLimits("normal", nowMs)).toMatchObject({
+      effectiveBgConcurrency: 3,
+      borrowedSlot: true,
+      borrowBlockedReason: null,
+    });
+
+    // Real realtime traffic immediately revokes borrow AND enforces FULL 60s idle window!
+    const rt = await controller.tryAcquire({ priority: "realtime", leaseMs: 10_000 });
+    expect(rt.granted).toBe(true);
+    if (rt.granted) await rt.lease.release();
+    nowMs += 20_000; // 20s after realtime (>10s startup, <60s realtime cooldown)
+    expect(controller.effectiveLimits("normal", nowMs)).toMatchObject({
+      effectiveBgConcurrency: 2,
+      borrowedSlot: false,
+      borrowBlockedReason: "recent_realtime_activity",
+    });
+    nowMs += 40_000; // 60s after realtime -> slot 3 re-enabled
+    expect(controller.effectiveLimits("normal", nowMs).borrowedSlot).toBe(true);
+
+    // Event-driven waitForLeaseRelease wakes immediately (<100ms) when lease releases
+    const bg = await controller.tryAcquire({ priority: "background", leaseMs: 30_000 });
+    expect(bg.granted).toBe(true);
+    const waitPromise = controller.waitForLeaseRelease(2_000);
+    setTimeout(() => {
+      if (bg.granted) void bg.lease.release();
+    }, 15);
+    await expect(waitPromise).resolves.toBe(true);
+
+    // 60m utilization retention: span from 30 minutes ago is still included in 60m snapshot
+    nowMs += 30 * 60_000;
+    const snap60 = controller.slotUtilizationSnapshot(nowMs, "normal", 60 * 60_000);
+    expect(snap60.windowSeconds).toBe(3600);
+    expect(snap60.windowActualSeconds).toBeCloseTo(1870, 0);
+    expect(snap60.isFullWindow).toBe(false);
+    expect(snap60.startupWarmupSeconds).toBe(10);
+    expect(snap60.completedRequests).toBeGreaterThanOrEqual(2);
+  });
 });

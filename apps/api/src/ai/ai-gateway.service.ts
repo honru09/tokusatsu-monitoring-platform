@@ -1198,6 +1198,8 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
     degradedBackgroundMaxConcurrency: MEGASEEK_DEGRADED_BACKGROUND_MAX_CONCURRENCY,
     idleSlotBorrowEnabled: readAiOpsSwitches().idleSlotBorrowEnabled,
     idleSlotBorrowIdleMs: readAiOpsSwitches().idleSlotBorrowIdleMs,
+    idleSlotBorrowStartupWarmupMs:
+      readAiOpsSwitches().idleSlotBorrowStartupWarmupMs,
     idleSlotBorrow429CooldownMs: readAiOpsSwitches().idleSlotBorrow429CooldownMs,
     stepped429RecoveryEnabled: readAiOpsSwitches().stepped429RecoveryEnabled,
     idleSlotBorrow429ShortCooldownMs:
@@ -3462,6 +3464,9 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
     this.globalAdmission.setIdleSlotBorrowEnabled(
       switches.idleSlotBorrowEnabled,
     );
+    this.globalAdmission.setIdleSlotBorrowStartupWarmupMs?.(
+      switches.idleSlotBorrowStartupWarmupMs,
+    );
     this.globalAdmission.setStepped429RecoveryPolicy({
       enabled: switches.stepped429RecoveryEnabled,
       shortCooldownMs: switches.idleSlotBorrow429ShortCooldownMs,
@@ -3694,13 +3699,24 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
           false,
         );
       }
-      const waitCap =
+      const isConcurrencyFull =
         decision.reason === "concurrency_full" ||
-        decision.reason === "background_concurrency_full"
-          ? Math.min(decision.waitMs, 25)
-          : decision.waitMs;
+        decision.reason === "background_concurrency_full";
+      const waitCap = isConcurrencyFull
+        ? Math.min(decision.waitMs, 50)
+        : decision.waitMs;
       if (now + waitCap >= deadlineAt) throw this.deadlineError();
-      await sleep(Math.min(waitCap, Math.max(1, deadlineAt - now)));
+      const boundedWait = Math.min(waitCap, Math.max(1, deadlineAt - now));
+      if (
+        isConcurrencyFull &&
+        typeof this.globalAdmission.waitForLeaseRelease === "function"
+      ) {
+        // R15: Event-driven wakeup on in-process lease release (0ms handoff),
+        // with boundedWait fallback for cross-replica Redis lease release.
+        await this.globalAdmission.waitForLeaseRelease(boundedWait);
+      } else {
+        await sleep(boundedWait);
+      }
     }
   }
 

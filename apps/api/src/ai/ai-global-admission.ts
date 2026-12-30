@@ -24,6 +24,7 @@ import {
   MEGASEEK_IDLE_SLOT_BORROW_429_PROBE_MIN_SPACING_MS,
   MEGASEEK_IDLE_SLOT_BORROW_429_SHORT_COOLDOWN_MS,
   MEGASEEK_IDLE_SLOT_BORROW_IDLE_MS,
+  MEGASEEK_IDLE_SLOT_BORROW_STARTUP_WARMUP_MS,
   MEGASEEK_MAX_CONCURRENCY,
   MEGASEEK_RPM_LIMIT,
 } from "./ai-config.js";
@@ -94,6 +95,9 @@ export type ZeroIdleReasonBreakdown = {
 export type SlotUtilizationSnapshot = {
   windowSeconds: number;
   effectiveWindowSeconds: number;
+  windowActualSeconds: number;
+  isFullWindow: boolean;
+  startupWarmupSeconds: number;
   inFlightSlotSeconds: number;
   bgInFlightSlotSeconds: number;
   availableSlotSeconds: number;
@@ -116,6 +120,7 @@ export type SlotUtilizationSnapshot = {
 };
 
 const SLOT_UTILIZATION_WINDOW_MS = 15 * 60_000;
+const SLOT_UTILIZATION_RETENTION_WINDOW_MS = 60 * 60_000;
 const MAX_COMPLETED_LEASE_SPANS = 5_000;
 const MAX_IDLE_HINT_RECORDS = 2_000;
 const ZERO_IDLE_REASON_KEYS: readonly ZeroIdleReasonKey[] = [
@@ -180,6 +185,7 @@ export type GlobalAdmissionConfig = {
   degradedBackgroundMaxConcurrency?: number;
   idleSlotBorrowEnabled?: boolean;
   idleSlotBorrowIdleMs?: number;
+  idleSlotBorrowStartupWarmupMs?: number;
   idleSlotBorrow429CooldownMs?: number;
   stepped429RecoveryEnabled?: boolean;
   idleSlotBorrow429ShortCooldownMs?: number;
@@ -423,6 +429,7 @@ export class GlobalAiAdmissionController {
   private readonly degradedBackgroundMaxConcurrency: number;
   private idleSlotBorrowEnabled: boolean;
   private readonly idleSlotBorrowIdleMs: number;
+  private idleSlotBorrowStartupWarmupMs: number;
   private readonly idleSlotBorrow429CooldownMs: number;
   private stepped429RecoveryEnabled: boolean;
   private idleSlotBorrow429ShortCooldownMs: number;
@@ -481,6 +488,9 @@ export class GlobalAiAdmissionController {
     endedAtMs: number;
   }> = [];
 
+  // R15 event-driven lease release listeners (0ms wakeup on slot free)
+  private readonly leaseReleaseListeners = new Set<() => void>();
+
   // Local fallback state (used ONLY when Redis is not configured and not required)
   private localGeneration = 0;
   private localCooldownUntilMs = 0;
@@ -523,6 +533,19 @@ export class GlobalAiAdmissionController {
     this.idleSlotBorrowIdleMs = Math.max(
       5_000,
       Math.min(600_000, Math.floor(config.idleSlotBorrowIdleMs ?? MEGASEEK_IDLE_SLOT_BORROW_IDLE_MS)),
+    );
+    this.idleSlotBorrowStartupWarmupMs = Math.max(
+      0,
+      Math.min(
+        this.idleSlotBorrowIdleMs,
+        Math.floor(
+          config.idleSlotBorrowStartupWarmupMs ??
+            Math.min(
+              MEGASEEK_IDLE_SLOT_BORROW_STARTUP_WARMUP_MS,
+              this.idleSlotBorrowIdleMs,
+            ),
+        ),
+      ),
     );
     this.idleSlotBorrow429CooldownMs = Math.max(
       60_000,
@@ -634,6 +657,65 @@ export class GlobalAiAdmissionController {
 
   setIdleSlotBorrowEnabled(enabled: boolean): void {
     this.idleSlotBorrowEnabled = enabled;
+  }
+
+  setIdleSlotBorrowStartupWarmupMs(ms: number): void {
+    if (!Number.isFinite(ms)) return;
+    this.idleSlotBorrowStartupWarmupMs = Math.max(
+      0,
+      Math.min(this.idleSlotBorrowIdleMs, Math.floor(ms)),
+    );
+  }
+
+  /**
+   * R15: Subscribes to in-process lease release events so waiting callers
+   * (gateway admission & filler dispatch gate) wake immediately on slot free
+   * instead of polling on fixed intervals.
+   */
+  onLeaseReleased(listener: () => void): () => void {
+    this.leaseReleaseListeners.add(listener);
+    return () => {
+      this.leaseReleaseListeners.delete(listener);
+    };
+  }
+
+  /**
+   * R15: Waits up to `maxWaitMs` for any admission lease release event.
+   * Resolves `true` if woken by a release, `false` on timeout.
+   */
+  waitForLeaseRelease(maxWaitMs: number): Promise<boolean> {
+    const boundedMs = Math.max(1, Math.floor(maxWaitMs));
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let unsubscribe: (() => void) | undefined;
+      const finish = (released: boolean) => {
+        if (settled) return;
+        settled = true;
+        if (timer) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        unsubscribe?.();
+        unsubscribe = undefined;
+        resolve(released);
+      };
+      unsubscribe = this.onLeaseReleased(() => finish(true));
+      timer = setTimeout(() => finish(false), boundedMs);
+      timer.unref?.();
+    });
+  }
+
+  private notifyLeaseReleased(): void {
+    if (this.leaseReleaseListeners.size === 0) return;
+    const listeners = [...this.leaseReleaseListeners];
+    for (const listener of listeners) {
+      try {
+        listener();
+      } catch {
+        // Listener errors must never block lease release telemetry.
+      }
+    }
   }
 
   setStepped429RecoveryPolicy(policy: {
@@ -792,7 +874,10 @@ export class GlobalAiAdmissionController {
 
   private recordTrackedLeaseRelease(leaseId: string, nowMs: number): void {
     const entry = this.trackedActiveLeases.get(leaseId);
-    if (!entry) return;
+    if (!entry) {
+      this.notifyLeaseReleased();
+      return;
+    }
     this.trackedActiveLeases.delete(leaseId);
     const endedAtMs = Math.max(entry.acquiredAtMs, nowMs);
     this.completedLeaseSpans.push({
@@ -801,13 +886,18 @@ export class GlobalAiAdmissionController {
       endedAtMs,
     });
     this.pruneTrackedTelemetry(nowMs);
+    this.notifyLeaseReleased();
   }
 
   private pruneTrackedTelemetry(
     nowMs: number,
-    utilizationWindowMs = SLOT_UTILIZATION_WINDOW_MS,
+    utilizationWindowMs = SLOT_UTILIZATION_RETENTION_WINDOW_MS,
   ): void {
-    const dispatchCutoff = nowMs - Math.max(this.windowMs, utilizationWindowMs);
+    const retentionMs = Math.max(
+      SLOT_UTILIZATION_RETENTION_WINDOW_MS,
+      utilizationWindowMs,
+    );
+    const dispatchCutoff = nowMs - Math.max(this.windowMs, retentionMs);
     while (
       this.trackedDispatches.length > 0 &&
       this.trackedDispatches[0]!.at <= dispatchCutoff
@@ -824,7 +914,7 @@ export class GlobalAiAdmissionController {
         });
       }
     }
-    const spanCutoff = nowMs - utilizationWindowMs;
+    const spanCutoff = nowMs - retentionMs;
     while (
       this.completedLeaseSpans.length > 0 &&
       this.completedLeaseSpans[0]!.endedAtMs <= spanCutoff
@@ -1058,9 +1148,19 @@ export class GlobalAiAdmissionController {
       (d) => d.at >= windowStart && d.at <= nowMs,
     ).length;
 
+    const startupWarmupMs =
+      this.firstLeaseAcquiredAtMs > 0
+        ? Math.max(0, this.firstLeaseAcquiredAtMs - this.createdAtMs)
+        : Math.max(0, nowMs - this.createdAtMs);
+    const windowSecondsRounded = Math.round(safeWindowMs / 1_000);
+    const windowActualSeconds = Number(effectiveWindowSeconds.toFixed(1));
+
     return {
-      windowSeconds: Math.round(safeWindowMs / 1_000),
-      effectiveWindowSeconds: Number(effectiveWindowSeconds.toFixed(1)),
+      windowSeconds: windowSecondsRounded,
+      effectiveWindowSeconds: windowActualSeconds,
+      windowActualSeconds,
+      isFullWindow: effectiveWindowMs >= safeWindowMs - 1_000,
+      startupWarmupSeconds: Number((startupWarmupMs / 1_000).toFixed(2)),
       inFlightSlotSeconds: Number(inFlightSlotSeconds.toFixed(2)),
       bgInFlightSlotSeconds: Number(bgInFlightSlotSeconds.toFixed(2)),
       availableSlotSeconds: Number(availableSlotSeconds.toFixed(2)),
@@ -1400,6 +1500,11 @@ export class GlobalAiAdmissionController {
       }
     }
 
+    const requiredIdleWarmupMs =
+      this.lastRealtimeAtMs > 0
+        ? this.idleSlotBorrowIdleMs
+        : this.idleSlotBorrowStartupWarmupMs;
+
     let borrowBlockedReason: IdleSlotBorrowBlockedReason | null = null;
     if (!this.idleSlotBorrowEnabled) {
       borrowBlockedReason = "disabled";
@@ -1419,7 +1524,7 @@ export class GlobalAiAdmissionController {
       borrowBlockedReason = "no_spare_slot";
     } else if (activeRealtime > 0) {
       borrowBlockedReason = "realtime_in_flight";
-    } else if (msSinceRealtimeOrStart < this.idleSlotBorrowIdleMs) {
+    } else if (msSinceRealtimeOrStart < requiredIdleWarmupMs) {
       borrowBlockedReason =
         this.lastRealtimeAtMs > 0
           ? "recent_realtime_activity"

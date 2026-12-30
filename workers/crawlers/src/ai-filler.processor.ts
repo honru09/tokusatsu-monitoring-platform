@@ -24,6 +24,27 @@ export const MAX_AI_FILLER_WORKER_CONCURRENCY = 3;
 export const DEFAULT_AI_FILLER_WORKER_RPM = 9;
 export const MAX_AI_FILLER_WORKER_RPM = 9;
 export const DEFAULT_AI_FILLER_MAX_BATCHES_PER_CYCLE = 6;
+export const DEFAULT_AI_FILLER_TRANSPORT_RETRY_BASE_MS = 5_000;
+export const DEFAULT_AI_FILLER_TRANSPORT_RETRY_MAX_MS = 60_000;
+
+export function resolveAiFillerTransportBackoffMs(
+  consecutiveFailures: number,
+  env: Record<string, string | undefined> = process.env,
+): number {
+  const rawBase = Number(env.AI_FILLER_TRANSPORT_RETRY_BASE_MS);
+  const baseMs = Number.isFinite(rawBase)
+    ? Math.max(1_000, Math.min(60_000, Math.floor(rawBase)))
+    : DEFAULT_AI_FILLER_TRANSPORT_RETRY_BASE_MS;
+  const rawMax = Number(env.AI_FILLER_TRANSPORT_RETRY_MAX_MS);
+  const maxMs = Math.max(
+    baseMs,
+    Number.isFinite(rawMax)
+      ? Math.max(1_000, Math.min(300_000, Math.floor(rawMax)))
+      : DEFAULT_AI_FILLER_TRANSPORT_RETRY_MAX_MS,
+  );
+  const exponent = Math.max(0, Math.min(6, Math.floor(consecutiveFailures) - 1));
+  return Math.min(maxMs, baseMs * 2 ** exponent);
+}
 
 export function resolveAiFillerWorkerConfig(
   env: Record<string, string | undefined> = process.env,
@@ -68,10 +89,12 @@ export function aiFillerWorkerEnabled(
 
 let fillerPausedUntilMs = 0;
 let fillerPauseReason = "";
+let consecutiveTransportFailures = 0;
 
 export function resetAiFillerPauseForTests() {
   fillerPausedUntilMs = 0;
   fillerPauseReason = "";
+  consecutiveTransportFailures = 0;
 }
 
 export function aiFillerPauseState(now = Date.now()) {
@@ -217,11 +240,17 @@ export async function processAiFiller(
         deferred: true,
       } as const;
     }
-    fillerPausedUntilMs = nowFn() + 60_000;
+    consecutiveTransportFailures += 1;
+    const transportBackoffMs = resolveAiFillerTransportBackoffMs(
+      consecutiveTransportFailures,
+    );
+    fillerPausedUntilMs = nowFn() + transportBackoffMs;
     fillerPauseReason = "ai_gateway_transport_error";
     console.warn(
       JSON.stringify({
         event: "ai_filler_transport_deferred",
+        consecutiveTransportFailures,
+        backoffMs: transportBackoffMs,
         error: String(error).slice(0, 300),
       }),
     );
@@ -247,6 +276,7 @@ export async function processAiFiller(
     } catch {}
 
     if (code === "AI_BACKGROUND_QUOTA_STOPPED") {
+      consecutiveTransportFailures = 0;
       fillerPausedUntilMs = parsePauseUntil(
         quotaResetAt,
         30 * 60_000,
@@ -261,8 +291,21 @@ export async function processAiFiller(
       } as const;
     }
 
-    const backoffMs =
-      response.status === 429 || response.status >= 500 ? 60_000 : 300_000;
+    const isTransientStartupGatewayStatus =
+      response.status === 502 ||
+      response.status === 503 ||
+      response.status === 504;
+    const backoffMs = isTransientStartupGatewayStatus
+      ? (() => {
+          consecutiveTransportFailures += 1;
+          return resolveAiFillerTransportBackoffMs(consecutiveTransportFailures);
+        })()
+      : (() => {
+          consecutiveTransportFailures = 0;
+          return response.status === 429 || response.status >= 500
+            ? 60_000
+            : 300_000;
+        })();
     fillerPausedUntilMs = nowFn() + backoffMs;
     fillerPauseReason = code ?? `gateway_http_${response.status}`;
     return {
@@ -272,6 +315,7 @@ export async function processAiFiller(
     } as const;
   }
 
+  consecutiveTransportFailures = 0;
   const payload = (await response.json()) as FillerApiResponse;
   if (payload.stopped) {
     fillerPausedUntilMs = parsePauseUntil(
