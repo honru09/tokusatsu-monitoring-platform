@@ -332,6 +332,7 @@ export function redactPublicListingText(
 ): string | null {
   if (typeof value !== "string") return null;
   const redacted = value
+    .normalize("NFKC")
     .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, "[已脱敏]")
     .replace(
       /(?:\b0[789]0[-\s]?\d{4}[-\s]?\d{4}\b|\b(?:\+81|0)\d{1,4}[-\s]\d{2,4}[-\s]\d{3,4}\b|\b1[3-9]\d[-\s]?\d{4}[-\s]?\d{4}\b)/g,
@@ -495,6 +496,7 @@ export type FillerConfig = {
   concCapDeepBoostItems: number;
   concCapDupBoostGroups: number;
   concCapDescMaxChars: number;
+  concCapBoostTier2Enabled: boolean;
   // Runtime flag stamped on effectiveCfg when batch compensation is active
   batchBoostActive?: boolean;
 };
@@ -502,6 +504,8 @@ export type FillerConfig = {
 export type ConcurrencyCapBatchBoostDecision = {
   enabled: boolean;
   batchBoostActive: boolean;
+  boostTier: 0 | 1 | 2;
+  tier2BlockedReason: string | null;
   reason: string | null;
   blockedReason: string | null;
   effectiveBgConcurrency: number;
@@ -583,6 +587,8 @@ export function evaluateConcurrencyCapBatchBoost(params: {
   const inactive = (blockedReason: string | null): ConcurrencyCapBatchBoostDecision => ({
     enabled: cfg.concCapBatchBoostEnabled,
     batchBoostActive: false,
+    boostTier: 0,
+    tier2BlockedReason: blockedReason,
     reason: null,
     blockedReason,
     effectiveBgConcurrency: params.effectiveBgConcurrency,
@@ -623,26 +629,43 @@ export function evaluateConcurrencyCapBatchBoost(params: {
     return inactive("long_tail_p95_elevated");
   }
 
+  // R18 tier2: only on strong safety evidence (production 2026-12-31:
+  // split15=0.051 sr=0.9992 p95=70.6s req39). Any line broken -> tier1.
+  const tier2BlockedReason = !cfg.concCapBoostTier2Enabled
+    ? "tier2_disabled"
+    : params.requests15m < 30
+      ? "tier2_insufficient_requests"
+      : typeof params.splitRate15m !== "number" || params.splitRate15m > 0.06
+        ? "tier2_split_rate"
+        : typeof params.successRate !== "number" || params.successRate < 0.999
+          ? "tier2_success_rate"
+          : typeof params.upstreamP95Ms !== "number" || params.upstreamP95Ms > 75_000
+            ? "tier2_p95"
+            : null;
+  const tier2 = tier2BlockedReason === null;
   const nextBackfill = Math.min(
     20,
-    cfg.backfillBatchSize + cfg.concCapBackfillBoostItems,
+    cfg.backfillBatchSize + cfg.concCapBackfillBoostItems + (tier2 ? 2 : 0),
   );
   const nextDeep = Math.min(
     20,
-    cfg.deepAnalysisBatchSize + cfg.concCapDeepBoostItems,
+    cfg.deepAnalysisBatchSize + cfg.concCapDeepBoostItems + (tier2 ? 1 : 0),
   );
   const nextDupGroups = Math.min(
     20,
-    cfg.duplicateGroupBatchSize + cfg.concCapDupBoostGroups,
+    cfg.duplicateGroupBatchSize + cfg.concCapDupBoostGroups + (tier2 ? 2 : 0),
   );
   const nextDupMaxItems = Math.min(
     72,
-    cfg.dupMaxItemsPerBatch + cfg.concCapDupBoostGroups * 4,
+    cfg.dupMaxItemsPerBatch + cfg.concCapDupBoostGroups * 4 + (tier2 ? 8 : 0),
   );
-  const nextDescMaxChars = Math.max(cfg.descMaxChars, cfg.concCapDescMaxChars);
+  const nextDescMaxChars = Math.max(
+    cfg.descMaxChars,
+    cfg.concCapDescMaxChars + (tier2 ? 150 : 0),
+  );
   const nextOutputWeightBudget = Math.min(
     13_800,
-    Math.max(cfg.batchOutputWeightBudget, 13_600),
+    Math.max(cfg.batchOutputWeightBudget, tier2 ? 13_800 : 13_600),
   );
   const backfillPreSplitTargetMax = Math.max(
     cfg.backfillPreSplitTargetMs,
@@ -664,6 +687,8 @@ export function evaluateConcurrencyCapBatchBoost(params: {
   return {
     enabled: true,
     batchBoostActive: true,
+    boostTier: tier2 ? 2 : 1,
+    tier2BlockedReason,
     reason,
     blockedReason: null,
     effectiveBgConcurrency: params.effectiveBgConcurrency,
@@ -2217,6 +2242,11 @@ export function fillerConfigFromEnv(
       DEFAULT_FILLER_CONC_CAP_DESC_MAX_CHARS,
       900,
       2_000,
+    ),
+    concCapBoostTier2Enabled: envFlag(
+      env,
+      "AI_FILLER_CONC_CAP_BOOST_TIER2_ENABLED",
+      true,
     ),
   };
 }
@@ -9914,10 +9944,21 @@ export class AiFillerService implements OnModuleInit {
                           titleRaw:
                             redactPublicListingText(item.titleRaw) ??
                             item.titleRaw,
-                          ...(item.titleZh ? { titleZh: item.titleZh } : {}),
+                          ...(item.titleZh
+                            ? {
+                                titleZh:
+                                  redactPublicListingText(item.titleZh) ??
+                                  item.titleZh,
+                              }
+                            : {}),
                           ...(cfg.richInputContextEnabled &&
                           item.normalizedTitle
-                            ? { normalizedTitle: item.normalizedTitle }
+                            ? {
+                                normalizedTitle:
+                                  redactPublicListingText(
+                                    item.normalizedTitle,
+                                  ) ?? item.normalizedTitle,
+                              }
                             : {}),
                           priceCurrentJpy: item.priceCurrent,
                           ...(item.shippingFee != null
