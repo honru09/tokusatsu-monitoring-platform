@@ -111,6 +111,8 @@ export type LearnedConcurrencyCapSnapshot = {
   capReason: LearnedConcurrencyCapReason | null;
   capUntil: string | null;
   capUntilMs: number | null;
+  capPersisted?: boolean;
+  capRestoredAt?: string | null;
   capRemainingMs: number;
   probeState: LearnedConcurrencyCapProbeState;
   cleanWindowMs: number;
@@ -691,6 +693,10 @@ export class GlobalAiAdmissionController {
   private learnedCapReason: LearnedConcurrencyCapReason | null = null;
   private learnedCapUntilMs = 0;
   private learnedCapCleanWindowAnchorMs = 0;
+  private capPersisted = false;
+  private capRestoredAtMs = 0;
+  private capRestoreAttempted = false;
+  private learnedTpmBudgetPerMin: number | null = null;
   private learnedCapFailures = 0;
   private learnedCapProbeLeaseId: string | null = null;
   private learnedCapProbeStartedAtMs = 0;
@@ -928,6 +934,63 @@ export class GlobalAiAdmissionController {
   setRedisClient(redis: AdmissionRedisClient | undefined, required = Boolean(redis)): void {
     this.redis = redis;
     this.redisRequired = required;
+    void this.restoreLearnedCapOnce();
+  }
+
+  // R19: learned cap survives api/worker restarts via Redis (TTL = cap hold).
+  private async persistLearnedCap(): Promise<void> {
+    if (!this.redis || this.learnedConcurrencyCap === null) return;
+    const ttlMs = Math.max(1, this.learnedCapUntilMs - this.now());
+    try {
+      await this.redis.eval(
+        "return redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])",
+        1,
+        `${this.prefix}:learned_cap`,
+        JSON.stringify({
+          cap: this.learnedConcurrencyCap,
+          reason: this.learnedCapReason,
+          untilMs: this.learnedCapUntilMs,
+          failures: this.learnedCapFailures,
+          tpmBudgetPerMin: this.learnedTpmBudgetPerMin,
+        }),
+        ttlMs,
+      );
+      this.capPersisted = true;
+    } catch { /* memory cap still applies; persistence is best-effort */ }
+  }
+
+  async restoreLearnedCapOnce(): Promise<void> {
+    if (!this.redis || this.capRestoreAttempted) return;
+    this.capRestoreAttempted = true;
+    try {
+      const raw = await this.redis.eval(
+        "return redis.call('GET', KEYS[1])",
+        1,
+        `${this.prefix}:learned_cap`,
+      );
+      if (typeof raw !== "string" || !raw) return;
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      const untilMs = Number(parsed.untilMs);
+      const cap = Number(parsed.cap);
+      if (!Number.isFinite(untilMs) || untilMs <= this.now()) return;
+      if (!Number.isFinite(cap) || cap < 1 || cap > 2) return;
+      if (this.learnedConcurrencyCap === null) {
+        this.learnedConcurrencyCap = cap;
+        this.learnedCapReason =
+          parsed.reason === "probe_429_at_concurrency_3"
+            ? "probe_429_at_concurrency_3"
+            : "rate_limit_429_at_peak_concurrency_3";
+        this.learnedCapUntilMs = untilMs;
+        this.learnedCapFailures = Math.min(3, Math.max(1, Number(parsed.failures) || 1));
+        this.learnedCapCleanWindowAnchorMs = this.now();
+        this.capRestoredAtMs = this.now();
+        this.capPersisted = true;
+      }
+      const tpm = Number(parsed.tpmBudgetPerMin);
+      if (Number.isFinite(tpm) && tpm >= 40_000 && tpm <= 90_000) {
+        this.learnedTpmBudgetPerMin = tpm;
+      }
+    } catch { /* corrupted/unavailable: memory state stands */ }
   }
 
   setBackgroundMaxConcurrency(limit: number): void {
@@ -1300,7 +1363,7 @@ export class GlobalAiAdmissionController {
     nowMs: number,
     estimatedTokens: number,
   ): number {
-    if (!this.tpmPacingEnabled) return 0;
+    if (!this.tpmPacingEnabled && this.learnedTpmBudgetPerMin === null) return 0;
     const est = Math.max(1_000, Math.floor(estimatedTokens));
     const cutoff = nowMs - 60_000;
     const active = this.dispatchedTokenEvents.filter(
@@ -1308,10 +1371,10 @@ export class GlobalAiAdmissionController {
     );
     let rolling = 0;
     for (const ev of active) rolling += ev.tokens;
-    if (rolling === 0 || rolling + est <= this.tpmPacingBudgetPerMin) {
+    if (rolling === 0 || rolling + est <= (this.learnedTpmBudgetPerMin ?? this.tpmPacingBudgetPerMin)) {
       return 0;
     }
-    const excess = rolling + est - this.tpmPacingBudgetPerMin;
+    const excess = rolling + est - (this.learnedTpmBudgetPerMin ?? this.tpmPacingBudgetPerMin);
     let freed = 0;
     for (const ev of active) {
       freed += ev.tokens;
@@ -1335,10 +1398,10 @@ export class GlobalAiAdmissionController {
     );
     return {
       enabled: this.tpmPacingEnabled,
-      budgetPerMin: this.tpmPacingBudgetPerMin,
+      budgetPerMin: this.learnedTpmBudgetPerMin ?? this.tpmPacingBudgetPerMin,
       rollingTpm60s,
       peakTpm15m,
-      headroomTokens60s: Math.max(0, this.tpmPacingBudgetPerMin - rollingTpm60s),
+      headroomTokens60s: Math.max(0, (this.learnedTpmBudgetPerMin ?? this.tpmPacingBudgetPerMin) - rollingTpm60s),
     };
   }
 
@@ -2197,6 +2260,16 @@ export class GlobalAiAdmissionController {
           params.cooldownUntilMs,
         );
         this.learnedCapProbeLeaseId = null;
+        // R19 adaptive TPM: 429 near suspected 68-70k TPM line -> budget just below observed.
+        const tpmAt429 = this.rollingTokensIn60s(nowMs);
+        if (tpmAt429 >= 55_000) {
+          const learned = Math.max(45_000, Math.min(85_000, Math.floor(tpmAt429 * 0.95)));
+          this.learnedTpmBudgetPerMin =
+            this.learnedTpmBudgetPerMin === null
+              ? learned
+              : Math.min(this.learnedTpmBudgetPerMin, learned);
+        }
+        void this.persistLearnedCap();
         this.learnedCapProbeStartedAtMs = 0;
         this.learnedCapLastReleasedProbe = null;
       } else if (this.learnedConcurrencyCap !== null) {
@@ -2583,6 +2656,8 @@ export class GlobalAiAdmissionController {
           : null,
       capUntilMs: capActive && this.learnedCapUntilMs > 0 ? this.learnedCapUntilMs : null,
       capRemainingMs,
+      capPersisted: this.capPersisted,
+      capRestoredAt: this.capRestoredAtMs > 0 ? new Date(this.capRestoredAtMs).toISOString() : null,
       probeState: learnedCapProbeState,
       cleanWindowMs: this.concurrencyCapCleanProbeMs,
       cleanElapsedMs,

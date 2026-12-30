@@ -144,7 +144,7 @@ const FORBIDDEN_CONTENT_PATTERNS: readonly ForbiddenPattern[] = [
   {
     code: "PERSONAL_PHONE_PII",
     pattern:
-      /(?:\b0[789]0[-\s]?\d{4}[-\s]?\d{4}\b|\b(?:\+81|0)\d{1,4}[-\s]\d{2,4}[-\s]\d{3,4}\b|\b1[3-9]\d[-\s]?\d{4}[-\s]?\d{4}\b)/,
+      /(?:\(?0[789]0\)?[-.\s]?\d{4}[-.\s]?\d{4}\b|(?:\+81[-.\s]?|0)(?:[789]0|50|120)[-.\s]?\d{3,4}[-.\s]?\d{3,4}\b|\b(?:\+81|0)\d{1,4}[-.\s]\d{2,4}[-.\s]\d{3,4}\b|\b1[3-9]\d[-.\s]?\d{4}[-.\s]?\d{4}\b)/,
   },
   {
     code: "PERSONAL_POSTAL_ADDRESS_PII",

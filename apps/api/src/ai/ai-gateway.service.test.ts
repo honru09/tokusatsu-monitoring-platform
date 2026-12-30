@@ -2099,7 +2099,7 @@ describe("AI task timeout budgets", () => {
       });
       expect(status.tpmPacing).toMatchObject({
         enabled: false,
-        budgetPerMin: 50_000,
+        budgetPerMin: 85_000,
       });
       expect(status.tpmPacing.rollingTpm60s).toBeGreaterThanOrEqual(45_000);
       expect(status.switches.concurrencyCapLearningEnabled).toBe(true);
