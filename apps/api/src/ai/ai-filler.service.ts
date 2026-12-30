@@ -155,13 +155,19 @@ export const DEFAULT_FILLER_CYCLE_TIME_BUDGET_MS = 180_000;
 export const DEFAULT_FILLER_MARKET_RETRY_COOLDOWN_MS = 15 * 60_000;
 export const DEFAULT_FILLER_PREFETCH_TTL_MS = 90_000;
 export const DEFAULT_FILLER_PEER_STATS_CACHE_TTL_MS = 120_000;
-export const DEFAULT_FILLER_SHORT_BATCH_MAX = 16;
-export const DEFAULT_FILLER_MEDIUM_BATCH_MAX = 12;
+export const DEFAULT_FILLER_SHORT_BATCH_MAX = 20;
+export const DEFAULT_FILLER_MEDIUM_BATCH_MAX = 14;
 export const DEFAULT_FILLER_LONG_BATCH_MAX = 8;
 export const DEFAULT_FILLER_HIGH_RISK_BATCH_MAX = 10;
-export const DEFAULT_FILLER_BATCH_OUTPUT_WEIGHT_BUDGET = 10_500;
+export const DEFAULT_FILLER_BATCH_OUTPUT_WEIGHT_BUDGET = 12_800;
 export const DEFAULT_FILLER_DESC_MAX_CHARS = 600;
-export const DEFAULT_FILLER_DUP_MAX_ITEMS_PER_BATCH = 48;
+export const DEFAULT_FILLER_DUP_MAX_ITEMS_PER_BATCH = 64;
+export const DEFAULT_FILLER_TIMEOUT_SHORT_MS = 120_000;
+export const DEFAULT_FILLER_TIMEOUT_MEDIUM_MS = 150_000;
+export const DEFAULT_FILLER_TIMEOUT_HEAVY_MS = 180_000;
+export const DEFAULT_FILLER_TIMEOUT_DUP_MS = 150_000;
+export type FillerOutputRichness = "balanced" | "compact";
+export const DEFAULT_FILLER_OUTPUT_RICHNESS: FillerOutputRichness = "balanced";
 const FILLER_TIMING_WINDOW_MS = 15 * 60_000;
 const MAX_FILLER_TIMING_EVENTS = 1_000;
 const MAX_PEER_STATS_CACHE_ENTRIES = 500;
@@ -184,21 +190,73 @@ const LEGACY_FALLBACK_BATCH_SIZE: Readonly<
 };
 const FILLER_SETTLED_RATE_WINDOW_MS = 60 * 60_000;
 
+export type FillerSplitCause =
+  | "timeout"
+  | "truncation"
+  | "invalid_json"
+  | "schema"
+  | "empty"
+  | "gateway_deadline"
+  | "other";
+
+export function classifySplitCause(detail: {
+  code: string;
+  reason: string;
+}): FillerSplitCause {
+  if (/GATEWAY_DEADLINE/i.test(detail.code)) return "gateway_deadline";
+  if (/\bTIMEOUT\b/i.test(detail.code)) return "timeout";
+  if (
+    /\bTRUNCATED_JSON\b/i.test(detail.code) ||
+    /(?:TRUNCATED_JSON|TRUNCATED_EMPTY|truncat|finish_reason\s*=\s*length)/i.test(
+      detail.reason,
+    )
+  ) {
+    return "truncation";
+  }
+  if (/\bOUTPUT_SCHEMA_INVALID\b/i.test(detail.code)) return "schema";
+  if (/\bEMPTY_RESPONSE\b/i.test(detail.code)) return "empty";
+  if (/\b(?:INVALID_JSON|INVALID_PROVIDER_JSON)\b/i.test(detail.code)) {
+    return "invalid_json";
+  }
+  return "other";
+}
+
 function classifyAdaptiveShrinkCause(detail: {
   code: string;
   reason: string;
 }): "timeout" | "truncation" | null {
-  if (/\bTIMEOUT\b/i.test(detail.code)) return "timeout";
-  if (/\bGATEWAY_DEADLINE\b/i.test(detail.code)) return null;
+  const cause = classifySplitCause(detail);
+  if (cause === "timeout") return "timeout";
+  if (cause === "gateway_deadline") return null;
   if (
-    /\b(?:TRUNCATED_JSON|INVALID_JSON|INVALID_PROVIDER_JSON|EMPTY_RESPONSE|OUTPUT_SCHEMA_INVALID)\b/i.test(
-      detail.code,
-    ) ||
-    /(?:truncat|finish_reason\s*=\s*length)/i.test(detail.reason)
+    cause === "truncation" ||
+    cause === "invalid_json" ||
+    cause === "empty" ||
+    cause === "schema"
   ) {
     return "truncation";
   }
   return null;
+}
+
+/**
+ * R11: Output richness switch (rollbackable via AI_FILLER_OUTPUT_RICHNESS=compact).
+ * - "balanced" (default): restores procurement card richness (descriptionZh <= 80,
+ *   four procurement comments <= 40, condition/shipping <= 20) while strictly keeping
+ *   factual/anti-hallucination and risk-flag guardrails.
+ * - "compact" (R10 rollback): descriptionZh <= 60, four comments <= 30, condition/shipping <= 15.
+ */
+export function buildEnrichmentSystemPrompt(
+  richness: FillerOutputRichness = DEFAULT_FILLER_OUTPUT_RICHNESS,
+): string {
+  const descCap = richness === "compact" ? 60 : 80;
+  const metaCap = richness === "compact" ? 15 : 20;
+  const commentCap = richness === "compact" ? 30 : 40;
+  const styleHint =
+    richness === "compact"
+      ? "极简输出勿赘述"
+      : "精炼充实勿套话（写明具体缺件/配件/瑕疵/版本与价差要点）";
+  return `日本特摄中古批量翻译与采购分析引擎。${styleHint}：1) titleZh必填准确中文勿照抄日文(保留DX/CSM/SHF/真骨彫/型号)；descriptionZh提炼缺件/瑕疵/配件/版次与成色要点<=${descCap}字(无描述或无重点填null)；conditionZh/shippingZh<=${metaCap}字(无则null)；2) normalizedTitle与枚举：categoryIp(kamen_rider|ultraman|super_sentai|godzilla|other|unknown)、categoryToyType(figure[SHF/真骨彫/SIC]|dx_belt[ベルト/ドライバー/CSM]|henshin_item|shokugan[装动/掌动/SHODO/CONVERGE]|sofubi|model[Figure-rise]|gashapon|medal|finger_puppet|set|other|unknown)、manufacturer(bandai_spirits|bandai|banpresto|megahouse|plex|other|unknown)、conditionGrade(new_sealed|like_new|used|stained_or_damaged|junk|unknown)、quantityEst；3) 四项采购简评每项<=${commentCap}字勿复述标题价位：sellingPointsZh/jianlouRationaleZh/priceComparisonZh/conditionSummaryZh，严格据peerPriceStatsJpy引用真实日元数字(缺失或count<3写"同类样本不足")。禁编造；deterministicFacts示空箱/缺本体/任选其一/ジャンク时绝不写完整品捡漏。覆盖全itemId，输出紧凑JSON：{"items":[{"itemId":"...","titleZh":"...","descriptionZh":"...|null","conditionZh":"...|null","shippingZh":"...|null","normalizedTitle":"...|null","categoryIp":"...","categoryToyType":"...","manufacturer":"...","conditionGrade":"...","quantityEst":整数或null,"sellingPointsZh":"...","jianlouRationaleZh":"...","priceComparisonZh":"...","conditionSummaryZh":"...","confidence":0到1}]}。`;
 }
 const FILLER_AI_TASKS = [
   "translation",
@@ -339,7 +397,7 @@ export type FillerConfig = {
   failureCooldownMs: number;
   marketRetryCooldownMs: number;
   rotationWeights: Record<FillerWorkloadKind, number>;
-  // R10 slot utilization & timeout-split governance (all env-rollbackable)
+  // R10/R11 slot utilization, split governance & tok/req tuning (all env-rollbackable)
   prefetchEnabled: boolean;
   prefetchTtlMs: number;
   pipelineMultiKind: boolean;
@@ -352,6 +410,11 @@ export type FillerConfig = {
   batchOutputWeightBudget: number;
   descMaxChars: number;
   dupMaxItemsPerBatch: number;
+  timeoutShortMs: number;
+  timeoutMediumMs: number;
+  timeoutHeavyMs: number;
+  timeoutDupMs: number;
+  outputRichness: FillerOutputRichness;
 };
 
 export type EnrichmentSizeBucket = "short" | "medium" | "long" | "ultra_long";
@@ -379,16 +442,48 @@ export function classifyEnrichmentSizeBucket(
 export function estimateEnrichmentOutputWeight(
   bucket: EnrichmentSizeBucket,
   riskTier: "high" | "normal",
+  richness: FillerOutputRichness = DEFAULT_FILLER_OUTPUT_RICHNESS,
 ): number {
   const base =
-    bucket === "short"
-      ? 520
-      : bucket === "medium"
-        ? 760
-        : bucket === "long"
-          ? 1_150
-          : 1_550;
-  return Math.ceil(base * (riskTier === "high" ? 1.25 : 1));
+    richness === "compact"
+      ? bucket === "short"
+        ? 520
+        : bucket === "medium"
+          ? 760
+          : bucket === "long"
+            ? 1_150
+            : 1_550
+      : bucket === "short"
+        ? 600
+        : bucket === "medium"
+          ? 860
+          : bucket === "long"
+            ? 1_450
+            : 2_400;
+  const riskMultiplier =
+    riskTier === "high" ? (richness === "compact" ? 1.25 : 1.35) : 1;
+  return Math.ceil(base * riskMultiplier);
+}
+
+export function timeoutForEnrichmentBatch(
+  sizeBucket: EnrichmentSizeBucket,
+  riskTier: "high" | "normal",
+  cfg: Pick<
+    FillerConfig,
+    "timeoutShortMs" | "timeoutMediumMs" | "timeoutHeavyMs"
+  >,
+): number {
+  if (
+    sizeBucket === "ultra_long" ||
+    sizeBucket === "long" ||
+    (sizeBucket === "medium" && riskTier === "high")
+  ) {
+    return cfg.timeoutHeavyMs;
+  }
+  if (sizeBucket === "medium" || riskTier === "high") {
+    return cfg.timeoutMediumMs;
+  }
+  return cfg.timeoutShortMs;
 }
 
 export function packEntriesByDualBudget<T>(
@@ -432,39 +527,56 @@ export function bucketMaxItemsForEnrichment(params: {
   riskTier: "high" | "normal";
   effectiveBatchSize: number;
   configuredBatchSize: number;
+  adaptiveBucketCap?: number;
   cfg: Pick<
     FillerConfig,
     "shortBatchMax" | "mediumBatchMax" | "longBatchMax" | "highRiskBatchMax"
   >;
 }): number {
-  const { sizeBucket, riskTier, effectiveBatchSize, configuredBatchSize, cfg } =
-    params;
+  const {
+    sizeBucket,
+    riskTier,
+    effectiveBatchSize,
+    configuredBatchSize,
+    adaptiveBucketCap,
+    cfg,
+  } = params;
+  let resolved: number;
   if (sizeBucket === "ultra_long") {
-    return Math.max(1, Math.min(effectiveBatchSize, 4));
-  }
-  if (riskTier === "high") {
+    resolved = Math.max(
+      1,
+      Math.min(effectiveBatchSize, riskTier === "high" ? 3 : 4),
+    );
+  } else if (riskTier === "high") {
     const cap =
       sizeBucket === "long"
-        ? Math.min(cfg.longBatchMax, 6)
-        : cfg.highRiskBatchMax;
-    return Math.max(1, Math.min(effectiveBatchSize, cap));
+        ? Math.min(cfg.longBatchMax, 5)
+        : sizeBucket === "medium"
+          ? Math.min(cfg.highRiskBatchMax, 8)
+          : cfg.highRiskBatchMax;
+    resolved = Math.max(1, Math.min(effectiveBatchSize, cap));
+  } else if (sizeBucket === "long") {
+    resolved = Math.max(1, Math.min(effectiveBatchSize, cfg.longBatchMax));
+  } else if (sizeBucket === "medium") {
+    resolved = Math.max(1, Math.min(effectiveBatchSize, cfg.mediumBatchMax));
+  } else if (
+    effectiveBatchSize >= configuredBatchSize &&
+    configuredBatchSize >= 14
+  ) {
+    // Short + normal: allow upsizing up to cfg.shortBatchMax (default 20) ONLY
+    // when healthy at full configured batch size (>=14); per-bucket adaptive
+    // step-down (adaptiveBucketCap) or global shrink automatically steps down.
+    resolved = Math.max(effectiveBatchSize, cfg.shortBatchMax);
+  } else {
+    resolved = Math.max(1, effectiveBatchSize);
   }
-  if (sizeBucket === "long") {
-    return Math.max(1, Math.min(effectiveBatchSize, cfg.longBatchMax));
+  if (
+    typeof adaptiveBucketCap === "number" &&
+    Number.isFinite(adaptiveBucketCap)
+  ) {
+    resolved = Math.max(1, Math.min(resolved, Math.floor(adaptiveBucketCap)));
   }
-  if (sizeBucket === "medium") {
-    return Math.max(1, Math.min(effectiveBatchSize, cfg.mediumBatchMax));
-  }
-  // Short + normal: allow upsizing slightly (e.g. 14 -> 16) ONLY when healthy
-  // at full configured batch size (>=14) so short items boost tok/req without
-  // breaking smaller configured batch sizes or adaptive shrinks.
-  if (effectiveBatchSize >= configuredBatchSize && configuredBatchSize >= 14) {
-    return Math.max(
-      effectiveBatchSize,
-      Math.min(cfg.shortBatchMax, configuredBatchSize + 2),
-    );
-  }
-  return Math.max(1, effectiveBatchSize);
+  return resolved;
 }
 
 function envFlag(
@@ -665,6 +777,38 @@ export function fillerConfigFromEnv(
       4,
       160,
     ),
+    timeoutShortMs: envPositiveInt(
+      env,
+      "AI_FILLER_TIMEOUT_SHORT_MS",
+      DEFAULT_FILLER_TIMEOUT_SHORT_MS,
+      30_000,
+      240_000,
+    ),
+    timeoutMediumMs: envPositiveInt(
+      env,
+      "AI_FILLER_TIMEOUT_MEDIUM_MS",
+      DEFAULT_FILLER_TIMEOUT_MEDIUM_MS,
+      30_000,
+      240_000,
+    ),
+    timeoutHeavyMs: envPositiveInt(
+      env,
+      "AI_FILLER_TIMEOUT_HEAVY_MS",
+      DEFAULT_FILLER_TIMEOUT_HEAVY_MS,
+      30_000,
+      240_000,
+    ),
+    timeoutDupMs: envPositiveInt(
+      env,
+      "AI_FILLER_TIMEOUT_DUP_MS",
+      DEFAULT_FILLER_TIMEOUT_DUP_MS,
+      30_000,
+      240_000,
+    ),
+    outputRichness:
+      env.AI_FILLER_OUTPUT_RICHNESS?.trim().toLowerCase() === "compact"
+        ? "compact"
+        : DEFAULT_FILLER_OUTPUT_RICHNESS,
   };
 }
 
@@ -1635,7 +1779,20 @@ export class AiFillerService {
   // R10: Market content all-done short-circuit for current UTC day+week (0ms when 16/16 done)
   private marketAllDoneKey: string | null = null;
 
-  // R10: Rolling 15-minute cycle & batch phase timing observability
+  // R11: Per-bucket adaptive batch cap so heavy/long/high-risk or upsized short(20)/medium(14)
+  // batches step down and recover independently without poisoning healthy sibling buckets.
+  private readonly adaptiveBucketState = new Map<
+    string,
+    {
+      limit: number;
+      cleanStreak: number;
+      shrunkAtMs: number;
+      recentTimeoutCount: number;
+      lastTimeoutAtMs: number;
+    }
+  >();
+
+  // R10/R11: Rolling 15-minute cycle & batch phase timing + split-source observability
   private readonly timingEvents: Array<{
     atMs: number;
     kind: FillerWorkloadKind;
@@ -1647,6 +1804,11 @@ export class AiFillerService {
     requests: number;
     prefetchHit: boolean;
     sizeBucket?: EnrichmentSizeBucket;
+    riskTier?: "high" | "normal";
+    batchItems?: number;
+    batchMembers?: number;
+    splitCauses?: FillerSplitCause[];
+    isBatchCompletion?: boolean;
   }> = [];
   private lastBatchCompletedAtMs = 0;
   private totalDuplicateSkips = 0;
@@ -1720,6 +1882,191 @@ export class AiFillerService {
     for (const id of ids) set.delete(id);
   }
 
+  private adaptiveBucketKey(
+    mode: "backfill" | "deep_analysis",
+    sizeBucket: EnrichmentSizeBucket,
+    riskTier: "high" | "normal",
+  ): string {
+    return `${mode}:${sizeBucket}:${riskTier}`;
+  }
+
+  private effectiveBucketCapFor(
+    mode: "backfill" | "deep_analysis",
+    sizeBucket: EnrichmentSizeBucket,
+    riskTier: "high" | "normal",
+    nowMs: number,
+  ): number | undefined {
+    const key = this.adaptiveBucketKey(mode, sizeBucket, riskTier);
+    const state = this.adaptiveBucketState.get(key);
+    if (!state) return undefined;
+    if (nowMs - state.shrunkAtMs >= ADAPTIVE_BATCH_STALE_RESET_MS) {
+      this.adaptiveBucketState.delete(key);
+      return undefined;
+    }
+    return state.limit;
+  }
+
+  private recordBucketTimeoutShrink(
+    mode: "backfill" | "deep_analysis",
+    sizeBucket: EnrichmentSizeBucket,
+    riskTier: "high" | "normal",
+    timedOutSliceSize: number,
+    baseCap: number,
+    cfg: Pick<FillerConfig, "adaptiveHealthyFloor" | "adaptiveDegradedFloor">,
+    nowMs: number,
+    cause: "timeout" | "truncation",
+  ): void {
+    const key = this.adaptiveBucketKey(mode, sizeBucket, riskTier);
+    const health = this.isAdaptiveHealthy(mode);
+    const existing = this.adaptiveBucketState.get(key);
+    const withinWindow =
+      existing != null &&
+      existing.lastTimeoutAtMs > 0 &&
+      nowMs - existing.lastTimeoutAtMs <=
+        ADAPTIVE_BATCH_HEALTHY_TIMEOUT_WINDOW_MS;
+    const recentTimeoutCount = withinWindow
+      ? existing.recentTimeoutCount + 1
+      : 1;
+    const currentLimit = existing?.limit ?? baseCap;
+
+    if (
+      health.provenHealthy &&
+      cause === "timeout" &&
+      recentTimeoutCount < ADAPTIVE_BATCH_HEALTHY_TIMEOUT_THRESHOLD
+    ) {
+      this.adaptiveBucketState.set(key, {
+        limit: currentLimit,
+        cleanStreak: 0,
+        shrunkAtMs: existing?.shrunkAtMs ?? nowMs,
+        recentTimeoutCount,
+        lastTimeoutAtMs: nowMs,
+      });
+      return;
+    }
+
+    const healthyBucketFloor =
+      sizeBucket === "ultra_long"
+        ? 2
+        : riskTier === "high"
+          ? Math.min(baseCap, sizeBucket === "long" ? 3 : 4)
+          : sizeBucket === "long"
+            ? Math.min(baseCap, 5)
+            : sizeBucket === "medium"
+              ? Math.min(baseCap, cfg.adaptiveHealthyFloor)
+              : Math.min(baseCap, Math.max(cfg.adaptiveHealthyFloor, 12));
+    const floor = health.degraded
+      ? Math.min(healthyBucketFloor, cfg.adaptiveDegradedFloor)
+      : healthyBucketFloor;
+    const step = currentLimit <= 6 ? 1 : 2;
+    const nextLimit = Math.max(
+      floor,
+      Math.min(baseCap, Math.min(currentLimit, timedOutSliceSize) - step),
+    );
+    this.adaptiveBucketState.set(key, {
+      limit: nextLimit,
+      cleanStreak: 0,
+      shrunkAtMs: nowMs,
+      recentTimeoutCount: 0,
+      lastTimeoutAtMs: nowMs,
+    });
+  }
+
+  private recordCleanBucketSuccess(
+    mode: "backfill" | "deep_analysis",
+    sizeBucket: EnrichmentSizeBucket,
+    riskTier: "high" | "normal",
+    baseCap: number,
+    nowMs: number,
+  ): void {
+    const key = this.adaptiveBucketKey(mode, sizeBucket, riskTier);
+    const state = this.adaptiveBucketState.get(key);
+    if (!state) return;
+    state.cleanStreak += 1;
+    if (state.cleanStreak >= ADAPTIVE_BATCH_CLEAN_RECOVERY_STREAK) {
+      const step = state.limit < 6 ? 1 : 2;
+      const nextLimit = Math.min(baseCap, state.limit + step);
+      if (nextLimit >= baseCap) {
+        this.adaptiveBucketState.delete(key);
+      } else {
+        this.adaptiveBucketState.set(key, {
+          limit: nextLimit,
+          cleanStreak: 0,
+          shrunkAtMs: nowMs,
+          recentTimeoutCount: 0,
+          lastTimeoutAtMs: 0,
+        });
+      }
+    }
+  }
+
+  private adaptiveBucketCapsSnapshot(cfg: FillerConfig, nowMs: number) {
+    const buildFor = (mode: "backfill" | "deep_analysis") => {
+      const configured =
+        mode === "backfill"
+          ? cfg.backfillBatchSize
+          : cfg.deepAnalysisBatchSize;
+      const effective = this.effectiveBatchSizeFor(mode, configured, nowMs);
+      return {
+        short: bucketMaxItemsForEnrichment({
+          sizeBucket: "short",
+          riskTier: "normal",
+          effectiveBatchSize: effective,
+          configuredBatchSize: configured,
+          adaptiveBucketCap: this.effectiveBucketCapFor(
+            mode,
+            "short",
+            "normal",
+            nowMs,
+          ),
+          cfg,
+        }),
+        medium: bucketMaxItemsForEnrichment({
+          sizeBucket: "medium",
+          riskTier: "normal",
+          effectiveBatchSize: effective,
+          configuredBatchSize: configured,
+          adaptiveBucketCap: this.effectiveBucketCapFor(
+            mode,
+            "medium",
+            "normal",
+            nowMs,
+          ),
+          cfg,
+        }),
+        long: bucketMaxItemsForEnrichment({
+          sizeBucket: "long",
+          riskTier: "normal",
+          effectiveBatchSize: effective,
+          configuredBatchSize: configured,
+          adaptiveBucketCap: this.effectiveBucketCapFor(
+            mode,
+            "long",
+            "normal",
+            nowMs,
+          ),
+          cfg,
+        }),
+        high_risk: bucketMaxItemsForEnrichment({
+          sizeBucket: "medium",
+          riskTier: "high",
+          effectiveBatchSize: effective,
+          configuredBatchSize: configured,
+          adaptiveBucketCap: this.effectiveBucketCapFor(
+            mode,
+            "medium",
+            "high",
+            nowMs,
+          ),
+          cfg,
+        }),
+      };
+    };
+    return {
+      backfill: buildFor("backfill"),
+      deep_analysis: buildFor("deep_analysis"),
+    };
+  }
+
   private recordTimingEvent(event: {
     atMs: number;
     kind: FillerWorkloadKind;
@@ -1730,6 +2077,10 @@ export class AiFillerService {
     requests?: number;
     prefetchHit?: boolean;
     sizeBucket?: EnrichmentSizeBucket;
+    riskTier?: "high" | "normal";
+    batchItems?: number;
+    batchMembers?: number;
+    splitCauses?: FillerSplitCause[];
     isBatchCompletion?: boolean;
   }): void {
     let batchGapMs: number | null = null;
@@ -1751,6 +2102,11 @@ export class AiFillerService {
       requests: Math.max(0, event.requests ?? 0),
       prefetchHit: Boolean(event.prefetchHit),
       sizeBucket: event.sizeBucket,
+      riskTier: event.riskTier,
+      batchItems: event.batchItems,
+      batchMembers: event.batchMembers,
+      splitCauses: event.splitCauses?.length ? [...event.splitCauses] : undefined,
+      isBatchCompletion: Boolean(event.isBatchCompletion),
     });
     const cutoff = event.atMs - FILLER_TIMING_WINDOW_MS;
     while (
@@ -1767,7 +2123,7 @@ export class AiFillerService {
     }
   }
 
-  private buildCycleTiming15m(nowMs: number) {
+  private buildCycleTiming15m(nowMs: number, cfg: FillerConfig = this.config()) {
     const cutoff = nowMs - FILLER_TIMING_WINDOW_MS;
     while (
       this.timingEvents.length > 0 &&
@@ -1788,15 +2144,69 @@ export class AiFillerService {
     let requests15m = 0;
     let prefetchHits15m = 0;
     let prefetchMisses15m = 0;
-    const sizeBucketStats: Record<
-      EnrichmentSizeBucket,
-      { batches: number; splits: number }
-    > = {
-      short: { batches: 0, splits: 0 },
-      medium: { batches: 0, splits: 0 },
-      long: { batches: 0, splits: 0 },
-      ultra_long: { batches: 0, splits: 0 },
+
+    type BucketAcc = {
+      batches: number;
+      requests: number;
+      splits: number;
+      llmMsSum: number;
+      llmCount: number;
+      itemsSum: number;
+      itemsCount: number;
+      highRiskBatches: number;
+      highRiskSplits: number;
+      causes: Partial<Record<FillerSplitCause, number>>;
     };
+    const makeBucketAcc = (): BucketAcc => ({
+      batches: 0,
+      requests: 0,
+      splits: 0,
+      llmMsSum: 0,
+      llmCount: 0,
+      itemsSum: 0,
+      itemsCount: 0,
+      highRiskBatches: 0,
+      highRiskSplits: 0,
+      causes: {},
+    });
+    const bucketAccs: Record<EnrichmentSizeBucket, BucketAcc> = {
+      short: makeBucketAcc(),
+      medium: makeBucketAcc(),
+      long: makeBucketAcc(),
+      ultra_long: makeBucketAcc(),
+    };
+
+    type KindAcc = {
+      batches: number;
+      requests: number;
+      splits: number;
+      llmMsSum: number;
+      llmCount: number;
+      itemsSum: number;
+      itemsCount: number;
+      membersSum: number;
+      membersCount: number;
+      causes: Partial<Record<FillerSplitCause, number>>;
+    };
+    const makeKindAcc = (): KindAcc => ({
+      batches: 0,
+      requests: 0,
+      splits: 0,
+      llmMsSum: 0,
+      llmCount: 0,
+      itemsSum: 0,
+      itemsCount: 0,
+      membersSum: 0,
+      membersCount: 0,
+      causes: {},
+    });
+    const kindAccs: Record<FillerWorkloadKind, KindAcc> = {
+      backfill: makeKindAcc(),
+      deep_analysis: makeKindAcc(),
+      duplicate_detection: makeKindAcc(),
+      market_content: makeKindAcc(),
+    };
+    const splitCauses15m: Partial<Record<FillerSplitCause, number>> = {};
 
     for (const ev of this.timingEvents) {
       if (ev.candidateFetchMs > 0 || ev.prefetchHit) {
@@ -1820,11 +2230,116 @@ export class AiFillerService {
       }
       splits15m += ev.splits;
       requests15m += ev.requests;
+
+      if (ev.splitCauses) {
+        for (const cause of ev.splitCauses) {
+          splitCauses15m[cause] = (splitCauses15m[cause] ?? 0) + 1;
+        }
+      }
+
+      if (ev.isBatchCompletion || ev.requests > 0 || ev.splits > 0) {
+        const ka = kindAccs[ev.kind];
+        if (ev.isBatchCompletion) ka.batches += 1;
+        ka.requests += ev.requests;
+        ka.splits += ev.splits;
+        if (ev.llmBatchMs > 0) {
+          ka.llmMsSum += ev.llmBatchMs;
+          ka.llmCount += 1;
+        }
+        if (typeof ev.batchItems === "number" && ev.batchItems > 0) {
+          ka.itemsSum += ev.batchItems;
+          ka.itemsCount += 1;
+        }
+        if (typeof ev.batchMembers === "number" && ev.batchMembers > 0) {
+          ka.membersSum += ev.batchMembers;
+          ka.membersCount += 1;
+        }
+        if (ev.splitCauses) {
+          for (const cause of ev.splitCauses) {
+            ka.causes[cause] = (ka.causes[cause] ?? 0) + 1;
+          }
+        }
+      }
+
       if (ev.sizeBucket) {
-        sizeBucketStats[ev.sizeBucket].batches += 1;
-        sizeBucketStats[ev.sizeBucket].splits += ev.splits;
+        const ba = bucketAccs[ev.sizeBucket];
+        ba.batches += 1;
+        ba.requests += ev.requests;
+        ba.splits += ev.splits;
+        if (ev.llmBatchMs > 0) {
+          ba.llmMsSum += ev.llmBatchMs;
+          ba.llmCount += 1;
+        }
+        if (typeof ev.batchItems === "number" && ev.batchItems > 0) {
+          ba.itemsSum += ev.batchItems;
+          ba.itemsCount += 1;
+        }
+        if (ev.riskTier === "high") {
+          ba.highRiskBatches += 1;
+          ba.highRiskSplits += ev.splits;
+        }
+        if (ev.splitCauses) {
+          for (const cause of ev.splitCauses) {
+            ba.causes[cause] = (ba.causes[cause] ?? 0) + 1;
+          }
+        }
       }
     }
+
+    const formatBucket = (acc: BucketAcc) => ({
+      batches: acc.batches,
+      requests: acc.requests,
+      splits: acc.splits,
+      splitRate:
+        acc.requests > 0
+          ? Number((acc.splits / acc.requests).toFixed(4))
+          : null,
+      avgLlmBatchMs:
+        acc.llmCount > 0 ? Math.round(acc.llmMsSum / acc.llmCount) : null,
+      avgItemsPerBatch:
+        acc.itemsCount > 0
+          ? Number((acc.itemsSum / acc.itemsCount).toFixed(2))
+          : null,
+      highRiskBatches: acc.highRiskBatches,
+      highRiskSplits: acc.highRiskSplits,
+      causes: acc.causes,
+    });
+    const sizeBucketStats = {
+      short: formatBucket(bucketAccs.short),
+      medium: formatBucket(bucketAccs.medium),
+      long: formatBucket(bucketAccs.long),
+      ultra_long: formatBucket(bucketAccs.ultra_long),
+    };
+
+    const formatKind = (acc: KindAcc) => ({
+      batches: acc.batches,
+      requests: acc.requests,
+      splits: acc.splits,
+      splitRate:
+        acc.requests > 0
+          ? Number((acc.splits / acc.requests).toFixed(4))
+          : null,
+      avgLlmBatchMs:
+        acc.llmCount > 0 ? Math.round(acc.llmMsSum / acc.llmCount) : null,
+      avgItemsPerBatch:
+        acc.itemsCount > 0
+          ? Number((acc.itemsSum / acc.itemsCount).toFixed(2))
+          : null,
+      ...(acc.membersCount > 0
+        ? {
+            avgMembersPerBatch: Number(
+              (acc.membersSum / acc.membersCount).toFixed(2),
+            ),
+          }
+        : {}),
+      causes: acc.causes,
+    });
+    const byKind = {
+      backfill: formatKind(kindAccs.backfill),
+      deep_analysis: formatKind(kindAccs.deep_analysis),
+      duplicate_detection: formatKind(kindAccs.duplicate_detection),
+      market_content: formatKind(kindAccs.market_content),
+    };
 
     const activeInFlightItems =
       this.inFlightItemIdsByKind.backfill.size +
@@ -1847,7 +2362,10 @@ export class AiFillerService {
       splits15m,
       splitRate15m:
         requests15m > 0 ? Number((splits15m / requests15m).toFixed(4)) : null,
+      splitCauses15m,
+      byKind,
       sizeBucketStats,
+      adaptiveBucketCaps: this.adaptiveBucketCapsSnapshot(cfg, nowMs),
     };
   }
 
@@ -2423,7 +2941,7 @@ export class AiFillerService {
       borrowedSlot,
       borrowBlockedReason,
       slotUtilization15m,
-      cycleTiming15m: this.buildCycleTiming15m(nowMs),
+      cycleTiming15m: this.buildCycleTiming15m(nowMs, cfg),
       adaptiveBatchSizes: {
         backfill: this.effectiveBatchSizeFor("backfill", cfg.backfillBatchSize, nowMs),
         deep_analysis: this.effectiveBatchSizeFor(
@@ -3294,8 +3812,20 @@ export class AiFillerService {
       now.getTime(),
     );
     const takeLimit = batchSize * maxBatches;
+    const fetchLimit =
+      cfg.sizeBucketingEnabled && maxBatches >= 2
+        ? Math.min(
+            200,
+            Math.max(
+              takeLimit,
+              Math.ceil(
+                Math.max(batchSize, cfg.shortBatchMax) * maxBatches * 1.25,
+              ),
+            ),
+          )
+        : takeLimit;
     this.prefetchInFlight.add(nextMode);
-    void this.fetchEnrichmentCandidates(nextMode, cfg, takeLimit, now)
+    void this.fetchEnrichmentCandidates(nextMode, cfg, fetchLimit, now)
       .then((fetched) => {
         if (fetched.rows.length > 0) {
           this.prefetchedByKind[nextMode] = {
@@ -3330,6 +3860,18 @@ export class AiFillerService {
       now.getTime(),
     );
     const takeLimit = batchSize * maxBatches;
+    const fetchLimit =
+      cfg.sizeBucketingEnabled && maxBatches >= 2
+        ? Math.min(
+            200,
+            Math.max(
+              takeLimit,
+              Math.ceil(
+                Math.max(batchSize, cfg.shortBatchMax) * maxBatches * 1.25,
+              ),
+            ),
+          )
+        : takeLimit;
     const failureClassifierType = FILLER_FAILURE_CLASSIFIER_TYPES[mode];
 
     const fetchStartedAt = Date.now();
@@ -3343,13 +3885,13 @@ export class AiFillerService {
     let peerStats: Map<string, PeerPriceSummary | null>;
     if (prefetched) {
       prefetchHit = true;
-      items = prefetched.rows.slice(0, takeLimit);
+      items = prefetched.rows.slice(0, fetchLimit);
       peerStats = prefetched.peerStats;
     } else {
       const fetched = await this.fetchEnrichmentCandidates(
         mode,
         cfg,
-        takeLimit,
+        fetchLimit,
         now,
       );
       items = fetched.rows;
@@ -3516,15 +4058,17 @@ export class AiFillerService {
         language: "ja" | "zh" | "en" | "mixed";
         lengthTier: EnrichmentSizeBucket;
         riskTier: "high" | "normal";
+        targetCap: number;
+        baseCap: number;
         entries: typeof promptPayloads;
       };
 
       const rawBatches: PlannedFillerBatch[] = [];
       if (batcherCfg.enabled && !batcherCfg.shadowMode) {
         if (cfg.sizeBucketingEnabled) {
-          // R10: Bucket items by true raw/pruned size x riskTier so long-description
-          // and high-risk items pack into smaller timeout-safe batches while short
-          // items pack up to 16/batch for higher tok/req and near-zero splits.
+          // R10/R11: Bucket items by true raw/pruned size x riskTier so long-description
+          // and high-risk items pack into timeout-safe batches with independent adaptive
+          // caps while short(<=20) and medium(<=14) maximize tok/req with minimal splits.
           const bucketed = new Map<
             string,
             {
@@ -3568,17 +4112,33 @@ export class AiFillerService {
                 ? -1
                 : 1;
           });
+          const planNowMs = currentNow().getTime();
           for (const group of sortedBuckets) {
-            const maxItems = bucketMaxItemsForEnrichment({
+            const baseCap = bucketMaxItemsForEnrichment({
               sizeBucket: group.sizeBucket,
               riskTier: group.riskTier,
               effectiveBatchSize: batchSize,
               configuredBatchSize,
               cfg,
             });
+            const adaptiveBucketCap = this.effectiveBucketCapFor(
+              mode,
+              group.sizeBucket,
+              group.riskTier,
+              planNowMs,
+            );
+            const maxItems = bucketMaxItemsForEnrichment({
+              sizeBucket: group.sizeBucket,
+              riskTier: group.riskTier,
+              effectiveBatchSize: batchSize,
+              configuredBatchSize,
+              adaptiveBucketCap,
+              cfg,
+            });
             const weightPerItem = estimateEnrichmentOutputWeight(
               group.sizeBucket,
               group.riskTier,
+              cfg.outputRichness,
             );
             for (const packed of packEntriesByDualBudget(
               group.entries,
@@ -3598,6 +4158,8 @@ export class AiFillerService {
                 language: "mixed",
                 lengthTier: group.sizeBucket,
                 riskTier: group.riskTier,
+                targetCap: maxItems,
+                baseCap,
                 entries: packed,
               });
             }
@@ -3614,6 +4176,8 @@ export class AiFillerService {
                 language: planned.language,
                 lengthTier: planned.lengthTier,
                 riskTier: planned.riskTier,
+                targetCap: entries.length,
+                baseCap: entries.length,
                 entries,
               });
             } else if (planned.riskTier === "high") {
@@ -3623,11 +4187,12 @@ export class AiFillerService {
             }
           }
           if (highRiskEntries.length > 0) {
+            const highCap = Math.min(batchSize, 12);
             for (const packed of packBatchesByBudget(
               highRiskEntries,
               (entry) => entry.serializedChars,
               {
-                maxItems: Math.min(batchSize, 12),
+                maxItems: highCap,
                 maxChars: cfg.batchCharBudget,
               },
             )) {
@@ -3637,6 +4202,8 @@ export class AiFillerService {
                 language: "mixed",
                 lengthTier: "medium",
                 riskTier: "high",
+                targetCap: highCap,
+                baseCap: highCap,
                 entries: packed,
               });
             }
@@ -3656,6 +4223,8 @@ export class AiFillerService {
                 language: "mixed",
                 lengthTier: "medium",
                 riskTier: "normal",
+                targetCap: batchSize,
+                baseCap: batchSize,
                 entries: packed,
               });
             }
@@ -3673,16 +4242,65 @@ export class AiFillerService {
             language: "mixed",
             lengthTier: "medium",
             riskTier: "normal",
+            targetCap: batchSize,
+            baseCap: batchSize,
             entries,
           });
         }
       }
 
-      // Strictly cap batches executed per cycle; keep smaller/faster batches first
-      // so fast completions bank settled tokens early before heavier batches.
-      const batches = rawBatches
-        .slice(0, maxBatches)
-        .sort((left, right) => left.entries.length - right.entries.length);
+      // R11: When bucketing produces more than maxBatches, pick the fullest
+      // batches (avoiding 1-4 item tail scraps that depress avgTokReq) and
+      // immediately release unpicked items so concurrent cycles claim them.
+      const tierPriority: Record<EnrichmentSizeBucket, number> = {
+        short: 0,
+        medium: 1,
+        long: 2,
+        ultra_long: 3,
+      };
+      const selectedBatches =
+        rawBatches.length <= maxBatches
+          ? rawBatches
+          : [...rawBatches]
+              .sort((left, right) => {
+                const leftRatio =
+                  left.entries.length / Math.max(1, left.targetCap);
+                const rightRatio =
+                  right.entries.length / Math.max(1, right.targetCap);
+                const leftFull = leftRatio >= 0.75 ? 1 : 0;
+                const rightFull = rightRatio >= 0.75 ? 1 : 0;
+                if (leftFull !== rightFull) return rightFull - leftFull;
+                if (Math.abs(rightRatio - leftRatio) > 0.05) {
+                  return rightRatio - leftRatio;
+                }
+                if (right.entries.length !== left.entries.length) {
+                  return right.entries.length - left.entries.length;
+                }
+                return (
+                  tierPriority[left.lengthTier] -
+                  tierPriority[right.lengthTier]
+                );
+              })
+              .slice(0, maxBatches);
+
+      if (rawBatches.length > maxBatches) {
+        const selectedIds = new Set(
+          selectedBatches.flatMap((b) => b.entries.map((e) => e.item.id)),
+        );
+        const unselectedIds = reservedIds.filter((id) => !selectedIds.has(id));
+        if (unselectedIds.length > 0) {
+          this.releaseInFlightItems(mode, unselectedIds);
+        }
+      }
+
+      // Dispatch lighter/smaller selected batches first so fast completions bank
+      // settled tokens early before heavier long/high-risk batches.
+      const batches = [...selectedBatches].sort((left, right) => {
+        const tierDiff =
+          tierPriority[left.lengthTier] - tierPriority[right.lengthTier];
+        if (tierDiff !== 0) return tierDiff;
+        return left.entries.length - right.entries.length;
+      });
 
       // R10: Overlap DB prefetch for the complementary enrichment workload while
       // current batches are in-flight on MegaSeek (only when multi-batch cycle).
@@ -3745,6 +4363,15 @@ export class AiFillerService {
           let batchHardInterrupted = false;
           let batchErrorRequests = 0;
           let batchRecordedAdaptiveTimeout = false;
+          const batchSplitCauses: FillerSplitCause[] = [];
+          const batchTimeoutMs = timeoutForEnrichmentBatch(
+            batch.lengthTier,
+            batch.riskTier,
+            cfg,
+          );
+          const enrichmentSystemPrompt = buildEnrichmentSystemPrompt(
+            cfg.outputRichness,
+          );
 
           try {
             try {
@@ -3771,6 +4398,7 @@ export class AiFillerService {
                     itemCount: pendingSlice.length,
                     totalInputChars: userContent.length,
                     riskTier: batch.riskTier,
+                    sizeBucket: batch.lengthTier,
                   });
                   const llmStart = Date.now();
                   const execution = await this.productAi.execute<{
@@ -3781,11 +4409,11 @@ export class AiFillerService {
                     costPolicy: "free_only",
                     priority: "background",
                     maxTokens: outputBudget,
+                    timeoutMs: batchTimeoutMs,
                     messages: [
                       {
                         role: "system",
-                        content:
-                          '日本特摄中古批量翻译与极简采购分析引擎。极简输出勿赘述：1) titleZh必填准确中文勿照抄日文；descriptionZh提炼缺件/瑕疵/配件<=60字(无描述或无重点填null)；conditionZh/shippingZh<=15字(无则null)；2) normalizedTitle与枚举：categoryIp(kamen_rider|ultraman|super_sentai|godzilla|other|unknown)、categoryToyType(figure[SHF/真骨彫/SIC]|dx_belt[ベルト/ドライバー/CSM]|henshin_item|shokugan[装动/掌动/SHODO/CONVERGE]|sofubi|model[Figure-rise]|gashapon|medal|finger_puppet|set|other|unknown)、manufacturer(bandai_spirits|bandai|banpresto|megahouse|plex|other|unknown)、conditionGrade(new_sealed|like_new|used|stained_or_damaged|junk|unknown)、quantityEst；3) 四项短评每项<=30字勿复述标题价位：sellingPointsZh/jianlouRationaleZh/priceComparisonZh/conditionSummaryZh，严格据peerPriceStatsJpy(缺失或count<3写"同类样本不足")。禁编造；deterministicFacts示空箱/缺本体/任选其一/ジャンク时绝不写完整品捡漏。覆盖全itemId，输出紧凑JSON：{"items":[{"itemId":"...","titleZh":"...","descriptionZh":"...|null","conditionZh":"...|null","shippingZh":"...|null","normalizedTitle":"...|null","categoryIp":"...","categoryToyType":"...","manufacturer":"...","conditionGrade":"...","quantityEst":整数或null,"sellingPointsZh":"...","jianlouRationaleZh":"...","priceComparisonZh":"...","conditionSummaryZh":"...","confidence":0到1}]}。',
+                        content: enrichmentSystemPrompt,
                       },
                       {
                         role: "user",
@@ -3854,6 +4482,8 @@ export class AiFillerService {
                   onSplit: (slice, splitError) => {
                     const detail = extractGatewayErrorDetails(splitError);
                     const splitNow = currentNow();
+                    const splitCause = classifySplitCause(detail);
+                    batchSplitCauses.push(splitCause);
                     // Actual upstream model TIMEOUT or output truncation shrinks
                     // adaptive batch size (never queue-wait GATEWAY_DEADLINE false
                     // positives), and at most once per batch so recursive splits
@@ -3861,23 +4491,47 @@ export class AiFillerService {
                     const shrinkCause = classifyAdaptiveShrinkCause(detail);
                     if (!batchRecordedAdaptiveTimeout && shrinkCause) {
                       batchRecordedAdaptiveTimeout = true;
-                      this.recordBatchTimeoutShrink(
-                        mode,
-                        slice.length,
-                        configuredBatchSize,
-                        cfg,
-                        splitNow.getTime(),
-                        shrinkCause,
-                      );
+                      if (cfg.sizeBucketingEnabled) {
+                        this.recordBucketTimeoutShrink(
+                          mode,
+                          batch.lengthTier,
+                          batch.riskTier,
+                          slice.length,
+                          batch.baseCap,
+                          cfg,
+                          splitNow.getTime(),
+                          shrinkCause,
+                        );
+                      }
+                      // Only shrink the global mode batch size when size bucketing
+                      // is off OR a standard (short/medium normal) batch within the
+                      // configured tier splits — never let a long/high-risk split or
+                      // an upsized short(>14) probe collapse sibling buckets to 10.
+                      const shouldShrinkGlobalMode =
+                        !cfg.sizeBucketingEnabled ||
+                        (batch.riskTier === "normal" &&
+                          (batch.lengthTier === "short" ||
+                            batch.lengthTier === "medium") &&
+                          slice.length <= configuredBatchSize);
+                      if (shouldShrinkGlobalMode) {
+                        this.recordBatchTimeoutShrink(
+                          mode,
+                          slice.length,
+                          configuredBatchSize,
+                          cfg,
+                          splitNow.getTime(),
+                          shrinkCause,
+                        );
+                      }
                     }
                     this.recordCategoryError(
                       mode,
                       detail.code,
-                      `split(${slice.length}): ${detail.reason}`,
+                      `split(${slice.length},${batch.lengthTier}:${batch.riskTier}): ${detail.reason}`,
                       splitNow,
                     );
                     this.logger.warn(
-                      `Splitting ${mode} batch of ${slice.length} items after ${detail.code}: ${sanitizeFillerErrorReason(detail.reason)}`,
+                      `Splitting ${mode} ${batch.lengthTier}:${batch.riskTier} batch of ${slice.length} items after ${detail.code}: ${sanitizeFillerErrorReason(detail.reason)}`,
                     );
                   },
                 },
@@ -3965,6 +4619,9 @@ export class AiFillerService {
             splits: batchSplits,
             requests: batchRequests,
             sizeBucket: batch.lengthTier,
+            riskTier: batch.riskTier,
+            batchItems: batch.entries.length,
+            splitCauses: batchSplitCauses,
             isBatchCompletion: true,
           });
 
@@ -3973,6 +4630,15 @@ export class AiFillerService {
             batchFailedCount === 0 &&
             batchProcessed > 0
           ) {
+            if (cfg.sizeBucketingEnabled) {
+              this.recordCleanBucketSuccess(
+                mode,
+                batch.lengthTier,
+                batch.riskTier,
+                batch.baseCap,
+                doneNow.getTime(),
+              );
+            }
             this.recordCleanBatchSuccess(
               mode,
               configuredBatchSize,
@@ -4477,10 +5143,10 @@ export class AiFillerService {
         configuredDupBatchSize,
         now.getTime(),
       );
-      // R10: Bound duplicate batches by BOTH group count AND total member items
-      // (default 48 items/batch) so large 6-8 item clusters never explode into
-      // 120-item mega-requests that time out and shrink duplicate 16 -> 14.
-      const groupBatches = packEntriesByDualBudget(
+      // R10/R11: Bound duplicate batches by BOTH group count AND total member items
+      // (default 64 items/batch, rollbackable to 48) so 16 small groups or 8-10 large
+      // clusters pack efficiently without exploding into 120-item mega-requests.
+      const packedGroupBatches = packEntriesByDualBudget(
         selectedGroups,
         (group) => ({
           chars: group.items.reduce(
@@ -4495,9 +5161,43 @@ export class AiFillerService {
           maxChars: cfg.batchCharBudget,
           maxWeight: cfg.dupMaxItemsPerBatch,
         },
-      )
-        .slice(0, maxBatches)
-        .sort((left, right) => left.length - right.length);
+      );
+      const selectedGroupBatches =
+        packedGroupBatches.length <= maxBatches
+          ? packedGroupBatches
+          : [...packedGroupBatches]
+              .sort((left, right) => {
+                const leftMembers = left.reduce(
+                  (sum, g) => sum + g.items.length,
+                  0,
+                );
+                const rightMembers = right.reduce(
+                  (sum, g) => sum + g.items.length,
+                  0,
+                );
+                if (rightMembers !== leftMembers) {
+                  return rightMembers - leftMembers;
+                }
+                return right.length - left.length;
+              })
+              .slice(0, maxBatches);
+      if (packedGroupBatches.length > maxBatches) {
+        const activeGroupItemIds = new Set(
+          selectedGroupBatches.flatMap((b) =>
+            b.flatMap((g) => g.items.map((item) => item.id)),
+          ),
+        );
+        const singletonIds = new Set(singletons.map((s) => s.id));
+        const unselectedIds = reservedIds.filter(
+          (id) => !activeGroupItemIds.has(id) && !singletonIds.has(id),
+        );
+        if (unselectedIds.length > 0) {
+          this.releaseInFlightItems("duplicate_detection", unselectedIds);
+        }
+      }
+      const groupBatches = [...selectedGroupBatches].sort(
+        (left, right) => left.length - right.length,
+      );
 
       let processedItems = singletonsMarked;
       let duplicatesFlagged = 0;
@@ -4543,6 +5243,11 @@ export class AiFillerService {
           let batchErrorRequests = 0;
           let batchHardInterrupted = false;
           let batchRecordedAdaptiveTimeout = false;
+          const batchSplitCauses: FillerSplitCause[] = [];
+          const batchTotalMembers = batch.reduce(
+            (sum, g) => sum + g.items.length,
+            0,
+          );
           let outcome:
             | Awaited<
                 ReturnType<
@@ -4600,9 +5305,14 @@ export class AiFillerService {
                       }),
                     })),
                   });
+                  const pendingMemberCount = pendingGroups.reduce(
+                    (sum, g) => sum + g.items.length,
+                    0,
+                  );
                   const dupOutputBudget = estimateBatchOutputBudget({
                     task: "duplicate",
                     itemCount: pendingGroups.length,
+                    memberCount: pendingMemberCount,
                     totalInputChars: dupUserContent.length,
                   });
                   const llmStart = Date.now();
@@ -4614,13 +5324,14 @@ export class AiFillerService {
                     costPolicy: "free_only",
                     priority: "background",
                     maxTokens: dupOutputBudget,
+                    timeoutMs: cfg.timeoutDupMs,
                     responseSchema:
                       batchDuplicateDetectionSchema(expectedGroupIds),
                     messages: [
                       {
                         role: "system",
                         content:
-                          '日本特摄中古同款归并审核员。逐组判断是否同一具体商品(版本/系列/型号/单品vs打包一致)，输出规范中文名canonicalTitleZh、代表canonicalItemId、应归并duplicateItemIds(仅限输入id且不含canonicalItemId)与简短理由reasonZh(<=35字)。同IP不同型号或不同数量时sameProduct必须false。直接输出紧凑JSON：{"groups":[{"groupId":"...","sameProduct":true或false,"confidence":0到1,"canonicalTitleZh":"...","canonicalItemId":"...|null","duplicateItemIds":["..."],"reasonZh":"..."}]}。',
+                          '日本特摄中古同款归并审核员。逐组判断是否同一具体商品(版本/系列/型号/单品vs打包一致)，输出规范中文名canonicalTitleZh、代表canonicalItemId、应归并duplicateItemIds(仅限输入id且不含canonicalItemId)与简明判断理由reasonZh(<=45字，写清版次/型号/套装差异)。同IP不同型号或不同数量时sameProduct必须false。直接输出紧凑JSON：{"groups":[{"groupId":"...","sameProduct":true或false,"confidence":0到1,"canonicalTitleZh":"...","canonicalItemId":"...|null","duplicateItemIds":["..."],"reasonZh":"..."}]}。',
                       },
                       {
                         role: "user",
@@ -4775,6 +5486,7 @@ export class AiFillerService {
                   onSplit: (slice, splitError) => {
                     const detail = extractGatewayErrorDetails(splitError);
                     const splitNow = currentNow();
+                    batchSplitCauses.push(classifySplitCause(detail));
                     const shrinkCause = classifyAdaptiveShrinkCause(detail);
                     if (!batchRecordedAdaptiveTimeout && shrinkCause) {
                       batchRecordedAdaptiveTimeout = true;
@@ -4787,10 +5499,14 @@ export class AiFillerService {
                         shrinkCause,
                       );
                     }
+                    const sliceMembers = slice.reduce(
+                      (sum, g) => sum + g.items.length,
+                      0,
+                    );
                     this.recordCategoryError(
                       "duplicate_detection",
                       detail.code,
-                      `split(${slice.length}): ${detail.reason}`,
+                      `split(${slice.length}g/${sliceMembers}m): ${detail.reason}`,
                       splitNow,
                     );
                   },
@@ -4857,6 +5573,9 @@ export class AiFillerService {
             persistMs: persistMsSum,
             splits: batchSplits,
             requests: batchRequests,
+            batchItems: batch.length,
+            batchMembers: batchTotalMembers,
+            splitCauses: batchSplitCauses,
             isBatchCompletion: true,
           });
 
@@ -5257,10 +5976,19 @@ export class AiFillerService {
             await this.prisma.aiBrief.upsert(upsertArgs);
             this.failedMarketTargetCooldowns.delete(cooldownKey);
             generated += 1;
+            const doneNow = currentNow();
+            this.recordTimingEvent({
+              atMs: doneNow.getTime(),
+              kind: "market_content",
+              splits: 0,
+              requests: 1,
+              batchItems: 1,
+              isBatchCompletion: true,
+            });
             this.recordCategoryRunStats(
               "market_content",
               { processed: 1, failed: 0, splits: 0, requests: 1 },
-              currentNow(),
+              doneNow,
             );
           } catch (error) {
             const code = extractGatewayErrorCode(error);

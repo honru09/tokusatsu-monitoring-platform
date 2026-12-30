@@ -16,10 +16,12 @@ import {
   MARKET_BRIEF_DB_PERIOD,
   MARKET_CONTENT_SEGMENTS,
   bucketMaxItemsForEnrichment,
+  buildEnrichmentSystemPrompt,
   buildMarketBriefUpsertArgs,
   buildSimilarTitleGroups,
   buildWeightedRotationRing,
   classifyEnrichmentSizeBucket,
+  classifySplitCause,
   estimateEnrichmentOutputWeight,
   fillerConfigFromEnv,
   marketBriefDbPeriodStart,
@@ -31,6 +33,7 @@ import {
   sanitizeMarketBriefResult,
   selectNarrowPeerPrices,
   summarizePrices,
+  timeoutForEnrichmentBatch,
 } from "./ai-filler.service.js";
 
 afterEach(() => {
@@ -2614,19 +2617,24 @@ describe("AiFillerService", () => {
     expect(degradedStatus.adaptiveBatchSizes.duplicate_detection).toBe(12);
   });
 
-  it("R10: buckets enrichment items by size & risk (short<=16, medium<=12, long<=8, high-risk long<=6) with output weight budget, avoiding long-item timeout splits and supporting env rollback", async () => {
+  it("R10: buckets enrichment items by size & risk (short<=20, medium<=14, long<=8, high-risk long<=5) with output weight budget, avoiding long-item timeout splits and supporting env rollback", async () => {
     const defaults = fillerConfigFromEnv({});
     expect(defaults).toMatchObject({
       prefetchEnabled: true,
       pipelineMultiKind: true,
       sizeBucketingEnabled: true,
-      shortBatchMax: 16,
-      mediumBatchMax: 12,
+      shortBatchMax: 20,
+      mediumBatchMax: 14,
       longBatchMax: 8,
       highRiskBatchMax: 10,
-      batchOutputWeightBudget: 10_500,
+      batchOutputWeightBudget: 12_800,
       descMaxChars: 600,
-      dupMaxItemsPerBatch: 48,
+      dupMaxItemsPerBatch: 64,
+      timeoutShortMs: 120_000,
+      timeoutMediumMs: 150_000,
+      timeoutHeavyMs: 180_000,
+      timeoutDupMs: 150_000,
+      outputRichness: "balanced",
     });
 
     // Unit-check bucket classification & max-item calculation
@@ -2643,7 +2651,7 @@ describe("AiFillerService", () => {
         configuredBatchSize: 14,
         cfg: defaults,
       }),
-    ).toBe(16);
+    ).toBe(20);
     expect(
       bucketMaxItemsForEnrichment({
         sizeBucket: "medium",
@@ -2652,11 +2660,20 @@ describe("AiFillerService", () => {
         configuredBatchSize: 14,
         cfg: defaults,
       }),
-    ).toBe(12);
+    ).toBe(14);
     expect(
       bucketMaxItemsForEnrichment({
         sizeBucket: "long",
         riskTier: "normal",
+        effectiveBatchSize: 14,
+        configuredBatchSize: 14,
+        cfg: defaults,
+      }),
+    ).toBe(8);
+    expect(
+      bucketMaxItemsForEnrichment({
+        sizeBucket: "medium",
+        riskTier: "high",
         effectiveBatchSize: 14,
         configuredBatchSize: 14,
         cfg: defaults,
@@ -2670,17 +2687,17 @@ describe("AiFillerService", () => {
         configuredBatchSize: 14,
         cfg: defaults,
       }),
-    ).toBe(6);
+    ).toBe(5);
 
-    // Pack dual budget enforces output weight ceiling (10,500)
+    // Pack dual budget enforces output weight ceiling (12,800)
     const longWeight = estimateEnrichmentOutputWeight("long", "normal");
-    expect(longWeight).toBe(1_150);
+    expect(longWeight).toBe(1_450);
     const dualPacked = packEntriesByDualBudget(
       Array.from({ length: 12 }, (_, i) => ({ id: i })),
       () => ({ chars: 1_000, weight: longWeight }),
-      { maxItems: 14, maxChars: 120_000, maxWeight: 10_500 },
+      { maxItems: 14, maxChars: 120_000, maxWeight: 12_800 },
     );
-    expect(dualPacked.map((b) => b.length)).toEqual([9, 3]);
+    expect(dualPacked.map((b) => b.length)).toEqual([8, 4]);
 
     // End-to-end mixed backfill cycle: 16 short + 10 long items
     // Without size bucketing, 10 long items would mix into a 14-item batch and time out!
@@ -2941,5 +2958,324 @@ describe("AiFillerService", () => {
     });
     expect(findManyBriefs).toHaveBeenCalledTimes(1);
     expect(cachedMarket.details).toMatchObject({ allDoneCached: true });
+  });
+
+  it("R11: tracks per-kind/bucket split causes, isolates per-bucket adaptive step-down (short 20->18 & long 8->6 without poisoning siblings), eliminates tiny tail scraps, restores balanced richness with compact rollback, and scales duplicate member cap to 64", async () => {
+    // 1. Output richness prompt switch & split cause classifier
+    const balancedPrompt = buildEnrichmentSystemPrompt("balanced");
+    const compactPrompt = buildEnrichmentSystemPrompt("compact");
+    expect(balancedPrompt).toContain("<=80字");
+    expect(balancedPrompt).toContain("<=40字");
+    expect(balancedPrompt).toContain("peerPriceStatsJpy");
+    expect(compactPrompt).toContain("<=60字");
+    expect(compactPrompt).toContain("<=30字");
+    expect(estimateEnrichmentOutputWeight("short", "normal", "compact")).toBe(520);
+    expect(estimateEnrichmentOutputWeight("short", "normal", "balanced")).toBe(600);
+
+    expect(
+      classifySplitCause({ code: "INVALID_JSON", reason: "[TRUNCATED_JSON] cut" }),
+    ).toBe("truncation");
+    expect(
+      classifySplitCause({
+        code: "EMPTY_RESPONSE",
+        reason: "[TRUNCATED_EMPTY] finish_reason=length",
+      }),
+    ).toBe("truncation");
+    expect(
+      classifySplitCause({ code: "AI_GATEWAY_UNAVAILABLE:TIMEOUT", reason: "timed out" }),
+    ).toBe("timeout");
+    expect(
+      classifySplitCause({ code: "AI_GATEWAY_DEADLINE_EXCEEDED", reason: "deadline" }),
+    ).toBe("gateway_deadline");
+
+    const cfg = fillerConfigFromEnv({});
+    expect(timeoutForEnrichmentBatch("short", "normal", cfg)).toBe(120_000);
+    expect(timeoutForEnrichmentBatch("medium", "normal", cfg)).toBe(150_000);
+    expect(timeoutForEnrichmentBatch("short", "high", cfg)).toBe(150_000);
+    expect(timeoutForEnrichmentBatch("medium", "high", cfg)).toBe(180_000);
+    expect(timeoutForEnrichmentBatch("long", "normal", cfg)).toBe(180_000);
+
+    // 2. Mixed cycle with short(22) + medium(15) + long(10) and maxBatches=3:
+    //    Should select the 3 FULLEST batches [short:20, medium:14, long:8] instead of
+    //    executing tiny 2-item/1-item scraps, pass per-tier timeouts, and isolate long split!
+    vi.stubEnv("AI_FILLER_MAX_BATCHES_PER_CYCLE", "3");
+    vi.stubEnv("AI_FILLER_BATCH_CONCURRENCY", "1");
+    vi.stubEnv("AI_FILLER_PREFETCH_ENABLED", "false");
+
+    const shortPool = Array.from({ length: 22 }, (_, i) =>
+      makePublicItem({ id: `r11-s-${i + 1}`, descriptionRaw: "美品です。" }),
+    );
+    const mediumPool = Array.from({ length: 15 }, (_, i) =>
+      makePublicItem({
+        id: `r11-m-${i + 1}`,
+        descriptionRaw: "仮面ライダー変身ベルト中古品です。動作良好。".repeat(12),
+      }),
+    );
+    const longPool = Array.from({ length: 10 }, (_, i) =>
+      makePublicItem({
+        id: `r11-l-${i + 1}`,
+        descriptionRaw: "仮面ライダー変身ベルト付属品多数の詳細説明文です。".repeat(35),
+      }),
+    );
+    const prisma = createPrismaMock();
+    prisma.item.findMany
+      .mockResolvedValueOnce([...shortPool, ...mediumPool, ...longPool])
+      .mockResolvedValue([]);
+
+    let longTruncatedOnce = false;
+    const observedCalls: Array<{
+      count: number;
+      timeoutMs?: number;
+      maxTokens?: number;
+      prefix: string;
+    }> = [];
+    const productAi = {
+      execute: vi.fn(
+        async (
+          _op: string,
+          req: {
+            timeoutMs?: number;
+            maxTokens?: number;
+            messages: Array<{ content: string }>;
+          },
+        ) => {
+          const parsed = JSON.parse(req.messages[1]!.content) as {
+            items: Array<{ itemId: string }>;
+          };
+          const firstId = parsed.items[0]!.itemId;
+          const prefix = firstId.slice(0, 5);
+          observedCalls.push({
+            count: parsed.items.length,
+            timeoutMs: req.timeoutMs,
+            maxTokens: req.maxTokens,
+            prefix,
+          });
+          if (prefix === "r11-l" && parsed.items.length === 8 && !longTruncatedOnce) {
+            longTruncatedOnce = true;
+            throw new ServiceUnavailableException({
+              code: "AI_GATEWAY_UNAVAILABLE",
+              attempts: [
+                {
+                  provider: "megaseek",
+                  model: "deepseek-v4.1-flash",
+                  attempt: 1,
+                  code: "INVALID_JSON",
+                  message: "[TRUNCATED_JSON] JSON 对象括号未闭合，输出被截断",
+                },
+              ],
+            });
+          }
+          return {
+            model: "deepseek-v4.1-flash",
+            data: { items: parsed.items.map((x) => makeEnrichment(x.itemId)) },
+          };
+        },
+      ),
+    };
+
+    const service = new AiFillerService(
+      prisma as never,
+      {
+        resourceStatus: vi.fn().mockResolvedValue({
+          configured: true,
+          available: true,
+          quotaState: "normal",
+        }),
+        executeJson: vi.fn(),
+      } as never,
+      productAi as never,
+    );
+
+    const t0 = new Date("2026-12-30T14:00:00.000Z");
+    const res = await service.runFillerCycle({ kind: "backfill", now: t0 });
+    // Fullest 3 batches: 20 short + 14 medium + 8 long = 42 items (zero 1-2 item scrap batches!)
+    expect(res).toMatchObject({
+      processed: 42,
+      failed: 0,
+      splits: 1,
+    });
+    expect(observedCalls[0]).toMatchObject({
+      prefix: "r11-s",
+      count: 20,
+      timeoutMs: 120_000,
+      maxTokens: 16_384,
+    });
+    expect(observedCalls[1]).toMatchObject({
+      prefix: "r11-m",
+      count: 14,
+      timeoutMs: 150_000,
+      maxTokens: 16_384,
+    });
+    expect(observedCalls[2]).toMatchObject({
+      prefix: "r11-l",
+      count: 8,
+      timeoutMs: 180_000,
+      maxTokens: 16_384,
+    });
+
+    const status = await service.fillerStatus(t0);
+    // Long split steps ONLY long bucket 8 -> 6; short stays 20, medium stays 14, backfill global stays 14!
+    expect(status.adaptiveBatchSizes.backfill).toBe(14);
+    expect(status.cycleTiming15m.adaptiveBucketCaps.backfill).toEqual({
+      short: 20,
+      medium: 14,
+      long: 6,
+      high_risk: 8,
+    });
+    expect(status.cycleTiming15m.splitCauses15m).toEqual({ truncation: 1 });
+    expect(status.cycleTiming15m.byKind.backfill).toMatchObject({
+      batches: 3,
+      splits: 1,
+      causes: { truncation: 1 },
+    });
+    expect(status.cycleTiming15m.sizeBucketStats.short).toMatchObject({
+      batches: 1,
+      splits: 0,
+      avgItemsPerBatch: 20,
+    });
+    expect(status.cycleTiming15m.sizeBucketStats.medium).toMatchObject({
+      batches: 1,
+      splits: 0,
+      avgItemsPerBatch: 14,
+    });
+    expect(status.cycleTiming15m.sizeBucketStats.long).toMatchObject({
+      batches: 1,
+      splits: 1,
+      causes: { truncation: 1 },
+    });
+
+    // 3. Upsized short(20) truncation steps short 20 -> 18 without dragging medium(14) down
+    prisma.item.findMany
+      .mockResolvedValueOnce(
+        Array.from({ length: 20 }, (_, i) =>
+          makePublicItem({ id: `r11-s2-${i + 1}`, descriptionRaw: "美品です。" }),
+        ),
+      )
+      .mockResolvedValue([]);
+    let shortTruncatedOnce = false;
+    productAi.execute.mockImplementation(
+      async (_op: string, req: { messages: Array<{ content: string }> }) => {
+        const parsed = JSON.parse(req.messages[1]!.content) as {
+          items: Array<{ itemId: string }>;
+        };
+        if (parsed.items.length === 20 && !shortTruncatedOnce) {
+          shortTruncatedOnce = true;
+          throw new ServiceUnavailableException({
+            code: "AI_GATEWAY_UNAVAILABLE",
+            attempts: [
+              {
+                provider: "megaseek",
+                model: "deepseek-v4.1-flash",
+                attempt: 1,
+                code: "TRUNCATED_JSON",
+                message: "finish_reason=length",
+              },
+            ],
+          });
+        }
+        return {
+          model: "deepseek-v4.1-flash",
+          data: { items: parsed.items.map((x) => makeEnrichment(x.itemId)) },
+        };
+      },
+    );
+    const t1 = new Date("2026-12-30T14:01:00.000Z");
+    await service.runFillerCycle({ kind: "backfill", now: t1 });
+    const statusAfterShortSplit = await service.fillerStatus(t1);
+    expect(statusAfterShortSplit.adaptiveBatchSizes.backfill).toBe(14);
+    expect(statusAfterShortSplit.cycleTiming15m.adaptiveBucketCaps.backfill.short).toBe(18);
+    expect(statusAfterShortSplit.cycleTiming15m.adaptiveBucketCaps.backfill.medium).toBe(14);
+
+    // 4. Duplicate detection member cap=64 packs 16 distinct groups x 4 items = 64 into 1 request with timeoutDupMs=150s
+    const dupGroupsInput: ReturnType<typeof makePublicItem>[] = [];
+    const distinctTitles = [
+      "CSM カブトゼクター 変身ベルト ゼクト",
+      "DX ゼロワンドライバー 飛電インテリジェンス",
+      "真骨彫 クウガ マイティフォーム 古代戦士",
+      "装動 アギト グランドフォーム 食玩ボディ",
+      "フィギュアーツ 龍騎 サバイブ ドラグランザー",
+      "コンプリートセレクション ファイズギア 携帯電話",
+      "ソフビ ブレイド キングフォーム ラウズカード",
+      "ガシャポン 響鬼 音撃棒 烈火 変身音叉",
+      "プラモデル 電王 ソードフォーム デンライナー",
+      "メモリアル キバ キバットベルト エンペラー",
+      "コンバージ ディケイド ライドブッカー カード",
+      "掌動 ダブル サイクロンジョーカー ガイアメモリ",
+      "超動 オーズ タトバコンボ オーメダル",
+      "指人形 フォーゼ コズミックステイツ アストロスイッチ",
+      "ミニプラ ウィザード フレイムスタイル ウィザードリング",
+      "ウルトラレプリカ ティガ スパークレンス 光の巨人",
+    ];
+    for (let g = 0; g < 16; g += 1) {
+      for (let m = 0; m < 4; m += 1) {
+        dupGroupsInput.push(
+          makePublicItem({
+            id: `dup64-g${g}-m${m}`,
+            titleRaw: `${distinctTitles[g]} #${m + 1}`,
+            categoryIp: g === 15 ? "ultraman" : "kamen_rider",
+          }),
+        );
+      }
+    }
+    const prismaDup64 = createPrismaMock();
+    prismaDup64.item.findMany.mockResolvedValueOnce(dupGroupsInput);
+    const dupExecCalls: Array<{ groups: number; timeoutMs?: number; maxTokens?: number }> = [];
+    const dupService64 = new AiFillerService(
+      prismaDup64 as never,
+      {
+        resourceStatus: vi.fn().mockResolvedValue({
+          configured: true,
+          available: true,
+          quotaState: "normal",
+        }),
+        executeJson: vi.fn(
+          async (req: {
+            timeoutMs?: number;
+            maxTokens?: number;
+            messages: Array<{ content: string }>;
+          }) => {
+            const parsed = JSON.parse(req.messages[1]!.content) as {
+              groups: Array<{ groupId: string }>;
+            };
+            dupExecCalls.push({
+              groups: parsed.groups.length,
+              timeoutMs: req.timeoutMs,
+              maxTokens: req.maxTokens,
+            });
+            return {
+              model: "deepseek-v4.1-flash",
+              data: {
+                groups: parsed.groups.map((grp) => ({
+                  groupId: grp.groupId,
+                  sameProduct: false,
+                  confidence: 0.9,
+                  canonicalTitleZh: "测试",
+                  canonicalItemId: null,
+                  duplicateItemIds: [],
+                  reasonZh: "版本不同",
+                })),
+              },
+            };
+          },
+        ),
+      } as never,
+      { execute: vi.fn() } as never,
+    );
+    const dupRes64 = await dupService64.runFillerCycle({
+      kind: "duplicate_detection",
+      now: t1,
+    });
+    expect(dupRes64.requests).toBe(1);
+    expect(dupExecCalls).toEqual([
+      { groups: 16, timeoutMs: 150_000, maxTokens: 16_384 },
+    ]);
+    const dupStatus = await dupService64.fillerStatus(t1);
+    expect(dupStatus.cycleTiming15m.byKind.duplicate_detection).toMatchObject({
+      batches: 1,
+      requests: 1,
+      splits: 0,
+      avgItemsPerBatch: 16,
+      avgMembersPerBatch: 64,
+    });
   });
 });
