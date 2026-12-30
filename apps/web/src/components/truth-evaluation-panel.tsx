@@ -1,6 +1,7 @@
 "use client";
 
 import React from "react";
+import styles from "./governance-panels.module.css";
 
 export type FieldConfidenceBoundView = {
   field: string;
@@ -54,40 +55,18 @@ export function TruthEvaluationPanel({
     <section
       aria-label="真值集与实验评价监控"
       data-testid="truth-evaluation-panel"
-      style={{
-        display: "flex",
-        flexDirection: "column",
-        gap: "12px",
-        padding: "14px",
-        borderRadius: "12px",
-        border: "1px solid rgba(20, 23, 26, 0.12)",
-        background: "#ffffff",
-      }}
+      className={styles.panel}
     >
-      <header
-        style={{
-          display: "flex",
-          flexWrap: "wrap",
-          justifyContent: "space-between",
-          gap: "8px",
-        }}
-      >
-        <div>
-          <strong>真值集与实验评价 (K14)</strong>
-          <div style={{ fontSize: "12px", color: "#52606d" }}>
+      <header className={styles.panelHeader}>
+        <div className={styles.panelTitleGroup}>
+          <h3 className={styles.panelTitle}>真值集与实验评价 (K14)</h3>
+          <p className={styles.panelSub}>
             时点快照: {asOf} · {shadowOnly ? "影子评价模式" : "正式门槛生效"}
-          </div>
+          </p>
         </div>
         <span
           data-testid="frozen-isolation-badge"
-          style={{
-            padding: "4px 10px",
-            borderRadius: "6px",
-            fontSize: "12px",
-            fontWeight: 600,
-            background: partition.frozenIsolationVerified ? "#eef4f0" : "#fef2f2",
-            color: partition.frozenIsolationVerified ? "#143627" : "#991b1b",
-          }}
+          className={`${styles.pill} ${partition.frozenIsolationVerified ? styles.pillPositive : styles.pillDanger}`}
         >
           {partition.frozenIsolationVerified
             ? `冻结集隔离正常 (dev ${partition.devCount} / val ${partition.valCount} / frozen ${partition.frozenCount})`
@@ -99,101 +78,97 @@ export function TruthEvaluationPanel({
         <div
           role="alert"
           data-testid="sampling-bias-warning"
-          style={{
-            padding: "8px 12px",
-            borderRadius: "8px",
-            background: "#fffbeb",
-            border: "1px solid #fde68a",
-            color: "#78350f",
-            fontSize: "12px",
-          }}
+          className={`${styles.banner} ${styles.bannerWarning}`}
         >
           <strong>抽样偏差提示: </strong>
           {candidatePool.biasWarnings.join("；")}
         </div>
       )}
 
-      <div>
-        <strong style={{ fontSize: "13px" }}>字段 95% 单侧置信下界与放行门槛</strong>
-        <table
-          style={{
-            width: "100%",
-            borderCollapse: "collapse",
-            marginTop: "6px",
-            fontSize: "12px",
-            fontVariantNumeric: "tabular-nums",
-          }}
-        >
-          <thead>
-            <tr style={{ borderBottom: "1px solid rgba(20,23,26,0.12)", textAlign: "left" }}>
-              <th style={{ padding: "6px 4px" }}>字段</th>
-              <th style={{ padding: "6px 4px" }}>独立簇 n</th>
-              <th style={{ padding: "6px 4px" }}>错误数</th>
-              <th style={{ padding: "6px 4px" }}>95% 下界</th>
-              <th style={{ padding: "6px 4px" }}>目标</th>
-              <th style={{ padding: "6px 4px" }}>结论</th>
-            </tr>
-          </thead>
-          <tbody>
-            {fieldBounds.map((row) => (
-              <tr
-                key={row.field}
-                data-testid={`bound-row-${row.field}`}
-                style={{ borderBottom: "1px solid rgba(20,23,26,0.06)" }}
-              >
-                <td style={{ padding: "6px 4px" }}>{row.field}</td>
-                <td style={{ padding: "6px 4px" }}>{row.effectiveTrials}</td>
-                <td style={{ padding: "6px 4px" }}>{row.errors}</td>
-                <td style={{ padding: "6px 4px" }}>
-                  {row.lowerBound == null
-                    ? "样本不足"
-                    : `${(row.lowerBound * 100).toFixed(2)}%`}
-                </td>
-                <td style={{ padding: "6px 4px" }}>
-                  {(row.targetThreshold * 100).toFixed(1)}%
-                </td>
-                <td style={{ padding: "6px 4px", fontWeight: 600 }}>
-                  {row.status === "passed"
-                    ? "达标"
-                    : row.status === "insufficient_sample"
-                      ? `样本不足未达标 (零错需 n>=${row.minZeroErrorSampleNeeded})`
-                      : "精度未达标"}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+      <div className={styles.stack}>
+        <h4 className={styles.sectionHeading}>
+          字段 95% 单侧置信下界与放行门槛
+        </h4>
+        {fieldBounds.length === 0 ? (
+          <div className={styles.emptyCard} data-testid="truth-bounds-empty">
+            <p className={styles.emptyTitle}>当前暂无可评估的冻结集字段样本。</p>
+            <p className={styles.emptyBody}>
+              请先在选货或决策卡中积累人工纠错与复核标注，系统按实物簇完成切分后会自动计算 95% 置信下界。
+            </p>
+          </div>
+        ) : (
+          <div className={styles.tableWrap}>
+            <table className={styles.table}>
+              <thead>
+                <tr>
+                  <th>字段</th>
+                  <th>独立簇 n</th>
+                  <th>错误数</th>
+                  <th>95% 下界</th>
+                  <th>目标</th>
+                  <th>结论</th>
+                </tr>
+              </thead>
+              <tbody>
+                {fieldBounds.map((row) => (
+                  <tr key={row.field} data-testid={`bound-row-${row.field}`}>
+                    <td>{row.field}</td>
+                    <td>{row.effectiveTrials}</td>
+                    <td>{row.errors}</td>
+                    <td>
+                      {row.lowerBound == null
+                        ? "样本不足"
+                        : `${(row.lowerBound * 100).toFixed(2)}%`}
+                    </td>
+                    <td>{(row.targetThreshold * 100).toFixed(1)}%</td>
+                    <td style={{ fontWeight: 600 }}>
+                      {row.status === "passed"
+                        ? "达标"
+                        : row.status === "insufficient_sample"
+                          ? `样本不足未达标 (零错需 n>=${row.minZeroErrorSampleNeeded})`
+                          : "精度未达标"}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
 
-      <div
-        style={{
-          display: "grid",
-          gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))",
-          gap: "8px",
-          fontSize: "12px",
-          fontVariantNumeric: "tabular-nums",
-        }}
-      >
-        <div style={{ padding: "8px", borderRadius: "8px", background: "#f8faf9" }}>
-          <div>候选池状态 ({candidatePool.totalPoolCandidates} 件)</div>
-          <strong>
-            展示 {candidatePool.shownCount} · 拒绝/阈值下{" "}
-            {candidatePool.rejectedOrBelowCutoffCount}
+      <div className={styles.brickGrid}>
+        <div className={styles.brick}>
+          <span className={styles.brickLabel}>
+            候选池状态 ({candidatePool.totalPoolCandidates} 件)
+          </span>
+          <strong className={styles.brickValue}>
+            展示 {candidatePool.shownCount}
           </strong>
+          <span className={styles.brickMeta}>
+            拒绝/阈值下 {candidatePool.rejectedOrBelowCutoffCount}
+          </span>
         </div>
-        <div style={{ padding: "8px", borderRadius: "8px", background: "#f8faf9" }}>
-          <div>人工耗时与人效</div>
-          <strong>
-            总计 {humanMinutes.totalHumanMinutes} 分钟 · 净省{" "}
-            {humanMinutes.netSavedMinutes} 分钟
+        <div className={styles.brick}>
+          <span className={styles.brickLabel}>人工耗时与人效</span>
+          <strong className={styles.brickValue}>
+            总计 {humanMinutes.totalHumanMinutes} 分钟
           </strong>
+          <span className={styles.brickMeta}>
+            净省 {humanMinutes.netSavedMinutes} 分钟
+          </span>
         </div>
-        <div style={{ padding: "8px", borderRadius: "8px", background: "#f8faf9" }}>
-          <div>30日已实现贡献 (未售批次不计收入)</div>
-          <strong>
-            已实现 ¥{batch30d.realizedContributionJpy.toLocaleString("ja-JP")} ·
+        <div className={styles.brick}>
+          <span className={styles.brickLabel}>
+            30日已实现贡献 (未售批次不计收入)
+          </span>
+          <strong
+            className={`${styles.brickValue} ${batch30d.realizedContributionJpy > 0 ? styles.brickValuePositive : ""}`}
+          >
+            已实现 ¥{batch30d.realizedContributionJpy.toLocaleString("ja-JP")}
+          </strong>
+          <span className={styles.brickMeta}>
             未售占用 ¥{batch30d.unsoldCapitalTiedUpJpy.toLocaleString("ja-JP")}
-          </strong>
+          </span>
         </div>
       </div>
     </section>

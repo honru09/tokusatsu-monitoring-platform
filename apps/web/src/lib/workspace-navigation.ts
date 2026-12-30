@@ -4,6 +4,8 @@ export type Workspace =
   | "purchases"
   | "intel"
   | "monitoring"
+  | "decisions"
+  | "resources"
   | "resale"
   | "assistant"
   | "collaboration"
@@ -212,6 +214,8 @@ export const ALL_WORKSPACES = [
   "purchases",
   "intel",
   "monitoring",
+  "decisions",
+  "resources",
   "resale",
   "assistant",
   "collaboration",

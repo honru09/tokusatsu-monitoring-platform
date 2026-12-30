@@ -158,6 +158,10 @@ export function DecisionCardsWorkspace({
   const [privateFeedback, setPrivateFeedback] = useState<string>("");
 
   const loadBoards = useCallback(async () => {
+    if (!accountId) {
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     setError("");
     try {
@@ -348,32 +352,54 @@ export function DecisionCardsWorkspace({
       data-testid="decision-cards-workspace"
     >
       <header className={styles.header}>
-        <div className={styles.headingGroup}>
-          <p className={styles.eyebrow}>双人协同选货 · 物理实物去重前 20</p>
-          <h2 id="decision-cards-heading" className={styles.title}>
-            两人决策卡 ({accountName})
-          </h2>
+        <div className={styles.headerTop}>
+          <div className={styles.headingGroup}>
+            <p className={styles.eyebrow}>双人协同选货 · 物理实物去重前 20</p>
+            <h2 id="decision-cards-heading" className={styles.title}>
+              两人决策卡 ({accountName})
+            </h2>
+          </div>
+          <div className={styles.metaBar}>
+            <span
+              className={`${styles.statusPill} ${data?.aiMode === "local_only" ? styles.localOnlyPill : ""}`}
+              data-testid="decision-ai-mode"
+            >
+              {data?.aiMode === "local_only"
+                ? "无 AI 本地模式 (规则与模板照常运行)"
+                : "AI 辅助就绪 (金额均由本地核算)"}
+            </span>
+            {data?.shadowOnly && (
+              <span className={styles.statusPill}>影子模式</span>
+            )}
+            <button
+              type="button"
+              className={styles.refreshBtn}
+              onClick={() => void loadBoards()}
+              disabled={loading || !accountId}
+            >
+              {loading ? "同步中…" : "刷新榜单"}
+            </button>
+          </div>
         </div>
-        <div className={styles.metaBar}>
-          <span
-            className={`${styles.statusPill} ${data?.aiMode === "local_only" ? styles.localOnlyPill : ""}`}
-            data-testid="decision-ai-mode"
-          >
-            {data?.aiMode === "local_only"
-              ? "无 AI 本地模式 (规则与模板照常运行)"
-              : "AI 辅助就绪 (金额均由本地核算)"}
-          </span>
-          {data?.shadowOnly && (
-            <span className={styles.statusPill}>影子模式</span>
-          )}
-          <button
-            type="button"
-            className={styles.secondaryBtn}
-            onClick={() => void loadBoards()}
-            disabled={loading}
-          >
-            {loading ? "同步中…" : "刷新榜单"}
-          </button>
+        <div className={styles.brickRow} aria-label="决策榜单摘要">
+          <div className={styles.brick}>
+            <span className={styles.brickLabel}>去重独立实物</span>
+            <strong className={styles.brickValue}>
+              {data ? data.dedupedPhysicalUnitCount : 0}
+            </strong>
+          </div>
+          <div className={styles.brick}>
+            <span className={styles.brickLabel}>合并重复挂单</span>
+            <strong className={styles.brickValue}>
+              {data ? data.droppedDuplicateListingCount : 0}
+            </strong>
+          </div>
+          <div className={styles.brick}>
+            <span className={styles.brickLabel}>已排除过期</span>
+            <strong className={styles.brickValue}>
+              {data ? data.expiredExcludedCount : 0}
+            </strong>
+          </div>
         </div>
       </header>
 
@@ -430,6 +456,12 @@ export function DecisionCardsWorkspace({
         </div>
       )}
 
+      {!accountId && !data && (
+        <div className={styles.emptyState} data-testid="decision-empty-state">
+          尚未选择当前采购管理者身份，暂时无法加载个人认领与私有试算通道。请先在工作台账号区完成登录，再回来查看双人协同决策卡。
+        </div>
+      )}
+
       {loading && !data && (
         <div className={styles.emptyState}>正在加载双人决策榜单…</div>
       )}
@@ -437,8 +469,10 @@ export function DecisionCardsWorkspace({
       {!loading && data && activeList.length === 0 && (
         <div className={styles.emptyState} data-testid="decision-empty-state">
           {activeBoard === "resale_candidate"
-            ? "当前无满足中国可比证据与完整本地成本的转售候选，宁缺毋滥。"
-            : "当前分区暂无可跟进候选。"}
+            ? "当前暂无满足中国可比证据与完整本地成本的转售候选，宁缺毋滥。缺少运费或中国参考价的商品已自动分流至待补事实队列，可稍后点击刷新榜单重新同步。"
+            : activeBoard === "needs_facts"
+              ? "当前待补事实队列为空，暂时没有缺少运费或配件信息的高潜商品。系统扫描到需进一步核实的新货源后，会自动汇总到这里并附带关键追问。"
+              : "当前日本相对低价榜暂无符合同版可比门槛的候选商品。系统会自动排除空箱、散件和过期挂单，稍后点击刷新榜单即可同步最新扫描结果。"}
         </div>
       )}
 
@@ -460,7 +494,7 @@ export function DecisionCardsWorkspace({
               className={`${styles.card} ${card.isExpired ? styles.cardExpired : ""}`}
             >
               <div className={styles.cardHeader}>
-                <div>
+                <div className={styles.cardHeading}>
                   <h3 className={styles.cardTitle}>
                     {card.titleZh || card.titleRaw}
                   </h3>
@@ -670,11 +704,11 @@ export function DecisionCardsWorkspace({
               <div className={styles.feedbackBox}>
                 <strong>每人独立反馈 (事实纠错与个人偏好分离)</strong>
                 <div className={styles.feedbackRow}>
-                  {FACT_CODES.slice(0, 4).map((entry) => (
+                  {FACT_CODES.map((entry) => (
                     <button
                       key={entry.code}
                       type="button"
-                      className={styles.secondaryBtn}
+                      className={styles.feedbackChip}
                       data-testid={`fb-${card.itemId}-${entry.code}`}
                       onClick={() => void handleFeedback(card.itemId, entry.code)}
                     >
@@ -685,7 +719,7 @@ export function DecisionCardsWorkspace({
                     <button
                       key={entry.code}
                       type="button"
-                      className={styles.secondaryBtn}
+                      className={styles.feedbackChip}
                       data-testid={`fb-${card.itemId}-${entry.code}`}
                       onClick={() => void handleFeedback(card.itemId, entry.code)}
                     >

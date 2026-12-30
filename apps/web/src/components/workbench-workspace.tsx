@@ -2,6 +2,7 @@
 
 import type { Workspace } from "../lib/workspace-navigation";
 import { TERMS } from "../lib/terms";
+import { readWebMountFlags, type WebMountFlags } from "../lib/mount-flags";
 import { useEffect, useRef } from "react";
 import styles from "./workbench-workspace.module.css";
 import { AppleActionRail } from "./apple-action-rail";
@@ -27,7 +28,7 @@ const moreEntries = [
   ["assistant", TERMS.aiAssistant, "向 AI 提问、整理与翻译"],
 ] as const;
 
-export function WorkbenchWorkspace({onNavigate, onOpenDisliked, onOpenAnalysis, accounts, activeManagerId, onLogout, onOpenChat, activeCount, cartCount, language, onToggleLanguage, onOpenSettings, apiBaseUrl, accountId}: {
+export function WorkbenchWorkspace({onNavigate, onOpenDisliked, onOpenAnalysis, accounts, activeManagerId, onLogout, onOpenChat, activeCount, cartCount, language, onToggleLanguage, onOpenSettings, apiBaseUrl, accountId, mountFlags}: {
   onNavigate: (workspace: Workspace) => void;
   /** 不感兴趣 is a catalog view now; the entry opens it preselected. */
   onOpenDisliked: () => void;
@@ -46,7 +47,9 @@ export function WorkbenchWorkspace({onNavigate, onOpenDisliked, onOpenAnalysis, 
   onOpenSettings?: () => void;
   apiBaseUrl?: string;
   accountId?: string | null;
+  mountFlags?: WebMountFlags;
 }) {
+  const flags = mountFlags ?? readWebMountFlags();
   const root = useRef<HTMLElement>(null);
   useEffect(() => {
     const preference = matchMedia("(prefers-reduced-motion: reduce)");
@@ -82,7 +85,7 @@ export function WorkbenchWorkspace({onNavigate, onOpenDisliked, onOpenAnalysis, 
     </div>
     <section className={styles.group} data-scroll-entry aria-labelledby="workbench-tools-title">
       <h3 id="workbench-tools-title">数据与工具</h3>
-      <AppleActionRail>{toolEntries.map(([key,label,detail])=><button type="button" key={key} className={styles.entry} onClick={()=>onNavigate(key)}><span><strong>{label}</strong><small>{detail}</small></span><b aria-hidden="true">›</b></button>)}<button type="button" className={styles.entry} onClick={onOpenDisliked}><span><strong>{TERMS.disliked}</strong><small>回看排除过的商品</small></span><b aria-hidden="true">›</b></button></AppleActionRail>
+      <AppleActionRail>{toolEntries.map(([key,label,detail])=><button type="button" key={key} className={styles.entry} onClick={()=>onNavigate(key)}><span><strong>{label}</strong><small>{detail}</small></span><b aria-hidden="true">›</b></button>)}{flags.decisionCards && <button type="button" className={styles.entry} onClick={()=>onNavigate("decisions")}><span><strong>{TERMS.decisionCards}</strong><small>日本相对低价、转售候选与待补事实</small></span><b aria-hidden="true">›</b></button>}<button type="button" className={styles.entry} onClick={onOpenDisliked}><span><strong>{TERMS.disliked}</strong><small>回看排除过的商品</small></span><b aria-hidden="true">›</b></button></AppleActionRail>
     </section>
     <section className={styles.group} data-scroll-entry aria-labelledby="workbench-more-title">
       <h3 id="workbench-more-title">更多</h3>
@@ -92,6 +95,7 @@ export function WorkbenchWorkspace({onNavigate, onOpenDisliked, onOpenAnalysis, 
       <h3 id="workbench-settings-title">设置</h3>
       <AppleActionRail>
         <button type="button" className={styles.entry} onClick={()=>onNavigate("monitoring")}><span><strong>{TERMS.monitoring}</strong><small>类目、关键词与调度</small></span><b aria-hidden="true">›</b></button>
+        {flags.aiResourcesHub && <button type="button" className={styles.entry} onClick={()=>onNavigate("resources")}><span><strong>{TERMS.aiResources}</strong><small>双看板、真值集评价与规则实验</small></span><b aria-hidden="true">›</b></button>}
         {onOpenSettings && <button type="button" className={styles.entry} onClick={onOpenSettings}><span><strong>AI 状态</strong><small>剩余额度与赠送包到期日</small></span><b aria-hidden="true">›</b></button>}
         <button type="button" className={styles.entry} onClick={onToggleLanguage}><span><strong>显示语言</strong><small>{language==="zh"?"中文":"原文"}</small></span><b aria-hidden="true">›</b></button>
         {apiBaseUrl && <PushSettings apiBaseUrl={apiBaseUrl} accountId={accountId ?? null} />}

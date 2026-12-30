@@ -7,6 +7,7 @@ import { EmptyState } from "../components/empty-state";
 import { TodoHome } from "../components/todo-home";
 import { SellerProfile } from "../components/seller-profile";
 import { TERMS } from "../lib/terms";
+import { readWebMountFlags } from "../lib/mount-flags";
 import { clearSessionToken } from "../lib/session";
 import {
   buildReviewQueue,
@@ -234,6 +235,14 @@ const MarketIntelWorkspace = dynamic(
 const WorkbenchWorkspace = dynamic(
   () => import("../components/workbench-workspace").then((module) => module.WorkbenchWorkspace),
   { ssr: false, loading: workspaceFallback("工作台") },
+);
+const DecisionCardsWorkspace = dynamic(
+  () => import("../components/decision-cards-workspace").then((module) => module.DecisionCardsWorkspace),
+  { ssr: false, loading: workspaceFallback(TERMS.decisionCards) },
+);
+const AiResourcesWorkspace = dynamic(
+  () => import("../components/ai-resources-workspace").then((module) => module.AiResourcesWorkspace),
+  { ssr: false, loading: workspaceFallback(TERMS.aiResources) },
 );
 
 type Item = {
@@ -6279,6 +6288,7 @@ export default function Dashboard() {
     () => new Set(bundleShareItems.map((item) => item.id)),
     [bundleShareItems],
   );
+  const webMountFlags = useMemo(() => readWebMountFlags(), []);
   const navigationWorkspace:
     | "inventory"
     | "catalog"
@@ -6293,6 +6303,8 @@ export default function Dashboard() {
               "intel",
               "workbench",
               "monitoring",
+              "decisions",
+              "resources",
               "resale",
               "assistant",
             ].includes(workspace)
@@ -6436,8 +6448,33 @@ export default function Dashboard() {
             onOpenSettings={() => setSettingsOpen(true)}
             apiBaseUrl={API}
             accountId={activeManagerId || null}
+            mountFlags={webMountFlags}
           />
         )}
+        {workspace === "decisions" &&
+          (webMountFlags.decisionCards ? (
+            <DecisionCardsWorkspace
+              apiBaseUrl={API}
+              accountId={activeManagerId}
+              accountName={activeManager?.displayName ?? "搭档"}
+            />
+          ) : (
+            <section className="rounded-[28px] border border-black/[0.06] bg-white p-6 text-sm text-meta shadow-[0_10px_30px_rgba(0,0,0,0.06)]">
+              双人决策卡当前已通过前端开关暂停展示。如需恢复，请开启 NEXT_PUBLIC_MOUNT_DECISION_CARDS 后刷新页面。
+            </section>
+          ))}
+        {workspace === "resources" &&
+          (webMountFlags.aiResourcesHub ? (
+            <AiResourcesWorkspace
+              apiBaseUrl={API}
+              accountId={activeManagerId || null}
+              mountFlags={webMountFlags}
+            />
+          ) : (
+            <section className="rounded-[28px] border border-black/[0.06] bg-white p-6 text-sm text-meta shadow-[0_10px_30px_rgba(0,0,0,0.06)]">
+              AI 资源与治理页面当前已通过前端开关暂停展示。如需恢复，请开启 NEXT_PUBLIC_MOUNT_AI_RESOURCES_HUB 后刷新页面。
+            </section>
+          ))}
         {workspace === "intel" && <MarketIntelWorkspace apiBaseUrl={API} />}
         {workspace === "inventory" && (
           <TodoHome
@@ -8185,6 +8222,18 @@ export default function Dashboard() {
                     <span className="min-w-0 flex-1 text-sm font-semibold">
                       AI 状态
                     </span>
+                    {webMountFlags.aiResourcesHub && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSettingsOpen(false);
+                          navigateWorkspace("resources");
+                        }}
+                        className="min-h-11 shrink-0 whitespace-nowrap rounded-full bg-[#eaf2fc] px-3 text-xs font-semibold text-[#0066cc]"
+                      >
+                        完整双看板 ›
+                      </button>
+                    )}
                   </div>
                   <p className="mt-1 pl-8 text-xs text-ink/50">
                     {settingsAiSummary || "正在读取额度状态…"}
