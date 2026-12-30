@@ -1,6 +1,8 @@
 import { ServiceUnavailableException } from "@nestjs/common";
 import { describe, expect, it, vi } from "vitest";
 import {
+  extractGatewayErrorDetails,
+  extractPrismaErrorSummary,
   executePartialFailureBatch,
   executeSplittableBatch,
   isSplittableBatchError,
@@ -187,5 +189,39 @@ describe("executePartialFailureBatch (K08)", () => {
       ["a", "b"],
       ["c", "d"],
     ]);
+  });
+});
+
+describe("extractPrismaErrorSummary (R5)", () => {
+  const pgMessage =
+    'Invalid `prisma.aiBrief.upsert()` invocation in\n/app/apps/api/src/ai/ai-filler.service.ts:3299:30\n\n→ 3299 await upsert({\nError occurred during query execution:\nConnectorError(ConnectorError { user_facing_error: None, kind: QueryError(PostgresError { code: "23514", message: "new row for relation \\"ai_briefs\\" violates check constraint \\"ai_briefs_period_check\\"", severity: "ERROR", detail: Some("Failing row contains (id1, price_guide:x, a@b.co, postgres://u:p@h/db)"), column: None }) })';
+
+  it("extracts the PostgresError core and drops row values, URLs and file paths", () => {
+    const err = Object.assign(new Error(pgMessage), { name: "PrismaClientUnknownRequestError" });
+    const summary = extractPrismaErrorSummary(err)!;
+    expect(summary).toContain("PostgresError(23514)");
+    expect(summary).toContain("ai_briefs_period_check");
+    expect(summary).not.toMatch(/a@b\.co|postgres:\/\/|\/app\/|Failing row/);
+    expect(summary.length).toBeLessThanOrEqual(200);
+  });
+
+  it("surfaces known-request-error code and meta without raw values, and ignores non-Prisma errors", () => {
+    const known = Object.assign(new Error("Unique constraint failed on the fields: (`period`,`period_start`)"), {
+      name: "PrismaClientKnownRequestError",
+      code: "P2002",
+      meta: { modelName: "AiBrief", target: ["period", "period_start"] },
+    });
+    const summary = extractPrismaErrorSummary(known)!;
+    expect(summary).toContain("Unique constraint failed");
+    expect(summary).toContain("modelName=AiBrief");
+    expect(extractPrismaErrorSummary(new Error("boom"))).toBeNull();
+  });
+
+  it("extractGatewayErrorDetails keeps code and caps Prisma reason at 200 chars", () => {
+    const err = Object.assign(new Error("x".repeat(2000)), { name: "PrismaClientUnknownRequestError" });
+    const details = extractGatewayErrorDetails(err);
+    expect(details.code).toBe("PrismaClientUnknownRequestError");
+    expect(details.reason.length).toBeLessThanOrEqual(200);
+    expect(extractGatewayErrorDetails(new Error("")).reason).toBe("Error");
   });
 });

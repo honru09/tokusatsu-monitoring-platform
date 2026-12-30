@@ -6,11 +6,19 @@ import {
   DEFAULT_FILLER_FAILURE_COOLDOWN_MS,
   FILLER_CLASSIFIER_TYPES,
   FILLER_FAILURE_CLASSIFIER_TYPES,
+  AI_BRIEF_ALLOWED_PERIODS,
+  MARKET_BRIEF_DB_PERIOD,
+  MARKET_CONTENT_SEGMENTS,
+  buildMarketBriefUpsertArgs,
   buildSimilarTitleGroups,
   buildWeightedRotationRing,
   fillerConfigFromEnv,
+  marketBriefDbPeriodStart,
   mergeDeepAnalysisDetailsZh,
   redactPublicListingText,
+  sanitizeJsonValueForPrisma,
+  sanitizeMarketBriefModel,
+  sanitizeMarketBriefResult,
   summarizePrices,
 } from "./ai-filler.service.js";
 
@@ -444,8 +452,9 @@ describe("AiFillerService", () => {
     expect(prisma.aiBrief.upsert).toHaveBeenCalledWith(
       expect.objectContaining({
         create: expect.objectContaining({
-          period: "weekly_report:kamen_rider",
+          period: "system",
           result: expect.objectContaining({
+            targetKey: "weekly_report:kamen_rider",
             published: false,
             generatedBy: "ai_filler",
           }),
@@ -1097,17 +1106,40 @@ describe("AiFillerService", () => {
   it("R3: market_content isolates single-target failure, continues to next target, and cools down failed target for the period", async () => {
     vi.stubEnv("AI_FILLER_MARKET_SEGMENTS_PER_CYCLE", "1");
     const persistedPeriods = new Set<string>();
+    const slotKey = (period: string, periodStart: Date) =>
+      `${period}@${periodStart.toISOString()}`;
+    const persistedSlots = new Map<string, string>();
     const prisma = createPrismaMock();
     prisma.aiBrief.findUnique.mockImplementation(
-      async ({ where }: { where: { period_periodStart: { period: string } } }) =>
-        persistedPeriods.has(where.period_periodStart.period)
-          ? { id: `brief-${where.period_periodStart.period}` }
-          : null,
+      async ({
+        where,
+      }: {
+        where: { period_periodStart: { period: string; periodStart: Date } };
+      }) => {
+        const { period, periodStart } = where.period_periodStart;
+        return persistedSlots.has(slotKey(period, periodStart))
+          ? { id: "brief-existing" }
+          : null;
+      },
     );
     prisma.aiBrief.upsert.mockImplementation(
-      async ({ create }: { create: { period: string } }) => {
-        persistedPeriods.add(create.period);
-        return { id: `brief-${create.period}` };
+      async ({
+        create,
+      }: {
+        create: {
+          period: string;
+          periodStart: Date;
+          result: { targetKey: string };
+        };
+      }) => {
+        // ai_briefs_period_check: only these literals are DB-legal.
+        expect(["24h", "7d", "30d", "90d", "system"]).toContain(create.period);
+        persistedSlots.set(
+          slotKey(create.period, create.periodStart),
+          create.result.targetKey,
+        );
+        persistedPeriods.add(create.result.targetKey);
+        return { id: `brief-${create.result.targetKey}` };
       },
     );
     prisma.item.findMany.mockResolvedValue([
@@ -1592,5 +1624,223 @@ describe("AiFillerService", () => {
     expect(cleaned).not.toContain("03-1234-5678");
     expect(cleaned).not.toContain("101-0021");
     expect(cleaned).not.toContain("shop_abc");
+  });
+
+  it("R5: market brief DB period/slots satisfy ai_briefs CHECK + unique key for all targets, even on Mondays", () => {
+    // Monday 00:00Z: dayStart === weekStart.
+    const monday = new Date("2026-12-28T00:00:00.000Z");
+    expect(AI_BRIEF_ALLOWED_PERIODS).toContain(MARKET_BRIEF_DB_PERIOD);
+    const seen = new Set<string>();
+    MARKET_CONTENT_SEGMENTS.forEach((_, index) => {
+      for (const kind of ["price_guide", "weekly_report"] as const) {
+        const start = marketBriefDbPeriodStart(kind, monday, index);
+        expect(start.getTime()).toBeGreaterThan(monday.getTime());
+        // ai_briefs_range_check: period_end > period_start (weekly end = +7d)
+        expect(start.getTime()).toBeLessThan(monday.getTime() + 86_400_000);
+        seen.add(start.toISOString());
+      }
+    });
+    expect(seen.size).toBe(MARKET_CONTENT_SEGMENTS.length * 2);
+    expect(marketBriefDbPeriodStart("price_guide", new Date("invalid"), 0).getTime()).not.toBeNaN();
+  });
+
+  it("R5: sanitizeJsonValueForPrisma strips undefined/functions, converts BigInt/NaN/Infinity/Date, breaks cycles, removes NUL & lone surrogates", () => {
+    const cyc: Record<string, unknown> = { a: 1 };
+    cyc.self = cyc;
+    const out = sanitizeJsonValueForPrisma({
+      u: undefined,
+      f: () => 1,
+      s: Symbol("x"),
+      big: 12n,
+      huge: 2n ** 70n,
+      nan: Number.NaN,
+      inf: Number.POSITIVE_INFINITY,
+      negZero: -0,
+      d: new Date("2026-12-30T00:00:00.000Z"),
+      badDate: new Date("nope"),
+      nul: "a\u0000b\ud800c",
+      "k\u0000ey": "v",
+      arr: [1, undefined, "x", () => 0, 2n],
+      cyc,
+      set: new Set([1, 2]),
+      map: new Map([["m", 1]]),
+    });
+    expect(out).toEqual({
+      big: 12,
+      huge: (2n ** 70n).toString(),
+      nan: null,
+      inf: null,
+      negZero: 0,
+      d: "2026-12-30T00:00:00.000Z",
+      badDate: null,
+      nul: "abc",
+      key: "v",
+      arr: [1, "x", 2],
+      cyc: { a: 1 },
+      set: [1, 2],
+      map: { m: 1 },
+    });
+    expect(() => JSON.stringify(out)).not.toThrow();
+    // depth bound
+    let deep: Record<string, unknown> = {};
+    const root = deep;
+    for (let i = 0; i < 40; i += 1) {
+      const next: Record<string, unknown> = {};
+      deep.n = next;
+      deep = next;
+    }
+    expect(() => JSON.stringify(sanitizeJsonValueForPrisma(root))).not.toThrow();
+  });
+
+  it("R5: sanitizeMarketBriefModel bounds length and falls back to unknown", () => {
+    expect(sanitizeMarketBriefModel("m".repeat(500))).toHaveLength(128);
+    expect(sanitizeMarketBriefModel(undefined)).toBe("unknown");
+    expect(sanitizeMarketBriefModel("  \n ")).toBe("unknown");
+    expect(sanitizeMarketBriefModel("deep\u0000seek\nv4")).toBe("deepseek v4");
+  });
+
+  it("R5: sanitizeMarketBriefResult forces meta fields and clamps confidence/stat numbers", () => {
+    const result = sanitizeMarketBriefResult(
+      {
+        segmentKey: "unknown",
+        confidence: 7,
+        published: true,
+        generatedBy: "someone",
+        titleZh: "标题",
+        extra: undefined,
+      },
+      {
+        kind: "price_guide",
+        targetKey: "price_guide:ultraman",
+        segmentKey: "ultraman",
+        periodStart: new Date("2026-12-30T00:00:00.000Z"),
+        periodEnd: new Date("2026-12-31T00:00:00.000Z"),
+        sampleCount: Number.NaN,
+        overallPriceStatsJpy: {
+          count: 3,
+          minJpy: -5,
+          p25Jpy: 10,
+          medianJpy: 20.6,
+          p75Jpy: Number.POSITIVE_INFINITY,
+          maxJpy: 40,
+          avgJpy: 25,
+        },
+      },
+    );
+    expect(result).toMatchObject({
+      kind: "price_guide",
+      targetKey: "price_guide:ultraman",
+      segmentKey: "ultraman",
+      published: false,
+      generatedBy: "ai_filler",
+      sampleCount: 0,
+      confidence: 1,
+      titleZh: "标题",
+      periodStart: "2026-12-30T00:00:00.000Z",
+      overallPriceStatsJpy: { count: 3, minJpy: 0, medianJpy: 21, p75Jpy: 0 },
+    });
+    expect("extra" in result).toBe(false);
+    expect(JSON.parse(JSON.stringify(result))).toEqual(result);
+  });
+
+  it("R5: buildMarketBriefUpsertArgs always emits a CHECK-legal period, ordered range, bounded model and JSON-safe result", () => {
+    const dayStart = new Date("2026-12-30T00:00:00.000Z");
+    const args = buildMarketBriefUpsertArgs({
+      kind: "price_guide",
+      targetKey: "price_guide:kamen_rider",
+      segmentKey: "kamen_rider",
+      dbPeriodStart: marketBriefDbPeriodStart("price_guide", dayStart, 0),
+      logicalPeriodStart: dayStart,
+      periodEnd: new Date(dayStart.getTime() + 86_400_000),
+      model: "x".repeat(400),
+      data: { titleZh: "t", bad: undefined, big: 5n, nan: Number.NaN },
+      sampleCount: 3,
+      overallPriceStatsJpy: null,
+    });
+    expect(args.where.period_periodStart.period).toBe("system");
+    expect(args.create.period).toBe("system");
+    expect(args.create.periodStart.toISOString()).toBe("2026-12-30T00:00:01.000Z");
+    expect(args.create.periodEnd.getTime()).toBeGreaterThan(args.create.periodStart.getTime());
+    expect(args.create.model).toHaveLength(128);
+    expect(args.update.model).toBe(args.create.model);
+    expect(args.create.result).toMatchObject({
+      targetKey: "price_guide:kamen_rider",
+      titleZh: "t",
+      big: 5,
+      nan: null,
+      published: false,
+    });
+    expect("bad" in (args.create.result as object)).toBe(false);
+
+    // Degenerate dates never yield an invalid range.
+    const bad = buildMarketBriefUpsertArgs({
+      kind: "weekly_report",
+      targetKey: "weekly_report:x",
+      segmentKey: "x",
+      dbPeriodStart: new Date("invalid"),
+      logicalPeriodStart: new Date("invalid"),
+      periodEnd: new Date("invalid"),
+      model: 42,
+      data: null,
+      sampleCount: 1,
+      overallPriceStatsJpy: null,
+    });
+    expect(bad.create.periodEnd.getTime()).toBeGreaterThan(bad.create.periodStart.getTime());
+    expect(bad.create.model).toBe("unknown");
+  });
+
+  it("R5: market_content persists dirty salvaged data (undefined/BigInt/NaN) and records Prisma upsert failures with a redacted <=200-char summary", async () => {
+    vi.stubEnv("AI_FILLER_MARKET_SEGMENTS_PER_CYCLE", "1");
+    const prisma = createPrismaMock();
+    prisma.aiBrief.findUnique.mockResolvedValue(null);
+    prisma.item.findMany.mockResolvedValue([
+      makePublicItem({ id: "d1", priceCurrent: 2000 }),
+      makePublicItem({ id: "d2", priceCurrent: 3000 }),
+      makePublicItem({ id: "d3", priceCurrent: 4000 }),
+    ]);
+    const gateway = {
+      resourceStatus: vi.fn().mockResolvedValue({ configured: true, available: true, quotaState: "normal" }),
+      executeJson: vi.fn().mockResolvedValue({
+        model: "deepseek-v4.1-flash",
+        data: { titleZh: "t", summaryZh: "s", dirty: undefined, big: 9n, nan: Number.NaN, confidence: 3 },
+      }),
+    };
+    const service = new AiFillerService(prisma as never, gateway as never, { execute: vi.fn() } as never);
+    const now = new Date("2026-12-30T05:00:00.000Z");
+
+    // 1) success path: upsert receives clean args
+    await service.runFillerCycle({ kind: "market_content", now });
+    expect(prisma.aiBrief.upsert).toHaveBeenCalled();
+    const call = prisma.aiBrief.upsert.mock.calls[0]![0] as {
+      create: { period: string; result: Record<string, unknown> };
+    };
+    expect(call.create.period).toBe("system");
+    expect(call.create.result.confidence).toBe(1);
+    expect("dirty" in call.create.result).toBe(false);
+    expect(() => JSON.stringify(call.create.result)).not.toThrow();
+
+    // 2) failure path: Prisma error summary is surfaced, redacted, capped
+    prisma.aiBrief.upsert.mockRejectedValue(
+      Object.assign(
+        new Error(
+          'Invalid `prisma.aiBrief.upsert()` invocation in\n/app/apps/api/src/ai/ai-filler.service.ts:3299:30\n\n  3296 foo\n→ 3299 await this.prisma.aiBrief.upsert({\nError occurred during query execution:\nConnectorError(ConnectorError { user_facing_error: None, kind: QueryError(PostgresError { code: "23514", message: "new row for relation \\"ai_briefs\\" violates check constraint \\"ai_briefs_period_check\\"", severity: "ERROR", detail: Some("Failing row contains (abc, price_guide:kamen_rider, secret@example.com, postgres://u:p@db/x)"), column: None }) })',
+        ),
+        { name: "PrismaClientUnknownRequestError" },
+      ),
+    );
+    const later = new Date("2026-12-30T06:00:00.000Z");
+    const prisma2Service = new AiFillerService(prisma as never, gateway as never, { execute: vi.fn() } as never);
+    await prisma2Service.runFillerCycle({ kind: "market_content", now: later });
+    const status = await prisma2Service.fillerStatus(later);
+    const errs = status.lastErrors.market_content;
+    expect(errs.length).toBeGreaterThan(0);
+    for (const err of errs) {
+      expect(err.code).toBe("PrismaClientUnknownRequestError");
+      expect(err.reason.length).toBeLessThanOrEqual(200 + 40); // + "price_guide:segment: " prefix
+      expect(err.reason).toContain("ai_briefs_period_check");
+      expect(err.reason).not.toContain("secret@example.com");
+      expect(err.reason).not.toContain("postgres://");
+      expect(err.reason).not.toContain("/app/apps");
+    }
   });
 });
