@@ -29,7 +29,7 @@ describe("K01 Deployment & Usage Baseline", () => {
     expect(summary.limits.gatewayTotalRpmLimit).toBe(9);
     expect(summary.limits.gatewayBackgroundRpmLimit).toBe(7);
     expect(summary.limits.globalMaxConcurrency).toBe(3);
-    expect(summary.limits.backgroundMaxConcurrency).toBe(1);
+    expect(summary.limits.backgroundMaxConcurrency).toBe(2);
     expect(summary.limits.backgroundCooldownMs).toBe(600_000);
     expect(summary.outboundEntrypoints.length).toBe(OUTBOUND_AI_ENTRYPOINTS.length);
     expect(summary.configConflicts.some((c) => c.includes("MEGASEEK_PRIVATE_DATA_AUTHORIZED"))).toBe(true);

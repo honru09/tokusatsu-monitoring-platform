@@ -159,6 +159,8 @@ function clearProviderEnvironment() {
     "AI_SPRINT_DISABLED",
     "AI_PUBLISH_DISABLED",
     "AI_GLOBAL_ADMISSION_REDIS_REQUIRED",
+    "AI_ADMISSION_CLEAN_WINDOW_MS",
+    "AI_ADMISSION_CLEAN_SUCCESSES_PER_STEP",
   ])
     delete process.env[name];
 }
@@ -962,6 +964,96 @@ describe("AiGatewayService", () => {
         gateway as unknown as { gatewayDeadlineMs(): number }
       ).gatewayDeadlineMs(),
     ).toBe(240_000);
+  });
+
+  it("recovers globalAdmission rateMultiplier & backgroundSlotPenalty on clean gateway successes after 429 and re-backs off on repeat 429", async () => {
+    vi.useFakeTimers();
+    const startMs = Date.UTC(2026, 11, 30, 3, 0, 0);
+    vi.setSystemTime(startMs);
+    configure(megaseekCase, "free");
+    process.env.AI_429_RETRY_DELAY_MS = "100";
+    process.env.AI_ADMISSION_CLEAN_WINDOW_MS = "10000";
+    process.env.AI_ADMISSION_CLEAN_SUCCESSES_PER_STEP = "2";
+
+    let should429 = true;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        should429
+          ? Response.json(
+              { error: { type: "rate_limit_error", message: "rate limit" } },
+              { status: 429, headers: { "retry-after": "1" } },
+            )
+          : success(MEGASEEK_MODEL, "恢复成功"),
+      ),
+    );
+    const { gateway } = service();
+
+    // 1. Trigger 429 -> gateway retries once after 100ms, both hit 429 -> rateMultiplier drops to 0.64 and backgroundSlotPenalty=1
+    const failedPromise = gateway
+      .executeJson(request("trigger-429"))
+      .catch((err: unknown) => err);
+    await vi.advanceTimersByTimeAsync(200);
+    await failedPromise;
+    expect(gateway.globalAdmission.effectiveLimits("normal", Date.now())).toMatchObject({
+      rateMultiplier: 0.64,
+      backgroundSlotPenalty: 1,
+      backgroundMaxConcurrency: 1,
+    });
+
+    // 2. Upstream recovers: 2 clean windows of 2 successes each restore 0.64 -> 0.8 -> 1.0 & backgroundSlotPenalty=0
+    should429 = false;
+    await vi.advanceTimersByTimeAsync(11_000);
+    await gateway.executeJson(request("clean-1a"));
+    await gateway.executeJson(request("clean-1b"));
+    expect(gateway.globalAdmission.effectiveLimits("normal", Date.now()).rateMultiplier).toBe(0.8);
+
+    await vi.advanceTimersByTimeAsync(11_000);
+    await gateway.executeJson(request("clean-2a"));
+    await gateway.executeJson(request("clean-2b"));
+    expect(gateway.globalAdmission.effectiveLimits("normal", Date.now())).toMatchObject({
+      rateMultiplier: 1,
+      totalRpmLimit: 9,
+      backgroundRpmLimit: 7,
+      backgroundSlotPenalty: 0,
+      backgroundMaxConcurrency: 2,
+    });
+
+    // 3. Repeat 429 backs off again
+    should429 = true;
+    const secondFail = gateway
+      .executeJson(request("repeat-429"))
+      .catch((err: unknown) => err);
+    await vi.advanceTimersByTimeAsync(200);
+    await secondFail;
+    expect(gateway.globalAdmission.effectiveLimits("normal", Date.now()).rateMultiplier).toBeLessThan(1);
+    expect(gateway.globalAdmission.effectiveLimits("normal", Date.now()).backgroundSlotPenalty).toBe(1);
+  });
+
+  it("reports unified backgroundMaxConcurrency across policy, switches, admission, and baseline while keeping sprintDisabled=true", async () => {
+    configure(megaseekCase, "free");
+    const { gateway } = service();
+
+    const defaultStatus = await gateway.resourceStatus();
+    expect(defaultStatus.provider).toBe("megaseek");
+    if (defaultStatus.provider === "megaseek") {
+      expect(defaultStatus.backgroundMaxConcurrency).toBe(2);
+      expect(defaultStatus.switches.backgroundMaxConcurrency).toBe(2);
+      expect(defaultStatus.admission.limits.backgroundMaxConcurrency).toBe(2);
+      expect(defaultStatus.baseline.limits.backgroundMaxConcurrency).toBe(2);
+      expect(defaultStatus.switches.sprintDisabled).toBe(true);
+    }
+
+    // Operator rollback via env BACKGROUND_AI_MAX_CONCURRENCY=1 aligns all four fields to 1
+    process.env.BACKGROUND_AI_MAX_CONCURRENCY = "1";
+    const { gateway: rolledBackGateway } = service();
+    const rolledBackStatus = await rolledBackGateway.resourceStatus();
+    if (rolledBackStatus.provider === "megaseek") {
+      expect(rolledBackStatus.backgroundMaxConcurrency).toBe(1);
+      expect(rolledBackStatus.switches.backgroundMaxConcurrency).toBe(1);
+      expect(rolledBackStatus.admission.limits.backgroundMaxConcurrency).toBe(1);
+      expect(rolledBackStatus.baseline.limits.backgroundMaxConcurrency).toBe(1);
+    }
   });
 });
 

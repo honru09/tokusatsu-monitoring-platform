@@ -37,7 +37,7 @@ describe("ai-filler worker processor", () => {
     vi.stubEnv("AI_INTERNAL_TOKEN", "secret-token");
     vi.stubEnv("API_INTERNAL_URL", "http://api:3001");
 
-    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(
+    const fetcher = vi.fn<typeof fetch>().mockImplementation(async () =>
       Response.json({
         kind: "auto",
         executedKind: "backfill",
@@ -63,6 +63,16 @@ describe("ai-filler worker processor", () => {
         headers: expect.objectContaining({
           "x-ai-internal-token": "secret-token",
         }),
+        body: JSON.stringify({ kind: "auto", maxBatches: 2 }),
+      }),
+    );
+
+    vi.stubEnv("AI_FILLER_MAX_BATCHES_PER_CYCLE", "6");
+    await processAiFiller({ fetcher });
+    expect(fetcher).toHaveBeenLastCalledWith(
+      "http://api:3001/ai/internal/filler/run",
+      expect.objectContaining({
+        body: JSON.stringify({ kind: "auto", maxBatches: 6 }),
       }),
     );
   });

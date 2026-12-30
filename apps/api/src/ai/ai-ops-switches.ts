@@ -7,6 +7,11 @@
 // - sprintDisabled:     stops idle borrowing & >80% sprint acceleration (default: true = sprint OFF)
 // - publishDisabled:    stops any external publishing / guide push (default: true = publish OFF)
 
+import {
+  MEGASEEK_BACKGROUND_MAX_CONCURRENCY,
+  MEGASEEK_MAX_CONCURRENCY,
+} from "./ai-config.js";
+
 export const AI_ADOPTABLE_FIELDS = [
   "titleZh",
   "descriptionZh",
@@ -114,13 +119,19 @@ export function readAiOpsSwitches(
   // Per K07 / plan: sprint & external publishing default to disabled unless explicitly opened.
   const sprintDisabled = parseBoolEnv(env, "AI_SPRINT_DISABLED", true);
   const publishDisabled = parseBoolEnv(env, "AI_PUBLISH_DISABLED", true);
-  // K05 canary: default 1 (safe), operator may step 1 -> 2 via BACKGROUND_AI_MAX_CONCURRENCY.
+  // Unified background concurrency default (2 of 3 MegaSeek slots, always reserving
+  // >= 1 slot for realtime via maxConcurrency - 1 ceiling). Operator may roll back to 1
+  // via BACKGROUND_AI_MAX_CONCURRENCY=1.
+  const backgroundMaxConcurrencyCeiling = Math.max(
+    1,
+    MEGASEEK_MAX_CONCURRENCY - 1,
+  );
   const backgroundMaxConcurrency = parseBoundedInt(
     env,
     "BACKGROUND_AI_MAX_CONCURRENCY",
+    Math.min(MEGASEEK_BACKGROUND_MAX_CONCURRENCY, backgroundMaxConcurrencyCeiling),
     1,
-    1,
-    2,
+    backgroundMaxConcurrencyCeiling,
   );
   const globalAdmissionRedisRequired = parseBoolEnv(
     env,

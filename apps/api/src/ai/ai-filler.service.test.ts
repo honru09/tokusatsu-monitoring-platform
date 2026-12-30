@@ -4,6 +4,7 @@ import {
   AiFillerService,
   FILLER_CLASSIFIER_TYPES,
   buildSimilarTitleGroups,
+  buildWeightedRotationRing,
   fillerConfigFromEnv,
   mergeDeepAnalysisDetailsZh,
   summarizePrices,
@@ -607,5 +608,215 @@ describe("AiFillerService", () => {
         }),
       }),
     );
+  });
+
+  it("rotates fairly across all 4 workloads in auto mode even while backfill has endless backlog", async () => {
+    vi.stubEnv("AI_FILLER_MARKET_SEGMENTS_PER_CYCLE", "1");
+    const prisma = createPrismaMock();
+    // Backfill & deep_analysis items always exist; duplicate_detection finds pairs; market_content has pending brief
+    prisma.item.findMany.mockImplementation(async (args?: { where?: Record<string, unknown>; select?: Record<string, unknown> }) => {
+      const selectKeys = Object.keys(args?.select ?? {});
+      // Peer price stats query only selects priceCurrent
+      if (selectKeys.length === 1 && selectKeys[0] === "priceCurrent") {
+        return [{ priceCurrent: 3500 }, { priceCurrent: 4500 }, { priceCurrent: 5000 }];
+      }
+      const where = args?.where as {
+        classifications?: { none?: { classifierType?: string } };
+        categoryIp?: string;
+      } | undefined;
+      const noneType = where?.classifications?.none?.classifierType;
+      if (noneType === FILLER_CLASSIFIER_TYPES.duplicate_detection) {
+        return [
+          makePublicItem({
+            id: "dup-1",
+            titleRaw: "S.H.Figuarts 真骨彫 仮面ライダーカブト",
+            categoryIp: "kamen_rider",
+          }),
+          makePublicItem({
+            id: "dup-2",
+            titleRaw: "美品 S.H.Figuarts 真骨彫 仮面ライダーカブト 箱付",
+            categoryIp: "kamen_rider",
+          }),
+        ];
+      }
+      if (!noneType) {
+        // market_content sampleItems query
+        return [
+          makePublicItem({ id: "mc-1", priceCurrent: 2000, categoryToyType: "dx_belt" }),
+          makePublicItem({ id: "mc-2", priceCurrent: 3500, categoryToyType: "dx_belt" }),
+          makePublicItem({ id: "mc-3", priceCurrent: 5000, categoryToyType: "sofubi" }),
+        ];
+      }
+      return [makePublicItem({ id: `item-${noneType}` })];
+    });
+
+    const gateway = {
+      resourceStatus: vi.fn().mockResolvedValue({
+        configured: true,
+        available: true,
+        quotaState: "normal",
+      }),
+      executeJson: vi.fn().mockImplementation(async (req: { task: string; messages: Array<{ content: string }> }) => {
+        if (req.task === "cross_validation") {
+          const parsed = JSON.parse(req.messages[1]!.content) as {
+            groups: Array<{ groupId: string }>;
+          };
+          return {
+            model: "deepseek-v4.1-flash",
+            data: {
+              groups: parsed.groups.map((g) => ({
+                groupId: g.groupId,
+                sameProduct: false,
+                confidence: 0.9,
+                canonicalTitleZh: "假面骑士甲斗",
+                canonicalItemId: "dup-1",
+                duplicateItemIds: [],
+                reasonZh: "测试样本",
+              })),
+            },
+          };
+        }
+        return {
+          model: "deepseek-v4.1-flash",
+          data: {
+            kind: "price_guide",
+            segmentKey: "kamen_rider",
+            titleZh: "假面骑士价格指南",
+            summaryZh: "测试摘要",
+            priceGuide: [
+              {
+                subCategoryZh: "DX 腰带",
+                priceBandJpy: "¥2,000 - ¥3,500",
+                jianlouThresholdJpy: "¥2,200 以下",
+                notesZh: "测试说明",
+              },
+            ],
+            weeklyHighlightsZh: ["样本稳定"],
+            risksZh: ["注意运费"],
+            suggestedKeywords: ["仮面ライダー DX"],
+            confidence: 0.88,
+          },
+        };
+      }),
+    };
+    const productAi = {
+      execute: vi.fn().mockImplementation(async (_op: string, input: { messages: Array<{ content: string }> }) => {
+        const parsed = JSON.parse(input.messages[1]!.content) as {
+          items: Array<{ itemId: string }>;
+        };
+        return {
+          model: "deepseek-v4.1-flash",
+          data: {
+            items: parsed.items.map((row) => makeEnrichment(row.itemId)),
+          },
+        };
+      }),
+    };
+    const service = new AiFillerService(
+      prisma as never,
+      gateway as never,
+      productAi as never,
+    );
+
+    const executedKinds: string[] = [];
+    for (let cycle = 0; cycle < 9; cycle += 1) {
+      const res = await service.runFillerCycle({ kind: "auto" });
+      expect(res.processed).toBeGreaterThan(0);
+      executedKinds.push(res.executedKind!);
+    }
+
+    const counts = executedKinds.reduce<Record<string, number>>((acc, kind) => {
+      acc[kind] = (acc[kind] ?? 0) + 1;
+      return acc;
+    }, {});
+    // Exact weighted fair share over 9 cycles: backfill=4, deep_analysis=2, duplicate_detection=2, market_content=1
+    expect(counts).toEqual({
+      backfill: 4,
+      deep_analysis: 2,
+      duplicate_detection: 2,
+      market_content: 1,
+    });
+    expect(buildWeightedRotationRing()).toHaveLength(9);
+  });
+
+  it("falls through cleanly when the scheduled primary workload has no pending work", async () => {
+    const prisma = createPrismaMock();
+    // Only backfill has pending items; deep_analysis/duplicate_detection/market_content are caught up
+    prisma.aiBrief.findUnique.mockResolvedValue({ id: "already-generated" });
+    prisma.item.findMany.mockImplementation(async (args?: { where?: Record<string, unknown>; select?: Record<string, unknown> }) => {
+      const selectKeys = Object.keys(args?.select ?? {});
+      if (selectKeys.length === 1 && selectKeys[0] === "priceCurrent") {
+        return [{ priceCurrent: 4000 }];
+      }
+      const where = args?.where as {
+        classifications?: { none?: { classifierType?: string } };
+      } | undefined;
+      if (where?.classifications?.none?.classifierType === FILLER_CLASSIFIER_TYPES.backfill) {
+        return [makePublicItem({ id: "only-backfill-1" })];
+      }
+      return [];
+    });
+    const gateway = {
+      resourceStatus: vi.fn().mockResolvedValue({
+        configured: true,
+        available: true,
+        quotaState: "normal",
+      }),
+      executeJson: vi.fn(),
+    };
+    const productAi = {
+      execute: vi.fn().mockResolvedValue({
+        model: "deepseek-v4.1-flash",
+        data: { items: [makeEnrichment("only-backfill-1")] },
+      }),
+    };
+    const service = new AiFillerService(
+      prisma as never,
+      gateway as never,
+      productAi as never,
+    );
+
+    // Run 5 cycles so the rotation cursor visits deep_analysis, duplicate_detection, and market_content too
+    for (let i = 0; i < 5; i += 1) {
+      const res = await service.runFillerCycle({ kind: "auto" });
+      expect(res.executedKind).toBe("backfill");
+      expect(res.processed).toBe(1);
+    }
+  });
+
+  it("exposes scaled Sprint R2 batch/budget/maxBatches defaults and supports env rollback", () => {
+    const defaults = fillerConfigFromEnv({});
+    expect(defaults).toMatchObject({
+      enabled: true,
+      backfillBatchSize: 36,
+      deepAnalysisBatchSize: 40,
+      duplicateGroupBatchSize: 30,
+      marketSegmentsPerCycle: 4,
+      batchCharBudget: 130_000,
+      maxBatchesPerCycle: 2,
+      rotationWeights: {
+        backfill: 4,
+        deep_analysis: 2,
+        duplicate_detection: 2,
+        market_content: 1,
+      },
+    });
+
+    const rolledBack = fillerConfigFromEnv({
+      AI_FILLER_BACKFILL_BATCH_SIZE: "24",
+      AI_FILLER_DEEP_ANALYSIS_BATCH_SIZE: "28",
+      AI_FILLER_DUPLICATE_GROUP_BATCH_SIZE: "20",
+      AI_FILLER_MARKET_SEGMENTS_PER_CYCLE: "2",
+      AI_FILLER_BATCH_CHAR_BUDGET: "90000",
+      AI_FILLER_MAX_BATCHES_PER_CYCLE: "1",
+    });
+    expect(rolledBack).toMatchObject({
+      backfillBatchSize: 24,
+      deepAnalysisBatchSize: 28,
+      duplicateGroupBatchSize: 20,
+      marketSegmentsPerCycle: 2,
+      batchCharBudget: 90_000,
+      maxBatchesPerCycle: 1,
+    });
   });
 });

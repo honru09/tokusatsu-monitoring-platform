@@ -107,7 +107,7 @@ export class InternalFillerRunDto {
   @IsOptional()
   @IsInt()
   @Min(1)
-  @Max(4)
+  @Max(12)
   maxBatches?: number;
 
   @IsOptional()

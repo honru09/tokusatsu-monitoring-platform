@@ -1471,7 +1471,7 @@ export async function scheduleJobs() {
         repeat: {
           every: Math.max(
             5_000,
-            Number(process.env.AI_FILLER_INTERVAL_MS ?? 8_000),
+            Number(process.env.AI_FILLER_INTERVAL_MS ?? 6_000),
           ),
         },
         removeOnComplete: 100,

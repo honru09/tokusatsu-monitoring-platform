@@ -249,4 +249,132 @@ describe("K05 Global Concurrency, Rolling-Window Pacing & Redis Fail-Closed", ()
       expect(decision.reason).toBe("redis_unavailable");
     }
   });
+
+  it("recovers rateMultiplier 0.25 -> 1.0 and restores backgroundSlotPenalty across clean success windows, then backs off again on new 429", async () => {
+    let nowMs = Date.UTC(2026, 11, 30, 1, 0, 0);
+    const controller = new GlobalAiAdmissionController({
+      totalRpmLimit: 9,
+      backgroundRpmLimit: 7,
+      maxConcurrency: 3,
+      backgroundMaxConcurrency: 2,
+      cleanWindowMs: 60_000,
+      cleanSuccessesPerStep: 3,
+      now: () => nowMs,
+    });
+
+    // Drive rateMultiplier all the way down to floor 0.25 and penalize 1 background slot
+    for (let i = 0; i < 7; i += 1) {
+      await controller.recordRateLimitBackoff({
+        cooldownUntilMs: nowMs + 60_000,
+        throttleMultiplier: 0.8,
+        dropBackgroundSlot: true,
+      });
+    }
+    expect(controller.effectiveLimits("normal", nowMs)).toMatchObject({
+      rateMultiplier: 0.25,
+      totalRpmLimit: 2,
+      backgroundRpmLimit: 1,
+      backgroundMaxConcurrency: 1,
+      backgroundSlotPenalty: 1,
+    });
+
+    // Successes during cooldown MUST NOT recover prematurely
+    nowMs += 30_000;
+    for (let s = 0; s < 5; s += 1) {
+      expect(controller.recordSuccess(nowMs).steppedUp).toBe(false);
+    }
+    expect(controller.effectiveLimits("normal", nowMs).rateMultiplier).toBe(0.25);
+
+    // Move past cooldown (+30s = 60s total), still < cleanWindowMs after cooldown -> no step yet
+    nowMs += 35_000;
+    expect(controller.recordSuccess(nowMs).steppedUp).toBe(false);
+    expect(controller.recordSuccess(nowMs).steppedUp).toBe(false);
+    expect(controller.effectiveLimits("normal", nowMs).rateMultiplier).toBe(0.25);
+
+    // Step across 7 clean windows (0.25 -> 0.313 -> 0.391 -> 0.489 -> 0.611 -> 0.764 -> 0.955 -> 1.0)
+    // Window 1 already has 2 successes from t0+65s, so the 3rd success at t0+125s triggers step 1!
+    const trajectory: number[] = [];
+    nowMs += 60_000;
+    const step1 = controller.recordSuccess(nowMs);
+    expect(step1.steppedUp).toBe(true);
+    trajectory.push(step1.rateMultiplier);
+
+    for (let step = 1; step < 7; step += 1) {
+      nowMs += 60_000;
+      expect(controller.recordSuccess(nowMs).steppedUp).toBe(false);
+      expect(controller.recordSuccess(nowMs).steppedUp).toBe(false);
+      const outcome = controller.recordSuccess(nowMs);
+      expect(outcome.steppedUp).toBe(true);
+      trajectory.push(outcome.rateMultiplier);
+    }
+    expect(trajectory).toEqual([0.313, 0.391, 0.489, 0.611, 0.764, 0.955, 1]);
+    expect(controller.effectiveLimits("normal", nowMs)).toMatchObject({
+      rateMultiplier: 1,
+      totalRpmLimit: 9,
+      backgroundRpmLimit: 7,
+      backgroundMaxConcurrency: 2,
+      backgroundSlotPenalty: 0,
+    });
+
+    // Another 429 hits after full recovery -> backs off immediately to 0.8 and penalizes bg slot again
+    await controller.recordRateLimitBackoff({
+      cooldownUntilMs: nowMs + 60_000,
+      throttleMultiplier: 0.8,
+      dropBackgroundSlot: true,
+    });
+    expect(controller.effectiveLimits("normal", nowMs)).toMatchObject({
+      rateMultiplier: 0.8,
+      totalRpmLimit: 7,
+      backgroundRpmLimit: 5,
+      backgroundMaxConcurrency: 1,
+      backgroundSlotPenalty: 1,
+    });
+
+    // One clean window after cooldown restores 0.8 -> 1.0 and clears backgroundSlotPenalty -> 0
+    nowMs += 120_000;
+    controller.recordSuccess(nowMs);
+    controller.recordSuccess(nowMs);
+    const reRecovered = controller.recordSuccess(nowMs);
+    expect(reRecovered).toEqual({
+      steppedUp: true,
+      rateMultiplier: 1,
+      backgroundSlotPenalty: 0,
+    });
+    expect(controller.effectiveLimits("normal", nowMs)).toMatchObject({
+      totalRpmLimit: 9,
+      backgroundRpmLimit: 7,
+      backgroundMaxConcurrency: 2,
+    });
+  });
+
+  it("also recovers gradually on idle clean windows when traffic is sparse", async () => {
+    let nowMs = Date.UTC(2026, 11, 30, 2, 0, 0);
+    const controller = new GlobalAiAdmissionController({
+      totalRpmLimit: 9,
+      backgroundRpmLimit: 7,
+      maxConcurrency: 3,
+      backgroundMaxConcurrency: 2,
+      cleanWindowMs: 60_000,
+      idleCleanWindowMs: 120_000,
+      now: () => nowMs,
+    });
+
+    await controller.recordRateLimitBackoff({
+      cooldownUntilMs: nowMs + 60_000,
+      throttleMultiplier: 0.8,
+      dropBackgroundSlot: true,
+    });
+    // Still in cooldown
+    nowMs += 30_000;
+    expect(controller.maybeRecoverOnCleanWindow(nowMs).steppedUp).toBe(false);
+    // Past cooldown (60s) + full idleCleanWindowMs (120s)
+    nowMs += 150_000;
+    const recovered = controller.maybeRecoverOnCleanWindow(nowMs);
+    expect(recovered).toEqual({
+      steppedUp: true,
+      rateMultiplier: 1,
+      backgroundSlotPenalty: 0,
+    });
+    expect(controller.effectiveLimits("normal", nowMs).backgroundMaxConcurrency).toBe(2);
+  });
 });

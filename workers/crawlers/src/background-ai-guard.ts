@@ -320,7 +320,7 @@ function configuredConcurrency() {
     2,
     boundedPositiveInteger(
       Number(process.env.BACKGROUND_AI_MAX_CONCURRENCY),
-      1,
+      2,
     ),
   );
 }

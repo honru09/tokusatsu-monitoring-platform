@@ -1,9 +1,9 @@
 import { BadRequestException, ServiceUnavailableException } from "@nestjs/common";
+import { readAiOpsSwitches } from "./ai-ops-switches.js";
 import {
   AI_EXTENDED_TASKS,
   AI_SCOPED_TASKS,
   MEGASEEK_BACKGROUND_DEGRADE_RATIO,
-  MEGASEEK_BACKGROUND_MAX_CONCURRENCY,
   MEGASEEK_BACKGROUND_RPM_LIMIT,
   MEGASEEK_BACKGROUND_STOP_RATIO,
   MEGASEEK_DAILY_GROUP,
@@ -61,7 +61,7 @@ export function megaseekResourcePolicy() {
     backgroundRpmLimit: MEGASEEK_BACKGROUND_RPM_LIMIT,
     degradedBackgroundRpmLimit: MEGASEEK_DEGRADED_BACKGROUND_RPM_LIMIT,
     maxConcurrency: MEGASEEK_MAX_CONCURRENCY,
-    backgroundMaxConcurrency: MEGASEEK_BACKGROUND_MAX_CONCURRENCY,
+    backgroundMaxConcurrency: readAiOpsSwitches().backgroundMaxConcurrency,
     backgroundDegradeThresholdRatio: MEGASEEK_BACKGROUND_DEGRADE_RATIO,
     backgroundStopThresholdRatio: MEGASEEK_BACKGROUND_STOP_RATIO,
     maxOutputTokens: MEGASEEK_MAX_OUTPUT_TOKENS,

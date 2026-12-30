@@ -125,6 +125,13 @@ export async function processAiFiller(
     ),
   );
 
+  const configuredMaxBatches = Number(
+    process.env.AI_FILLER_MAX_BATCHES_PER_CYCLE ?? 2,
+  );
+  const defaultMaxBatches = Number.isFinite(configuredMaxBatches)
+    ? Math.max(1, Math.min(12, Math.floor(configuredMaxBatches)))
+    : 2;
+
   let response: Response;
   try {
     response = await fetcher(`${apiBase}/ai/internal/filler/run`, {
@@ -136,7 +143,7 @@ export async function processAiFiller(
       },
       body: JSON.stringify({
         kind: options.kind ?? "auto",
-        maxBatches: options.maxBatches ?? 1,
+        maxBatches: options.maxBatches ?? defaultMaxBatches,
         ...(options.foregroundActive ? { foregroundActive: true } : {}),
         ...(typeof options.freshPendingCount === "number"
           ? { freshPendingCount: options.freshPendingCount }

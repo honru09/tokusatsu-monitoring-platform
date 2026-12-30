@@ -422,16 +422,16 @@ export function buildRuntimeBaselineSummary(
       batchSizes: {
         titleTranslation: intEnv(env, "TITLE_TRANSLATION_BATCH_SIZE", 60),
         detailTranslation: intEnv(env, "DETAIL_TRANSLATION_BATCH_SIZE", 8),
-        fillerBackfill: intEnv(env, "AI_FILLER_BACKFILL_BATCH_SIZE", 24),
+        fillerBackfill: intEnv(env, "AI_FILLER_BACKFILL_BATCH_SIZE", 36),
         fillerDeepAnalysis: intEnv(
           env,
           "AI_FILLER_DEEP_ANALYSIS_BATCH_SIZE",
-          28,
+          40,
         ),
         fillerDuplicateGroup: intEnv(
           env,
           "AI_FILLER_DUPLICATE_GROUP_BATCH_SIZE",
-          20,
+          30,
         ),
       },
       extendedScopesEnabled: extendedAiScopesEnabled(),
@@ -444,7 +444,7 @@ export function buildRuntimeBaselineSummary(
       "workers/crawlers/src/ai-filler.processor.ts (AI_BACKGROUND_QUOTA_STOPPED -> pause until quotaResetAt; no_pending_filler_work -> AI_FILLER_IDLE_BACKOFF_MS)",
     ],
     knownBottlenecks: [
-      "BACKGROUND_AI_MAX_CONCURRENCY defaults to 1 (canary adjustable 1->2 via Redis multi-slot semaphore in K05)",
+      "BACKGROUND_AI_MAX_CONCURRENCY defaults to 2 (reserves >=1 of MegaSeek's 3 slots for realtime; rollbackable to 1 via env)",
       "BACKGROUND_AI_COOLDOWN_MS default 600000ms cools all background workers on shared outage",
       "Per-queue BullMQ limiters (title=3, detail=2, image=2, filler<=9) and global 9 RPM / 7 BG RPM / <=3 in-flight ceiling",
       "Vision-only tasks (image_analysis) defer when only text-only MegaSeek is active",

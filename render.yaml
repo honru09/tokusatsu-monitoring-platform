@@ -126,15 +126,19 @@ services:
       - key: AI_FILLER_MARKET_CONTENT_ENABLED
         value: "true"
       - key: AI_FILLER_BACKFILL_BATCH_SIZE
-        value: "24"
+        value: "36"
       - key: AI_FILLER_DEEP_ANALYSIS_BATCH_SIZE
-        value: "28"
+        value: "40"
       - key: AI_FILLER_DUPLICATE_GROUP_BATCH_SIZE
-        value: "20"
+        value: "30"
       - key: AI_FILLER_MARKET_SEGMENTS_PER_CYCLE
-        value: "2"
+        value: "4"
       - key: AI_FILLER_BATCH_CHAR_BUDGET
-        value: "90000"
+        value: "130000"
+      - key: AI_FILLER_MAX_BATCHES_PER_CYCLE
+        value: "2"
+      - key: BACKGROUND_AI_MAX_CONCURRENCY
+        value: "2"
       - key: AI_CHAT_PLANNER_ENABLED
         value: "false"
       # The API uses the same refresh/stale contract as the worker when
@@ -272,9 +276,11 @@ services:
       - key: AI_FILLER_ENABLED
         value: "true"
       - key: AI_FILLER_INTERVAL_MS
-        value: "8000"
+        value: "6000"
       - key: AI_FILLER_IDLE_BACKOFF_MS
         value: "60000"
+      - key: AI_FILLER_MAX_BATCHES_PER_CYCLE
+        value: "2"
       - key: AI_FILLER_RPM
         value: "8"
       - key: AI_FILLER_CONCURRENCY
