@@ -527,6 +527,8 @@ export type FillerConfig = {
   concCapDupBoostGroups: number;
   concCapDescMaxChars: number;
   concCapBoostTier2Enabled: boolean;
+  // R26 conc3 clean boost (effBg=3, no cap, strong safety evidence)
+  conc3BoostEnabled: boolean;
   // Runtime flag stamped on effectiveCfg when batch compensation is active
   batchBoostActive?: boolean;
 };
@@ -631,8 +633,32 @@ export function evaluateConcurrencyCapBatchBoost(params: {
   if (!cfg.concCapBatchBoostEnabled) return inactive("disabled");
   if (params.quotaState !== "normal") return inactive("quota_not_normal");
   if (params.cooldownActive) return inactive("cooldown_active");
-  if (params.effectiveBgConcurrency >= 3) {
-    return inactive("concurrency_3_active");
+  // R26: effBg=3 with no learned cap and strong clean evidence (R25:
+  // 2h no 429, req15m=58, split=0, sr=0.9975, p95=56.7s) may boost batch
+  // sizes to lift tok/req toward 80M/day. TPM pacing gate (estimate*1.3)
+  // still bounds dispatch; any safety line broken -> inactive immediately.
+  const conc3 = params.effectiveBgConcurrency >= 3;
+  if (conc3) {
+    if (!cfg.conc3BoostEnabled) return inactive("concurrency_3_active");
+    if (params.learnedConcurrencyCap !== null)
+      return inactive("conc3_cap_present");
+    if (params.requests15m < 40)
+      return inactive("conc3_insufficient_requests");
+    if (
+      typeof params.splitRate15m !== "number" ||
+      params.splitRate15m > 0.03
+    )
+      return inactive("conc3_split_rate");
+    if (
+      typeof params.successRate !== "number" ||
+      params.successRate < 0.997
+    )
+      return inactive("conc3_success_rate");
+    if (
+      typeof params.upstreamP95Ms !== "number" ||
+      params.upstreamP95Ms > 75_000
+    )
+      return inactive("conc3_p95");
   }
   if (params.effectiveBgConcurrency < 2) {
     return inactive("concurrency_below_2");
@@ -665,7 +691,9 @@ export function evaluateConcurrencyCapBatchBoost(params: {
   // resets on every deploy, so 30 requests was rarely reachable in
   // production (tier stuck at 1, tier2_insufficient_requests). 20 requests
   // with sr>=0.999 + split<=0.06 + p95<=75s is still strong evidence.
-  const tier2BlockedReason = !cfg.concCapBoostTier2Enabled
+  const tier2BlockedReason = conc3
+    ? null
+    : !cfg.concCapBoostTier2Enabled
     ? "tier2_disabled"
     : params.requests15m < 20
       ? "tier2_insufficient_requests"
@@ -713,8 +741,10 @@ export function evaluateConcurrencyCapBatchBoost(params: {
     9_200,
     cfg.backfillPredictedOutputTokenTarget + 1_200,
   );
-  const reason =
-    params.learnedConcurrencyCap !== null && params.learnedConcurrencyCap <= 2
+  const reason = conc3
+    ? "conc3_clean_boost"
+    : params.learnedConcurrencyCap !== null &&
+        params.learnedConcurrencyCap <= 2
       ? "learned_concurrency_cap_2"
       : "effective_bg_concurrency_2";
 
@@ -2285,6 +2315,7 @@ export function fillerConfigFromEnv(
       "AI_FILLER_CONC_CAP_BOOST_TIER2_ENABLED",
       true,
     ),
+    conc3BoostEnabled: envFlag(env, "AI_FILLER_CONC3_BOOST_ENABLED", true),
   };
 }
 
