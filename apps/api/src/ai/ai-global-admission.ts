@@ -171,6 +171,8 @@ export type TpmPacingSnapshot = {
   tpmLine429Tpm: number | null;
   tpmLine429At: string | null;
   tpmProbeUpLineCapPerMin: number | null;
+  // R40 learned-budget floor observability
+  tpmLearnedBudgetFloorPerMin: number;
 };
 
 export type RateLimit429BurstSnapshot = {
@@ -416,6 +418,7 @@ export type GlobalAdmissionConfig = {
   tpmConc3BudgetFactor?: number;
   tpmRelearnAny429Enabled?: boolean;
   tpmLineHoldMs?: number;
+  tpmLearnedBudgetFloorPerMin?: number;
   windowMs?: number;
   leaseMs?: number;
   cleanWindowMs?: number;
@@ -768,6 +771,7 @@ export class GlobalAiAdmissionController {
   private tpmLine429Tpm: number | null = null;
   private tpmLine429AtMs = 0;
   private tpmLineHoldMs = 180 * 60_000;
+  private tpmLearnedBudgetFloorPerMin = 30_000;
   private learnedTpmAdjustCount = 0;
   private learnedTpmLastAdjustAtMs = 0;
   private learnedTpmTriggeredAtRestored = false;
@@ -965,6 +969,7 @@ export class GlobalAiAdmissionController {
     this.tpmConc3BudgetFactor = Math.max(0.5, Math.min(1, config.tpmConc3BudgetFactor ?? 0.85));
     this.tpmRelearnAny429Enabled = config.tpmRelearnAny429Enabled ?? true;
     this.tpmLineHoldMs = Math.max(0, Math.min(24 * 60, (config.tpmLineHoldMs ?? 180 * 60_000) / 60_000)) * 60_000;
+    this.tpmLearnedBudgetFloorPerMin = Math.max(10_000, Math.min(85_000, Math.floor(config.tpmLearnedBudgetFloorPerMin ?? 30_000)));
     this.tpmPacingBudgetPerMin = Math.max(
       10_000,
       Math.min(
@@ -1097,7 +1102,7 @@ export class GlobalAiAdmissionController {
       // R22: restore TPM learning state independently of cap expiry, with
       // its original triggeredAt anchor (no 30m probe delay after deploys).
       const tpm = Number(parsed.tpmBudgetPerMin);
-      if (Number.isFinite(tpm) && tpm >= 40_000 && tpm <= 90_000) {
+      if (Number.isFinite(tpm) && tpm >= this.tpmLearnedBudgetFloorPerMin && tpm <= 90_000) {
         this.learnedTpmBudgetPerMin = tpm;
         const validTs = (v: unknown): number => {
           const n = Number(v);
@@ -1396,6 +1401,7 @@ export class GlobalAiAdmissionController {
     conc3BudgetFactor?: number;
     relearnAny429Enabled?: boolean;
     lineHoldMs?: number;
+    learnedBudgetFloorPerMin?: number;
   }): void {
     if (
       typeof policy.conc3BudgetFactor === "number" &&
@@ -1408,6 +1414,15 @@ export class GlobalAiAdmissionController {
     }
     if (typeof policy.lineHoldMs === "number" && Number.isFinite(policy.lineHoldMs)) {
       this.tpmLineHoldMs = Math.max(0, Math.min(24 * 60 * 60_000, Math.floor(policy.lineHoldMs)));
+    }
+    if (
+      typeof policy.learnedBudgetFloorPerMin === "number" &&
+      Number.isFinite(policy.learnedBudgetFloorPerMin)
+    ) {
+      this.tpmLearnedBudgetFloorPerMin = Math.max(
+        10_000,
+        Math.min(85_000, Math.floor(policy.learnedBudgetFloorPerMin)),
+      );
     }
     if (
       typeof policy.estimateSafetyFactor === "number" &&
@@ -1484,6 +1499,7 @@ export class GlobalAiAdmissionController {
       conc3BudgetFactor: switches.tpmConc3BudgetFactor,
       relearnAny429Enabled: switches.tpmRelearnAny429Enabled,
       lineHoldMs: switches.tpmLineHoldMs,
+      learnedBudgetFloorPerMin: switches.tpmLearnedBudgetFloorPerMin,
     });
   }
 
@@ -1696,10 +1712,21 @@ export class GlobalAiAdmissionController {
    * (pacing denials 23/15m) on top of the cap hold. Far-from-line conc3
    * 429s now only learn the concurrency cap, not the TPM budget.
    */
+  /**
+   * R40: near-line = rolling TPM at/above 85% of the current budget.
+   * The old absolute >=40k leg only binds when budget < ~47k — exactly
+   * the degraded-provider regime (2027-01-01 line 40,369, budget pinned
+   * at the old 45k floor) where learning must continue downward.
+   * Noise classification uses this same predicate (R38 alignment).
+   */
+  private isNearLineTpm(tpm: number, budget: number): boolean {
+    return tpm >= budget * 0.85;
+  }
+
   private learnTpmFrom429(nowMs: number, legacy: boolean): void {
     const tpmAt429 = this.rollingTokensIn60s(nowMs);
     const budget = this.learnedTpmBudgetPerMin ?? this.tpmPacingBudgetPerMin;
-    const nearLineTpm = tpmAt429 >= 40_000 && tpmAt429 >= budget * 0.85;
+    const nearLineTpm = this.isNearLineTpm(tpmAt429, budget);
     const legacyHit = legacy && tpmAt429 >= 55_000 && nearLineTpm;
     const nearLine = this.tpmRelearnAny429Enabled && nearLineTpm;
     if (!legacyHit && !nearLine) {
@@ -1715,7 +1742,12 @@ export class GlobalAiAdmissionController {
           : tpmAt429;
       this.tpmLine429AtMs = nowMs;
     }
-    const learned = Math.max(45_000, Math.min(85_000, Math.floor(tpmAt429 * 0.95)));
+    // R40: floor was 45k; provider line fell to 40,369 so budget could
+    // never learn under the line and 429s repeated every few minutes.
+    const learned = Math.max(
+      this.tpmLearnedBudgetFloorPerMin,
+      Math.min(85_000, Math.floor(tpmAt429 * 0.95)),
+    );
     this.learnedTpmBudgetPerMin =
       this.learnedTpmBudgetPerMin === null
         ? learned
@@ -1808,6 +1840,7 @@ export class GlobalAiAdmissionController {
       tpmLine429At:
         this.tpmLine429AtMs > 0 ? new Date(this.tpmLine429AtMs).toISOString() : null,
       tpmProbeUpLineCapPerMin: this.probeUpLineCap(nowMs),
+      tpmLearnedBudgetFloorPerMin: this.tpmLearnedBudgetFloorPerMin,
       tpmBudgetProbeState:
         this.learnedTpmBudgetPerMin === null
           ? "inactive"
@@ -2701,10 +2734,7 @@ export class GlobalAiAdmissionController {
           this.learnedTpmBudgetPerMin ?? this.tpmPacingBudgetPerMin;
         const lowTpmNoise =
           this.tpmRelearnAny429Enabled &&
-          !(
-            snapshot.tokensIn60s >= 40_000 &&
-            snapshot.tokensIn60s >= budget * 0.85
-          );
+          !this.isNearLineTpm(snapshot.tokensIn60s, budget);
         // R33: remember the classification — the probe clean-window anchor
         // previously took max(anchor, lastRateLimitAtMs), so every noise
         // 429 reset the 30m window anyway and the R30 exemption never took
@@ -2728,10 +2758,7 @@ export class GlobalAiAdmissionController {
         this.lastRateLimitLowTpmNoise =
           this.tpmRelearnAny429Enabled &&
           (this.tpmPacingEnabled || this.learnedTpmBudgetPerMin !== null) &&
-          !(
-            snapshot.tokensIn60s >= 40_000 &&
-            snapshot.tokensIn60s >= budget * 0.85
-          );
+          !this.isNearLineTpm(snapshot.tokensIn60s, budget);
       }
     } else {
       this.lastRateLimitLowTpmNoise = false;

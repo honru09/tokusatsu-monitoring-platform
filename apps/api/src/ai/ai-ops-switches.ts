@@ -80,6 +80,8 @@ export type AiOpsSwitches = {
   tpmConc3BudgetFactor: number;
   tpmRelearnAny429Enabled: boolean;
   tpmLineHoldMs: number;
+  // R40 learned-budget floor (rollback AI_TPM_LEARNED_BUDGET_FLOOR_PER_MIN=45000)
+  tpmLearnedBudgetFloorPerMin: number;
   deadlineBudgetSplitEnabled: boolean;
   globalAdmissionRedisRequired: boolean;
   fieldAdoption: AiFieldAdoptionMap;
@@ -370,6 +372,16 @@ export function readAiOpsSwitches(
     const raw = Number(env["AI_TPM_LINE_HOLD_MIN"]);
     return Number.isFinite(raw) && raw >= 0 && raw <= 1440 ? Math.floor(raw * 60_000) : 180 * 60_000;
   })();
+  // R40: provider degraded below the old 45k learned floor (2027-01-01
+  // line 40,369, budget pinned at floor 45,000 above the line, repeat 429s).
+  // Floor 30k lets the budget learn under the line; probe-up recovers it.
+  const tpmLearnedBudgetFloorPerMin = parseBoundedInt(
+    env,
+    "AI_TPM_LEARNED_BUDGET_FLOOR_PER_MIN",
+    30_000,
+    10_000,
+    85_000,
+  );
   const deadlineBudgetSplitEnabled = parseBoolEnv(
     env,
     "AI_DEADLINE_BUDGET_SPLIT_ENABLED",
@@ -414,6 +426,7 @@ export function readAiOpsSwitches(
     tpmConc3BudgetFactor,
     tpmRelearnAny429Enabled,
     tpmLineHoldMs,
+    tpmLearnedBudgetFloorPerMin,
     deadlineBudgetSplitEnabled,
     globalAdmissionRedisRequired,
     fieldAdoption: resolveFieldAdoptionSwitches(env),
