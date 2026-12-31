@@ -146,6 +146,15 @@ export type TpmPacingSnapshot = {
   learnedTpmTriggeredAtRestored: boolean;
   // R23 estimate safety factor applied to dispatch reservations
   tpmEstimateSafetyFactor: number;
+  // R24 429-cycle observability
+  tpmConc3BudgetFactor: number;
+  tpmConc3GateCount: number;
+  tpmRelearnAny429Enabled: boolean;
+  tpmRelearnAny429Count: number;
+  tpmLastRelearnSource: "conc3_cap" | "near_line_any_concurrency" | null;
+  tpmLine429Tpm: number | null;
+  tpmLine429At: string | null;
+  tpmProbeUpLineCapPerMin: number | null;
 };
 
 export type RateLimit429BurstSnapshot = {
@@ -387,6 +396,9 @@ export type GlobalAdmissionConfig = {
   tpmPacingBudgetPerMin?: number;
   tpmBudgetProbeUpEnabled?: boolean;
   tpmEstimateSafetyFactor?: number;
+  tpmConc3BudgetFactor?: number;
+  tpmRelearnAny429Enabled?: boolean;
+  tpmLineHoldMs?: number;
   windowMs?: number;
   leaseMs?: number;
   cleanWindowMs?: number;
@@ -716,6 +728,17 @@ export class GlobalAiAdmissionController {
   private learnedTpmBudgetPerMin: number | null = null;
   private tpmBudgetProbeUpEnabled = true;
   private tpmEstimateSafetyFactor = 1.3;
+  // R24: budget multiplier while a 3rd concurrent upstream lease would open.
+  private tpmConc3BudgetFactor = 0.85;
+  private tpmConc3GateCount = 0;
+  // R24: re-learn TPM budget on ANY near-line 429 (not only concurrency-3 ones)
+  // and remember the observed 429 line so probe-up stops short of it.
+  private tpmRelearnAny429Enabled = true;
+  private tpmRelearnAny429Count = 0;
+  private tpmLastRelearnSource: "conc3_cap" | "near_line_any_concurrency" | null = null;
+  private tpmLine429Tpm: number | null = null;
+  private tpmLine429AtMs = 0;
+  private tpmLineHoldMs = 180 * 60_000;
   private learnedTpmAdjustCount = 0;
   private learnedTpmLastAdjustAtMs = 0;
   private learnedTpmTriggeredAtRestored = false;
@@ -909,6 +932,9 @@ export class GlobalAiAdmissionController {
     this.tpmPacingEnabled = config.tpmPacingEnabled ?? false;
     this.tpmBudgetProbeUpEnabled = config.tpmBudgetProbeUpEnabled ?? true;
     this.tpmEstimateSafetyFactor = Math.max(1, Math.min(2, config.tpmEstimateSafetyFactor ?? 1.3));
+    this.tpmConc3BudgetFactor = Math.max(0.5, Math.min(1, config.tpmConc3BudgetFactor ?? 0.85));
+    this.tpmRelearnAny429Enabled = config.tpmRelearnAny429Enabled ?? true;
+    this.tpmLineHoldMs = Math.max(0, Math.min(24 * 60, (config.tpmLineHoldMs ?? 180 * 60_000) / 60_000)) * 60_000;
     this.tpmPacingBudgetPerMin = Math.max(
       10_000,
       Math.min(
@@ -986,6 +1012,8 @@ export class GlobalAiAdmissionController {
           tpmLastAdjustAtMs: this.learnedTpmLastAdjustAtMs || null,
           tpmAdjustCount: this.learnedTpmAdjustCount,
           lastRateLimitAtMs: this.lastRateLimitAtMs || null,
+          tpmLine429Tpm: this.tpmLine429Tpm,
+          tpmLine429AtMs: this.tpmLine429AtMs || null,
         }),
         ttlMs,
       );
@@ -1056,6 +1084,15 @@ export class GlobalAiAdmissionController {
         const adjustCount = Number(parsed.tpmAdjustCount);
         if (Number.isFinite(adjustCount) && adjustCount > this.learnedTpmAdjustCount) {
           this.learnedTpmAdjustCount = Math.min(10_000, Math.floor(adjustCount));
+        }
+        const lineTpm = Number(parsed.tpmLine429Tpm);
+        const lineAt = validTs(parsed.tpmLine429AtMs);
+        if (
+          Number.isFinite(lineTpm) && lineTpm >= 30_000 && lineTpm <= 200_000 &&
+          lineAt > this.tpmLine429AtMs
+        ) {
+          this.tpmLine429Tpm = lineTpm;
+          this.tpmLine429AtMs = lineAt;
         }
         const last429At = validTs(parsed.lastRateLimitAtMs);
         if (last429At > this.lastRateLimitAtMs) {
@@ -1312,7 +1349,22 @@ export class GlobalAiAdmissionController {
     budgetPerMin?: number;
     probeUpEnabled?: boolean;
     estimateSafetyFactor?: number;
+    conc3BudgetFactor?: number;
+    relearnAny429Enabled?: boolean;
+    lineHoldMs?: number;
   }): void {
+    if (
+      typeof policy.conc3BudgetFactor === "number" &&
+      Number.isFinite(policy.conc3BudgetFactor)
+    ) {
+      this.tpmConc3BudgetFactor = Math.max(0.5, Math.min(1, policy.conc3BudgetFactor));
+    }
+    if (typeof policy.relearnAny429Enabled === "boolean") {
+      this.tpmRelearnAny429Enabled = policy.relearnAny429Enabled;
+    }
+    if (typeof policy.lineHoldMs === "number" && Number.isFinite(policy.lineHoldMs)) {
+      this.tpmLineHoldMs = Math.max(0, Math.min(24 * 60 * 60_000, Math.floor(policy.lineHoldMs)));
+    }
     if (
       typeof policy.estimateSafetyFactor === "number" &&
       Number.isFinite(policy.estimateSafetyFactor)
@@ -1375,6 +1427,9 @@ export class GlobalAiAdmissionController {
       budgetPerMin: switches.tpmPacingBudgetPerMin,
       probeUpEnabled: switches.tpmBudgetProbeUpEnabled,
       estimateSafetyFactor: switches.tpmEstimateSafetyFactor,
+      conc3BudgetFactor: switches.tpmConc3BudgetFactor,
+      relearnAny429Enabled: switches.tpmRelearnAny429Enabled,
+      lineHoldMs: switches.tpmLineHoldMs,
     });
   }
 
@@ -1448,11 +1503,29 @@ export class GlobalAiAdmissionController {
     return peak;
   }
 
+  /** R24: concurrent upstream leases that are still alive (any priority). */
+  private activeLeaseCount(nowMs: number): number {
+    let n = 0;
+    for (const entry of this.trackedActiveLeases.values()) {
+      if (entry.expiresAtMs > nowMs) n += 1;
+    }
+    return n;
+  }
+
+  /** R24: budget multiplier; <1 only while a 3rd concurrent lease would open. */
+  private tpmBudgetFactorFor(nowMs: number): number {
+    return this.activeLeaseCount(nowMs) >= 2 ? this.tpmConc3BudgetFactor : 1;
+  }
+
   private tpmPacingWaitMs(
     nowMs: number,
     estimatedTokens: number,
+    budgetFactor = 1,
   ): number {
     if (!this.tpmPacingEnabled && this.learnedTpmBudgetPerMin === null) return 0;
+    const budget = Math.floor(
+      (this.learnedTpmBudgetPerMin ?? this.tpmPacingBudgetPerMin) * budgetFactor,
+    );
     const est = Math.max(1_000, Math.floor(estimatedTokens));
     const cutoff = nowMs - 60_000;
     const active = this.dispatchedTokenEvents.filter(
@@ -1460,10 +1533,10 @@ export class GlobalAiAdmissionController {
     );
     let rolling = 0;
     for (const ev of active) rolling += ev.tokens;
-    if (rolling === 0 || rolling + est <= (this.learnedTpmBudgetPerMin ?? this.tpmPacingBudgetPerMin)) {
+    if (rolling === 0 || rolling + est <= budget) {
       return 0;
     }
-    const excess = rolling + est - (this.learnedTpmBudgetPerMin ?? this.tpmPacingBudgetPerMin);
+    const excess = rolling + est - budget;
     let freed = 0;
     for (const ev of active) {
       freed += ev.tokens;
@@ -1493,15 +1566,65 @@ export class GlobalAiAdmissionController {
     if (this.lastRateLimitAtMs > 0 && nowMs - this.lastRateLimitAtMs < cleanMs) return;
     const anchor = Math.max(this.learnedTpmTriggeredAtMs, this.learnedTpmLastAdjustAtMs);
     if (anchor > 0 && nowMs - anchor < cleanMs) return;
-    const next = Math.min(
+    let next = Math.min(
       ceiling,
       this.learnedTpmBudgetPerMin + Math.max(1_000, Math.floor(this.learnedTpmBudgetPerMin * 0.05)),
     );
+    // R24: never probe past the TPM level at which upstream last 429'd (98%)
+    // while that observation is fresh; stops the probe-up -> 429 sawtooth.
+    const lineCap = this.probeUpLineCap(nowMs);
+    if (lineCap !== null) next = Math.min(next, lineCap);
     if (next <= this.learnedTpmBudgetPerMin) return;
     this.learnedTpmBudgetPerMin = next;
     this.learnedTpmAdjustCount += 1;
     this.learnedTpmLastAdjustAtMs = nowMs;
     void this.persistLearnedCap();
+  }
+
+  private probeUpLineCap(nowMs: number): number | null {
+    if (
+      !this.tpmRelearnAny429Enabled ||
+      this.tpmLine429Tpm === null ||
+      nowMs - this.tpmLine429AtMs > this.tpmLineHoldMs
+    ) {
+      return null;
+    }
+    return Math.floor(this.tpmLine429Tpm * 0.98);
+  }
+
+  /**
+   * R24: learn the TPM budget from a 429. `legacy` = concurrency-3 / probe 429
+   * (R19: rolling >= 55k). Otherwise any 429 whose rolling TPM sat near the
+   * learned budget (>=85%, >=40k) counts: production 2026-12-31 saw repeat
+   * 429s at effBg=2 that never lowered the budget because only conc-3 429s
+   * were learned from.
+   */
+  private learnTpmFrom429(nowMs: number, legacy: boolean): void {
+    const tpmAt429 = this.rollingTokensIn60s(nowMs);
+    const budget = this.learnedTpmBudgetPerMin ?? this.tpmPacingBudgetPerMin;
+    const legacyHit = legacy && tpmAt429 >= 55_000;
+    const nearLine =
+      this.tpmRelearnAny429Enabled &&
+      tpmAt429 >= 40_000 &&
+      tpmAt429 >= budget * 0.85;
+    if (!legacyHit && !nearLine) return;
+    if (this.tpmRelearnAny429Enabled) {
+      this.tpmLine429Tpm =
+        this.tpmLine429Tpm !== null && nowMs - this.tpmLine429AtMs <= this.tpmLineHoldMs
+          ? Math.min(this.tpmLine429Tpm, tpmAt429)
+          : tpmAt429;
+      this.tpmLine429AtMs = nowMs;
+    }
+    const learned = Math.max(45_000, Math.min(85_000, Math.floor(tpmAt429 * 0.95)));
+    this.learnedTpmBudgetPerMin =
+      this.learnedTpmBudgetPerMin === null
+        ? learned
+        : Math.min(this.learnedTpmBudgetPerMin, learned);
+    this.learnedTpmTriggeredAtMs = nowMs;
+    this.learnedTpmAdjustCount += 1;
+    this.learnedTpmLastAdjustAtMs = nowMs;
+    this.tpmRelearnAny429Count += 1;
+    this.tpmLastRelearnSource = legacyHit ? "conc3_cap" : "near_line_any_concurrency";
   }
 
   tpmPacingSnapshot(nowMs = this.now()): TpmPacingSnapshot {
@@ -1546,6 +1669,15 @@ export class GlobalAiAdmissionController {
       })(),
       learnedTpmTriggeredAtRestored: this.learnedTpmTriggeredAtRestored,
       tpmEstimateSafetyFactor: this.tpmEstimateSafetyFactor,
+      tpmConc3BudgetFactor: this.tpmConc3BudgetFactor,
+      tpmConc3GateCount: this.tpmConc3GateCount,
+      tpmRelearnAny429Enabled: this.tpmRelearnAny429Enabled,
+      tpmRelearnAny429Count: this.tpmRelearnAny429Count,
+      tpmLastRelearnSource: this.tpmLastRelearnSource,
+      tpmLine429Tpm: this.tpmLine429Tpm,
+      tpmLine429At:
+        this.tpmLine429AtMs > 0 ? new Date(this.tpmLine429AtMs).toISOString() : null,
+      tpmProbeUpLineCapPerMin: this.probeUpLineCap(nowMs),
       tpmBudgetProbeState:
         this.learnedTpmBudgetPerMin === null
           ? "inactive"
@@ -2375,6 +2507,11 @@ export class GlobalAiAdmissionController {
       this.learnedCapProbeLeaseId !== null || recentlyReleasedProbe;
     const hitAtConcurrency3 =
       snapshot.peakConcurrencyIn60s >= 3 || snapshot.activeAt429 >= 3;
+    // R24: TPM budget learning runs for every 429 (legacy conc-3 rule + near-line).
+    this.learnTpmFrom429(
+      nowMs,
+      this.concurrencyCapLearningEnabled && (wasLearnedCapProbing || hitAtConcurrency3),
+    );
     if (this.concurrencyCapLearningEnabled) {
       if (wasLearnedCapProbing || hitAtConcurrency3) {
         const capTarget = Math.max(1, Math.min(2, this.backgroundMaxConcurrency));
@@ -2412,18 +2549,6 @@ export class GlobalAiAdmissionController {
           params.cooldownUntilMs,
         );
         this.learnedCapProbeLeaseId = null;
-        // R19 adaptive TPM: 429 near suspected 68-70k TPM line -> budget just below observed.
-        const tpmAt429 = this.rollingTokensIn60s(nowMs);
-        if (tpmAt429 >= 55_000) {
-          const learned = Math.max(45_000, Math.min(85_000, Math.floor(tpmAt429 * 0.95)));
-          this.learnedTpmBudgetPerMin =
-            this.learnedTpmBudgetPerMin === null
-              ? learned
-              : Math.min(this.learnedTpmBudgetPerMin, learned);
-          this.learnedTpmTriggeredAtMs = nowMs;
-          this.learnedTpmAdjustCount += 1;
-          this.learnedTpmLastAdjustAtMs = nowMs;
-        }
         void this.persistLearnedCap();
         this.learnedCapProbeStartedAtMs = 0;
         this.learnedCapLastReleasedProbe = null;
@@ -2457,6 +2582,7 @@ export class GlobalAiAdmissionController {
     this.recentRateLimit429Timestamps.push(nowMs);
     this.recentRateLimitCount(nowMs);
     this.lastRecoveryStepAtMs = Math.max(nowMs, params.cooldownUntilMs);
+    void this.persistLearnedCap();
     await this.setCooldown(params.cooldownUntilMs);
   }
 
@@ -3002,11 +3128,13 @@ export class GlobalAiAdmissionController {
     const tpmGateActive =
       (this.tpmPacingEnabled || this.learnedTpmBudgetPerMin !== null) &&
       params.priority !== "realtime";
+    const tpmBudgetFactor = tpmGateActive ? this.tpmBudgetFactorFor(callNowMs) : 1;
     const tpmWaitMs =
       tpmGateActive
-        ? this.tpmPacingWaitMs(callNowMs, estimatedTokens ?? 13_500)
+        ? this.tpmPacingWaitMs(callNowMs, estimatedTokens ?? 13_500, tpmBudgetFactor)
         : 0;
     if (tpmWaitMs > 0) {
+      if (tpmBudgetFactor < 1) this.tpmConc3GateCount += 1;
       this.rpmDeniedTimestamps.push(callNowMs);
       this.recordPacingDenial(tpmWaitMs, callNowMs);
       return {
@@ -3021,7 +3149,8 @@ export class GlobalAiAdmissionController {
         ? Math.min(
             30_000,
             Math.round(
-              ((estimatedTokens ?? 13_500) / (this.learnedTpmBudgetPerMin ?? this.tpmPacingBudgetPerMin)) *
+              ((estimatedTokens ?? 13_500) /
+                ((this.learnedTpmBudgetPerMin ?? this.tpmPacingBudgetPerMin) * tpmBudgetFactor)) *
                 60_000,
             ),
           )

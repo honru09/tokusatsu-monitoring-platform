@@ -75,6 +75,9 @@ export type AiOpsSwitches = {
   tpmPacingBudgetPerMin: number;
   tpmBudgetProbeUpEnabled: boolean;
   tpmEstimateSafetyFactor: number;
+  tpmConc3BudgetFactor: number;
+  tpmRelearnAny429Enabled: boolean;
+  tpmLineHoldMs: number;
   deadlineBudgetSplitEnabled: boolean;
   globalAdmissionRedisRequired: boolean;
   fieldAdoption: AiFieldAdoptionMap;
@@ -340,6 +343,21 @@ export function readAiOpsSwitches(
     const raw = Number(env["AI_TPM_ESTIMATE_SAFETY_FACTOR"]);
     return Number.isFinite(raw) && raw >= 1 && raw <= 2 ? raw : 1.3;
   })();
+  // R24: 429-cycle breakers. Roll back with AI_TPM_CONC3_BUDGET_FACTOR=1 and
+  // AI_TPM_RELEARN_ANY_429_ENABLED=false.
+  const tpmConc3BudgetFactor = (() => {
+    const raw = Number(env["AI_TPM_CONC3_BUDGET_FACTOR"]);
+    return Number.isFinite(raw) && raw >= 0.5 && raw <= 1 ? raw : 0.85;
+  })();
+  const tpmRelearnAny429Enabled = parseBoolEnv(
+    env,
+    "AI_TPM_RELEARN_ANY_429_ENABLED",
+    true,
+  );
+  const tpmLineHoldMs = (() => {
+    const raw = Number(env["AI_TPM_LINE_HOLD_MIN"]);
+    return Number.isFinite(raw) && raw >= 0 && raw <= 1440 ? Math.floor(raw * 60_000) : 180 * 60_000;
+  })();
   const deadlineBudgetSplitEnabled = parseBoolEnv(
     env,
     "AI_DEADLINE_BUDGET_SPLIT_ENABLED",
@@ -380,6 +398,9 @@ export function readAiOpsSwitches(
     tpmPacingBudgetPerMin,
     tpmBudgetProbeUpEnabled,
     tpmEstimateSafetyFactor,
+    tpmConc3BudgetFactor,
+    tpmRelearnAny429Enabled,
+    tpmLineHoldMs,
     deadlineBudgetSplitEnabled,
     globalAdmissionRedisRequired,
     fieldAdoption: resolveFieldAdoptionSwitches(env),
