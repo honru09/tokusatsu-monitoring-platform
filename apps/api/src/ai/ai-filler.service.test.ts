@@ -5119,7 +5119,7 @@ describe("AiFillerService", () => {
         upstreamP95Ms: 70_000,
         latencySamples15m: 20,
       }),
-    ).toMatchObject({ batchBoostActive: false, blockedReason: "conc3_insufficient_requests" });
+    ).toMatchObject({ batchBoostActive: true, boostTier: 1, reason: "conc3_degraded_tier1" });
     expect(
       evaluateConcurrencyCapBatchBoost({
         cfg: baseCfg,

@@ -29,22 +29,17 @@ describe("R26 conc3 clean boost", () => {
     expect(d.appliedBoosts.outputWeightBudget).toBeLessThanOrEqual(13_800);
   });
   it("blocks on weak evidence / cap / env rollback", () => {
-    expect(
-      evaluateConcurrencyCapBatchBoost({ ...base, requests15m: 20 })
-        .blockedReason,
-    ).toBe("conc3_insufficient_requests");
-    expect(
-      evaluateConcurrencyCapBatchBoost({ ...base, splitRate15m: 0.05 })
-        .blockedReason,
-    ).toBe("conc3_split_rate");
-    expect(
-      evaluateConcurrencyCapBatchBoost({ ...base, successRate: 0.99 })
-        .blockedReason,
-    ).toBe("conc3_success_rate");
-    expect(
-      evaluateConcurrencyCapBatchBoost({ ...base, upstreamP95Ms: 90_000 })
-        .blockedReason,
-    ).toBe("conc3_p95");
+    // R27 hysteresis: mild breaches degrade to tier1, not full off.
+    for (const patch of [
+      { requests15m: 20 },
+      { splitRate15m: 0.05 },
+      { successRate: 0.99 },
+      { upstreamP95Ms: 90_000 },
+    ]) {
+      const d = evaluateConcurrencyCapBatchBoost({ ...base, ...patch });
+      expect(d.batchBoostActive).toBe(true);
+      expect(d.boostTier).toBe(1);
+    }
     expect(
       evaluateConcurrencyCapBatchBoost({ ...base, learnedConcurrencyCap: 2 })
         .blockedReason,

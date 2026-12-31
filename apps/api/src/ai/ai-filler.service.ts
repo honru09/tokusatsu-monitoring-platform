@@ -638,27 +638,32 @@ export function evaluateConcurrencyCapBatchBoost(params: {
   // sizes to lift tok/req toward 80M/day. TPM pacing gate (estimate*1.3)
   // still bounds dispatch; any safety line broken -> inactive immediately.
   const conc3 = params.effectiveBgConcurrency >= 3;
+  // R27 hysteresis: production 2026-12-31 long window showed split15m
+  // 0.0638 (3/47, split60 only 0.025) flipping conc3 boost fully off,
+  // batch 18/20 -> 14/16, repeatedly. Mild evidence breaches now degrade
+  // to tier1 instead of inactive; severe lines below (split>=0.08,
+  // sr<0.99, p95>125s, quota/cooldown/cap) still turn boost fully off.
+  let conc3DegradedReason: string | null = null;
   if (conc3) {
     if (!cfg.conc3BoostEnabled) return inactive("concurrency_3_active");
     if (params.learnedConcurrencyCap !== null)
       return inactive("conc3_cap_present");
-    if (params.requests15m < 40)
+    if (params.requests15m < 20)
       return inactive("conc3_insufficient_requests");
-    if (
-      typeof params.splitRate15m !== "number" ||
-      params.splitRate15m > 0.03
-    )
+    if (params.requests15m < 40)
+      conc3DegradedReason = "conc3_insufficient_requests";
+    if (typeof params.splitRate15m !== "number")
       return inactive("conc3_split_rate");
-    if (
-      typeof params.successRate !== "number" ||
-      params.successRate < 0.997
-    )
+    if (params.splitRate15m > 0.03)
+      conc3DegradedReason ??= "conc3_split_rate";
+    if (typeof params.successRate !== "number")
       return inactive("conc3_success_rate");
-    if (
-      typeof params.upstreamP95Ms !== "number" ||
-      params.upstreamP95Ms > 75_000
-    )
+    if (params.successRate < 0.997)
+      conc3DegradedReason ??= "conc3_success_rate";
+    if (typeof params.upstreamP95Ms !== "number")
       return inactive("conc3_p95");
+    if (params.upstreamP95Ms > 75_000)
+      conc3DegradedReason ??= "conc3_p95";
   }
   if (params.effectiveBgConcurrency < 2) {
     return inactive("concurrency_below_2");
@@ -692,7 +697,7 @@ export function evaluateConcurrencyCapBatchBoost(params: {
   // production (tier stuck at 1, tier2_insufficient_requests). 20 requests
   // with sr>=0.999 + split<=0.06 + p95<=75s is still strong evidence.
   const tier2BlockedReason = conc3
-    ? null
+    ? conc3DegradedReason
     : !cfg.concCapBoostTier2Enabled
     ? "tier2_disabled"
     : params.requests15m < 20
@@ -742,7 +747,9 @@ export function evaluateConcurrencyCapBatchBoost(params: {
     cfg.backfillPredictedOutputTokenTarget + 1_200,
   );
   const reason = conc3
-    ? "conc3_clean_boost"
+    ? conc3DegradedReason
+      ? "conc3_degraded_tier1"
+      : "conc3_clean_boost"
     : params.learnedConcurrencyCap !== null &&
         params.learnedConcurrencyCap <= 2
       ? "learned_concurrency_cap_2"
