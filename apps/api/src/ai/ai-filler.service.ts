@@ -532,6 +532,10 @@ export type FillerConfig = {
   // R32 boost success-rate gate uses a rolling 15m window instead of the
   // UTC-day cumulative rate (early-day failures blocked tier2 all day)
   boostSrWindowEnabled: boolean;
+  // R33 tier2/conc3 p95 gate: 75s kept tier2 off most of the 2026-12-31
+  // long windows (batch p95 naturally 65-88s at tier1 sizes; severe line
+  // stays 125s). Env AI_FILLER_BOOST_TIER2_P95_GATE_MS=75000 rolls back.
+  boostTier2P95GateMs: number;
   // Runtime flag stamped on effectiveCfg when batch compensation is active
   batchBoostActive?: boolean;
 };
@@ -712,7 +716,7 @@ export function evaluateConcurrencyCapBatchBoost(params: {
       conc3DegradedReason ??= "conc3_success_rate";
     if (typeof params.upstreamP95Ms !== "number")
       return inactive("conc3_p95");
-    if (params.upstreamP95Ms > 75_000)
+    if (params.upstreamP95Ms > cfg.boostTier2P95GateMs)
       conc3DegradedReason ??= "conc3_p95";
   }
   if (params.effectiveBgConcurrency < 2) {
@@ -756,7 +760,8 @@ export function evaluateConcurrencyCapBatchBoost(params: {
         ? "tier2_split_rate"
         : typeof params.successRate !== "number" || params.successRate < 0.999
           ? "tier2_success_rate"
-          : typeof params.upstreamP95Ms !== "number" || params.upstreamP95Ms > 75_000
+          : typeof params.upstreamP95Ms !== "number" ||
+              params.upstreamP95Ms > cfg.boostTier2P95GateMs
             ? "tier2_p95"
             : null;
   const tier2 = tier2BlockedReason === null;
@@ -2377,6 +2382,13 @@ export function fillerConfigFromEnv(
       env,
       "AI_FILLER_BOOST_SR_WINDOW_ENABLED",
       true,
+    ),
+    boostTier2P95GateMs: envPositiveInt(
+      env,
+      "AI_FILLER_BOOST_TIER2_P95_GATE_MS",
+      90_000,
+      60_000,
+      110_000,
     ),
   };
 }

@@ -126,6 +126,8 @@ export type LearnedConcurrencyCapSnapshot = {
   probeStartedAt: string | null;
   lastProbeAt: string | null;
   lastProbeOutcome: "succeeded" | "failed_429" | "inconclusive" | null;
+  // R33 observability: last 429 classified low-TPM noise (probe-exempt)
+  lastRateLimitLowTpmNoise?: boolean;
 };
 
 export type TpmPacingSnapshot = {
@@ -682,6 +684,10 @@ export class GlobalAiAdmissionController {
   private post429CleanSuccessStreak = 0;
   private probeFailureEscalations = 0;
   private lastRateLimitAtMs = 0;
+  // R33: true when the most recent 429 was low-TPM noise at concurrency<=2
+  // while a learned cap was active (R30 classification). Such a 429 must not
+  // reset the slot-3 probe clean window nor block the probe borrow stage.
+  private lastRateLimitLowTpmNoise = false;
   private lastRecoveryStepAtMs = 0;
   private readonly recentRateLimit429Timestamps: number[] = [];
 
@@ -2683,13 +2689,22 @@ export class GlobalAiAdmissionController {
         const lowTpmNoise =
           this.tpmRelearnAny429Enabled &&
           snapshot.tokensIn60s < budget * 0.5;
+        // R33: remember the classification — the probe clean-window anchor
+        // previously took max(anchor, lastRateLimitAtMs), so every noise
+        // 429 reset the 30m window anyway and the R30 exemption never took
+        // effect in production (2026-12-31 night: probe never fired).
+        this.lastRateLimitLowTpmNoise = lowTpmNoise;
         if (!lowTpmNoise) {
           this.learnedCapCleanWindowAnchorMs = Math.max(
             nowMs,
             params.cooldownUntilMs,
           );
         }
+      } else {
+        this.lastRateLimitLowTpmNoise = false;
       }
+    } else {
+      this.lastRateLimitLowTpmNoise = false;
     }
     // Reset concurrency ramp so post-429 recovery climbs slot-by-slot (+staggerMs)
     // instead of firing multiple background slots simultaneously when cooldown ends.
@@ -2987,7 +3002,21 @@ export class GlobalAiAdmissionController {
       recoveryStage = "rate_rebound";
       borrowBlockedBy429 = true;
     } else if (withinFull429Window) {
-      if (!this.stepped429RecoveryEnabled) {
+      if (
+        // R33: low-TPM noise 429 while capped — once the short cooldown
+        // passes and a small clean streak is shown, allow the stepped
+        // borrow probe instead of waiting out the full 429 window, which
+        // (with periodic noise 429s) postponed the slot-3 probe forever.
+        this.lastRateLimitLowTpmNoise &&
+        this.concurrencyCapLearningEnabled &&
+        this.learnedConcurrencyCap !== null &&
+        shortCooldownRemainingMs === 0 &&
+        this.post429CleanSuccessStreak >= this.idleSlotBorrow429ProbeCleanStreak
+      ) {
+        recoveryStage = "borrow_probe";
+        borrowBlockedBy429 = false;
+        probeActive = true;
+      } else if (!this.stepped429RecoveryEnabled) {
         recoveryStage = "borrow_short_cooldown";
         borrowBlockedBy429 = true;
       } else if (
@@ -3030,10 +3059,16 @@ export class GlobalAiAdmissionController {
     const capRemainingMs = capActive
       ? Math.max(0, this.learnedCapUntilMs - nowMs)
       : 0;
+    // R33: a low-TPM noise 429 (conc<=2, cap active) does not move the
+    // probe clean-window anchor; near-line/conc3 429s still do via
+    // learnedCapCleanWindowAnchorMs. Cooldown still applies.
     const cleanAnchorMs = Math.max(
       this.learnedCapCleanWindowAnchorMs,
-      this.lastRateLimitAtMs,
-      this.localCooldownUntilMs,
+      this.lastRateLimitLowTpmNoise ? 0 : this.lastRateLimitAtMs,
+      // An expired cooldown must not anchor the window (every 429 sets
+      // localCooldownUntilMs, so counting it forever re-reset the probe
+      // clean clock on noise 429s too).
+      this.localCooldownUntilMs > nowMs ? this.localCooldownUntilMs : 0,
     );
     const cleanElapsedMs =
       capActive && cleanAnchorMs > 0 ? Math.max(0, nowMs - cleanAnchorMs) : 0;
@@ -3094,6 +3129,7 @@ export class GlobalAiAdmissionController {
           ? new Date(this.learnedCapLastProbeAtMs).toISOString()
           : null,
       lastProbeOutcome: this.learnedCapLastProbeOutcome,
+      lastRateLimitLowTpmNoise: this.lastRateLimitLowTpmNoise,
     };
 
     let borrowBlockedReason: IdleSlotBorrowBlockedReason | null = null;

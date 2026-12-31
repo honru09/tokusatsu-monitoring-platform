@@ -34,7 +34,7 @@ describe("R27 conc3 boost hysteresis", () => {
   it("degrades on mild sr/p95/requests breaches", () => {
     for (const patch of [
       { successRate: 0.995 },
-      { upstreamP95Ms: 90_000 },
+      { upstreamP95Ms: 95_000 }, // R33 gate 90s
       { requests15m: 30 },
     ]) {
       const d = evaluateConcurrencyCapBatchBoost({ ...base, ...patch });

@@ -34,7 +34,7 @@ describe("R26 conc3 clean boost", () => {
       { requests15m: 20 },
       { splitRate15m: 0.07 },
       { successRate: 0.99 },
-      { upstreamP95Ms: 90_000 },
+      { upstreamP95Ms: 95_000 }, // R33 gate 90s
     ]) {
       const d = evaluateConcurrencyCapBatchBoost({ ...base, ...patch });
       expect(d.batchBoostActive).toBe(true);

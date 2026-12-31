@@ -1444,8 +1444,10 @@ describe("K05 Global Concurrency, Rolling-Window Pacing & Redis Fail-Closed", ()
       },
     });
 
-    // Suppose a transient 429 occurs at concurrency=2 at t=75m -> does NOT lower cap below 2,
-    // but resets clean-window anchor so at t=90m it waits until t=105m (30m clean) before probing!
+    // Suppose a transient 429 occurs at concurrency=2 at t=75m -> does NOT lower cap below 2.
+    // R33: with no tokens in flight it is low-TPM noise, so it does NOT reset
+    // the probe clean window; at t=90m (capUntil expired, anchor t=0+cooldown
+    // long past 30m) the single probe is ready immediately.
     nowMs = first429At + 75 * 60_000;
     redis.serverNowMs = nowMs;
     await controller.recordRateLimitBackoff({
@@ -1458,20 +1460,18 @@ describe("K05 Global Concurrency, Rolling-Window Pacing & Redis Fail-Closed", ()
     controller.recordSuccess(nowMs);
     controller.recordSuccess(nowMs);
 
-    // At t=90m (capUntil expired), only ~14m clean since t=75m+1m cooldown -> waiting_clean_window!
+    // At t=90m (capUntil expired): noise 429 did not postpone the probe.
     nowMs = first429At + 90 * 60_000;
     redis.serverNowMs = nowMs;
     expect(controller.effectiveLimits("normal", nowMs)).toMatchObject({
-      effectiveBgConcurrency: 2,
-      borrowedSlot: false,
-      borrowBlockedReason: "learned_concurrency_cap",
       concurrencyCap: {
         learnedConcurrencyCap: 2,
-        probeState: "waiting_clean_window",
+        probeState: "probe_ready",
+        lastRateLimitLowTpmNoise: true,
       },
     });
 
-    // At t=106m (>=30m clean since t=76m cooldown end): transitions to probe_ready (single probe)!
+    // At t=106m: still probe_ready (single probe)!
     nowMs = first429At + 106 * 60_000;
     redis.serverNowMs = nowMs;
     const probeReady = controller.effectiveLimits("normal", nowMs);

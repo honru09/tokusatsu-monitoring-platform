@@ -1687,7 +1687,7 @@ describe("AiFillerService", () => {
       cfg, effectiveBgConcurrency: 2, learnedConcurrencyCap: 2,
       quotaState: "normal", cooldownActive: false, splitRate15m: 0.051,
       requests15m: 39, successRate: 0.9992, attemptsToday: 500,
-      upstreamP95Ms: 88_000, latencySamples15m: 32,
+      upstreamP95Ms: 95_000, latencySamples15m: 32, // R33 gate 90s
     });
     expect(weak.boostTier).toBe(1);
     expect(weak.tier2BlockedReason).toBe("tier2_p95");
