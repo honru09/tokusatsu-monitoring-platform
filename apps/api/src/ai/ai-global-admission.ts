@@ -128,6 +128,8 @@ export type LearnedConcurrencyCapSnapshot = {
   lastProbeOutcome: "succeeded" | "failed_429" | "inconclusive" | null;
   // R33 observability: last 429 classified low-TPM noise (probe-exempt)
   lastRateLimitLowTpmNoise?: boolean;
+  // R36 observability: noise 429s that did not drop a background slot
+  noiseSlotPenaltySkippedCount?: number;
 };
 
 export type TpmPacingSnapshot = {
@@ -688,6 +690,7 @@ export class GlobalAiAdmissionController {
   // while a learned cap was active (R30 classification). Such a 429 must not
   // reset the slot-3 probe clean window nor block the probe borrow stage.
   private lastRateLimitLowTpmNoise = false;
+  private noiseSlotPenaltySkippedCount = 0;
   private lastRecoveryStepAtMs = 0;
   private readonly recentRateLimit429Timestamps: number[] = [];
 
@@ -2706,16 +2709,31 @@ export class GlobalAiAdmissionController {
     } else {
       this.lastRateLimitLowTpmNoise = false;
     }
+    // R36: a low-TPM noise 429 at conc<=2 while capped (R30 classification)
+    // is upstream noise, not evidence conc2 is unsafe. Dropping a slot and
+    // resetting the ramp for it kept effBg=1 for ~32% of samples on
+    // 2027-01-01 (R35 long window) and dragged the conc2 steady rate.
+    // Keep the cooldown and rate throttle; only skip the slot penalty and
+    // ramp reset. Near-line/conc3/probe 429s clear the noise flag above
+    // and keep the full penalty. Roll back with
+    // AI_TPM_RELEARN_ANY_429_ENABLED=false (flag never set then).
+    const noise429 =
+      this.lastRateLimitLowTpmNoise &&
+      !hitAtConcurrency3 &&
+      !wasLearnedCapProbing;
+    if (noise429) this.noiseSlotPenaltySkippedCount += 1;
     // Reset concurrency ramp so post-429 recovery climbs slot-by-slot (+staggerMs)
     // instead of firing multiple background slots simultaneously when cooldown ends.
-    this.rampCurrentSlots = 1;
-    this.rampNextUnlockAtMs = 0;
-    this.rampReason = "post_429_recovery";
+    if (!noise429) {
+      this.rampCurrentSlots = 1;
+      this.rampNextUnlockAtMs = 0;
+      this.rampReason = "post_429_recovery";
+    }
     const mult = params.throttleMultiplier ?? 0.8;
     if (mult > 0 && mult < 1) {
       this.rateMultiplier = Math.max(0.25, Number((this.rateMultiplier * mult).toFixed(3)));
     }
-    if (params.dropBackgroundSlot) {
+    if (params.dropBackgroundSlot && !noise429) {
       this.backgroundSlotPenalty = Math.min(
         Math.max(0, this.backgroundMaxConcurrency - 1),
         this.backgroundSlotPenalty + 1,
@@ -3152,6 +3170,7 @@ export class GlobalAiAdmissionController {
           : null,
       lastProbeOutcome: this.learnedCapLastProbeOutcome,
       lastRateLimitLowTpmNoise: this.lastRateLimitLowTpmNoise,
+      noiseSlotPenaltySkippedCount: this.noiseSlotPenaltySkippedCount,
     };
 
     let borrowBlockedReason: IdleSlotBorrowBlockedReason | null = null;
