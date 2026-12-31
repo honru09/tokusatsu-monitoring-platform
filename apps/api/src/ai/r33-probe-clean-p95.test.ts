@@ -22,6 +22,7 @@ type Priv = {
   post429CleanSuccessStreak: number;
   rateMultiplier: number;
   backgroundSlotPenalty: number;
+  learnedTpmBudgetPerMin: number | null;
 };
 const priv = (c: GlobalAiAdmissionController) => c as unknown as Priv;
 
@@ -58,6 +59,7 @@ describe("R33 probe clean window low-TPM exemption + tier2 p95 gate", () => {
       expect(r.granted).toBe(true);
       ref.now += 28_000;
     }
+    priv(c).learnedTpmBudgetPerMin = 63_630; // 58k = near-line >=85% (R38)
     priv(c).learnedConcurrencyCap = 2;
     priv(c).learnedCapUntilMs = ref.now - 60_000;
     priv(c).learnedCapCleanWindowAnchorMs = ref.now - 31 * 60_000;

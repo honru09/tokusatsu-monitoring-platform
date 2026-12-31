@@ -103,7 +103,8 @@ describe("R30 probe 429 triple-punishment fix", () => {
     const ref = { now: Date.now() };
     const c = make(ref);
     await fill(c, ref, 29_000);
-    await fill(c, ref, 29_000); // 58k > 50% of 85k
+    await fill(c, ref, 29_000); // 58k vs learned 63.6k = near-line (>=85%, R38)
+    priv(c).learnedTpmBudgetPerMin = 63_630;
     priv(c).learnedConcurrencyCap = 2;
     priv(c).learnedCapCleanWindowAnchorMs = ref.now - 20 * 60_000;
     await c.recordRateLimitBackoff({ cooldownUntilMs: ref.now + 30_000 });

@@ -2682,16 +2682,26 @@ export class GlobalAiAdmissionController {
       } else if (this.learnedConcurrencyCap !== null) {
         // A 429 at concurrency<=2 while cap is active resets the clean-window clock
         // so we never probe slot 3 until a full cleanProbeMs passes without 429s.
-        // R30: a low-TPM 429 (tokensIn60s < 50% of budget; production saw 963
-        // and 35.8k vs 85k budget) is upstream noise, not evidence slot 3 is
+        // R30: a low-TPM 429 is upstream noise, not evidence slot 3 is
         // unsafe — resetting the full 30m clean window for it indefinitely
         // postpones the probe. Near-line 429s still reset. Roll back with
         // AI_TPM_RELEARN_ANY_429_ENABLED=false.
+        // R38: "low" must align with the near-line definition in
+        // learnTpmFrom429 (>=40k AND >=85% of budget). The old <50% of
+        // budget left a dead zone: once the budget learned down to the
+        // provider line (~50.8k on 2027-01-01), conc2 steady TPM 27-41k
+        // (53-81% of budget) 429s neither relearned TPM nor counted as
+        // noise, so every one dropped a slot (effBg oscillating 2->1
+        // every few minutes, skipped count stuck at 0). Below near-line
+        // is not TPM evidence; pacing + cooldown + throttle still apply.
         const budget =
           this.learnedTpmBudgetPerMin ?? this.tpmPacingBudgetPerMin;
         const lowTpmNoise =
           this.tpmRelearnAny429Enabled &&
-          snapshot.tokensIn60s < budget * 0.5;
+          !(
+            snapshot.tokensIn60s >= 40_000 &&
+            snapshot.tokensIn60s >= budget * 0.85
+          );
         // R33: remember the classification — the probe clean-window anchor
         // previously took max(anchor, lastRateLimitAtMs), so every noise
         // 429 reset the 30m window anyway and the R30 exemption never took
@@ -2715,7 +2725,10 @@ export class GlobalAiAdmissionController {
         this.lastRateLimitLowTpmNoise =
           this.tpmRelearnAny429Enabled &&
           (this.tpmPacingEnabled || this.learnedTpmBudgetPerMin !== null) &&
-          snapshot.tokensIn60s < budget * 0.5;
+          !(
+            snapshot.tokensIn60s >= 40_000 &&
+            snapshot.tokensIn60s >= budget * 0.85
+          );
       }
     } else {
       this.lastRateLimitLowTpmNoise = false;
