@@ -654,7 +654,10 @@ export function evaluateConcurrencyCapBatchBoost(params: {
       conc3DegradedReason = "conc3_insufficient_requests";
     if (typeof params.splitRate15m !== "number")
       return inactive("conc3_split_rate");
-    if (params.splitRate15m > 0.03)
+    // R29: 0.03 gate kept tier2 off most of the 2026-12-31 long window
+    // (split15 ~0.038, split60 0.028, sr 0.999, p95 65s). 0.05 still
+    // degrades before the severe 0.08 line; cap-2 tier2 gate is 0.06.
+    if (params.splitRate15m > 0.05)
       conc3DegradedReason ??= "conc3_split_rate";
     if (typeof params.successRate !== "number")
       return inactive("conc3_success_rate");

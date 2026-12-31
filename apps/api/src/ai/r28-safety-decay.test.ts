@@ -37,7 +37,8 @@ describe("R28 TPM estimate safety factor clean-window decay", () => {
     expect(snap.tpmEstimateSafetyFactorEffective).toBe(1.15);
     expect(snap.tpmEstimateSafetyCleanMs).toBeGreaterThan(0);
     await c.recordRateLimitBackoff({ cooldownUntilMs: ref.now + 120_000 });
-    expect(c.effectiveTpmEstimateSafetyFactor(ref.now)).toBe(1.3);
+    // R29: >=2h clean before this 429 earns 60m credit -> partial snapback.
+    expect(c.effectiveTpmEstimateSafetyFactor(ref.now)).toBe(1.2);
   });
 
   it("env-pinned factor at/below floor never decays", async () => {

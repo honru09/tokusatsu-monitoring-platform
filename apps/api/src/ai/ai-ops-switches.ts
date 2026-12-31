@@ -75,6 +75,8 @@ export type AiOpsSwitches = {
   tpmPacingBudgetPerMin: number;
   tpmBudgetProbeUpEnabled: boolean;
   tpmEstimateSafetyFactor: number;
+  // R29 partial snapback credit after a long-clean 429
+  tpmSafetySnapbackCreditMs: number;
   tpmConc3BudgetFactor: number;
   tpmRelearnAny429Enabled: boolean;
   tpmLineHoldMs: number;
@@ -343,6 +345,16 @@ export function readAiOpsSwitches(
     const raw = Number(env["AI_TPM_ESTIMATE_SAFETY_FACTOR"]);
     return Number.isFinite(raw) && raw >= 1 && raw <= 2 ? raw : 1.3;
   })();
+  // R29: a 429 after >=2h clean (production 2026-12-31: 7.8h clean, peakTPM
+  // 70k < budget 85k) snapped the safety factor 1.15 -> 1.3 and util fell to
+  // ~0.64 during cap-2 recovery. Grant decay credit so it snaps to 1.2 only.
+  // Roll back via AI_TPM_SAFETY_SNAPBACK_CREDIT_MIN=0.
+  const tpmSafetySnapbackCreditMs = (() => {
+    const raw = Number(env["AI_TPM_SAFETY_SNAPBACK_CREDIT_MIN"]);
+    return Number.isFinite(raw) && raw >= 0 && raw <= 240
+      ? Math.floor(raw * 60_000)
+      : 60 * 60_000;
+  })();
   // R24: 429-cycle breakers. Roll back with AI_TPM_CONC3_BUDGET_FACTOR=1 and
   // AI_TPM_RELEARN_ANY_429_ENABLED=false.
   const tpmConc3BudgetFactor = (() => {
@@ -398,6 +410,7 @@ export function readAiOpsSwitches(
     tpmPacingBudgetPerMin,
     tpmBudgetProbeUpEnabled,
     tpmEstimateSafetyFactor,
+    tpmSafetySnapbackCreditMs,
     tpmConc3BudgetFactor,
     tpmRelearnAny429Enabled,
     tpmLineHoldMs,
