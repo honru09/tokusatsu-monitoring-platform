@@ -149,6 +149,8 @@ export type TpmPacingSnapshot = {
   // R28 clean-window decay of the safety factor (base -> floor 1.15)
   tpmEstimateSafetyFactorEffective: number;
   tpmEstimateSafetyCleanMs: number | null;
+  // R29 earned partial-snapback credit (ms of decay credit)
+  tpmSafetySnapbackCreditMs: number;
   // R24 429-cycle observability
   tpmConc3BudgetFactor: number;
   tpmConc3GateCount: number;
@@ -399,6 +401,7 @@ export type GlobalAdmissionConfig = {
   tpmPacingBudgetPerMin?: number;
   tpmBudgetProbeUpEnabled?: boolean;
   tpmEstimateSafetyFactor?: number;
+  tpmSafetySnapbackCreditMs?: number;
   tpmConc3BudgetFactor?: number;
   tpmRelearnAny429Enabled?: boolean;
   tpmLineHoldMs?: number;
@@ -731,6 +734,9 @@ export class GlobalAiAdmissionController {
   private learnedTpmBudgetPerMin: number | null = null;
   private tpmBudgetProbeUpEnabled = true;
   private tpmEstimateSafetyFactor = 1.3;
+  // R29: configured credit + credit earned at the latest long-clean 429
+  private tpmSafetySnapbackCreditMs = 60 * 60_000;
+  private tpmSafetySnapbackEarnedMs = 0;
   // R24: budget multiplier while a 3rd concurrent upstream lease would open.
   private tpmConc3BudgetFactor = 0.85;
   private tpmConc3GateCount = 0;
@@ -935,6 +941,7 @@ export class GlobalAiAdmissionController {
     this.tpmPacingEnabled = config.tpmPacingEnabled ?? false;
     this.tpmBudgetProbeUpEnabled = config.tpmBudgetProbeUpEnabled ?? true;
     this.tpmEstimateSafetyFactor = Math.max(1, Math.min(2, config.tpmEstimateSafetyFactor ?? 1.3));
+    this.tpmSafetySnapbackCreditMs = Math.max(0, Math.min(240 * 60_000, Math.floor(config.tpmSafetySnapbackCreditMs ?? 60 * 60_000)));
     this.tpmConc3BudgetFactor = Math.max(0.5, Math.min(1, config.tpmConc3BudgetFactor ?? 0.85));
     this.tpmRelearnAny429Enabled = config.tpmRelearnAny429Enabled ?? true;
     this.tpmLineHoldMs = Math.max(0, Math.min(24 * 60, (config.tpmLineHoldMs ?? 180 * 60_000) / 60_000)) * 60_000;
@@ -1352,6 +1359,7 @@ export class GlobalAiAdmissionController {
     budgetPerMin?: number;
     probeUpEnabled?: boolean;
     estimateSafetyFactor?: number;
+    safetySnapbackCreditMs?: number;
     conc3BudgetFactor?: number;
     relearnAny429Enabled?: boolean;
     lineHoldMs?: number;
@@ -1375,6 +1383,15 @@ export class GlobalAiAdmissionController {
       this.tpmEstimateSafetyFactor = Math.max(
         1,
         Math.min(2, policy.estimateSafetyFactor),
+      );
+    }
+    if (
+      typeof policy.safetySnapbackCreditMs === "number" &&
+      Number.isFinite(policy.safetySnapbackCreditMs)
+    ) {
+      this.tpmSafetySnapbackCreditMs = Math.max(
+        0,
+        Math.min(240 * 60_000, Math.floor(policy.safetySnapbackCreditMs)),
       );
     }
     if (typeof policy.probeUpEnabled === "boolean") {
@@ -1430,6 +1447,7 @@ export class GlobalAiAdmissionController {
       budgetPerMin: switches.tpmPacingBudgetPerMin,
       probeUpEnabled: switches.tpmBudgetProbeUpEnabled,
       estimateSafetyFactor: switches.tpmEstimateSafetyFactor,
+      safetySnapbackCreditMs: switches.tpmSafetySnapbackCreditMs,
       conc3BudgetFactor: switches.tpmConc3BudgetFactor,
       relearnAny429Enabled: switches.tpmRelearnAny429Enabled,
       lineHoldMs: switches.tpmLineHoldMs,
@@ -1644,7 +1662,9 @@ export class GlobalAiAdmissionController {
     const base = this.tpmEstimateSafetyFactor;
     const floor = Math.min(base, 1.15);
     if (base <= floor || this.lastRateLimitAtMs <= 0) return base;
-    const cleanMs = Math.max(0, nowMs - this.lastRateLimitAtMs);
+    const cleanMs =
+      Math.max(0, nowMs - this.lastRateLimitAtMs) +
+      this.tpmSafetySnapbackEarnedMs;
     const steps = Math.floor(cleanMs / (30 * 60_000));
     return Math.max(floor, Math.round((base - 0.05 * steps) * 100) / 100);
   }
@@ -1697,6 +1717,7 @@ export class GlobalAiAdmissionController {
         this.lastRateLimitAtMs > 0
           ? Math.max(0, nowMs - this.lastRateLimitAtMs)
           : null,
+      tpmSafetySnapbackCreditMs: this.tpmSafetySnapbackEarnedMs,
       tpmConc3BudgetFactor: this.tpmConc3BudgetFactor,
       tpmConc3GateCount: this.tpmConc3GateCount,
       tpmRelearnAny429Enabled: this.tpmRelearnAny429Enabled,
@@ -2606,6 +2627,13 @@ export class GlobalAiAdmissionController {
     }
     this.cleanSuccessStreak = 0;
     this.post429CleanSuccessStreak = 0;
+    // R29: long clean run before this 429 earns partial snapback credit;
+    // a repeat 429 inside 2h earns none (full snapback, conservative).
+    this.tpmSafetySnapbackEarnedMs =
+      this.lastRateLimitAtMs > 0 &&
+      nowMs - this.lastRateLimitAtMs >= 2 * 60 * 60_000
+        ? this.tpmSafetySnapbackCreditMs
+        : 0;
     this.lastRateLimitAtMs = nowMs;
     this.recentRateLimit429Timestamps.push(nowMs);
     this.recentRateLimitCount(nowMs);

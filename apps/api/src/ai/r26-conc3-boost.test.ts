@@ -32,7 +32,7 @@ describe("R26 conc3 clean boost", () => {
     // R27 hysteresis: mild breaches degrade to tier1, not full off.
     for (const patch of [
       { requests15m: 20 },
-      { splitRate15m: 0.05 },
+      { splitRate15m: 0.07 },
       { successRate: 0.99 },
       { upstreamP95Ms: 90_000 },
     ]) {
