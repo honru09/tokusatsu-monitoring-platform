@@ -3068,13 +3068,33 @@ export class GlobalAiAdmissionController {
       // An expired cooldown must not anchor the window (every 429 sets
       // localCooldownUntilMs, so counting it forever re-reset the probe
       // clean clock on noise 429s too).
-      this.localCooldownUntilMs > nowMs ? this.localCooldownUntilMs : 0,
+      // R34: an active cooldown after a low-TPM noise 429 must not anchor
+      // the window either — it pushed cleanRemainingMs back to the full
+      // 30m on every periodic noise 429 (production 2027-01-01 01:50 JST:
+      // cap expired, clean window still resetting, probe never fired).
+      this.localCooldownUntilMs > nowMs && !this.lastRateLimitLowTpmNoise
+        ? this.localCooldownUntilMs
+        : 0,
     );
     const cleanElapsedMs =
       capActive && cleanAnchorMs > 0 ? Math.max(0, nowMs - cleanAnchorMs) : 0;
     const cleanRemainingMs = capActive
       ? Math.max(0, this.concurrencyCapCleanProbeMs - cleanElapsedMs)
       : 0;
+    // R34: once the cap hold itself has expired, a low-TPM noise 429 at
+    // conc<=2 is not evidence slot 3 is unsafe. Periodic noise 429s kept
+    // borrowBlockedBy429 (15m short cooldown) and the clean window
+    // permanently unsatisfied, so the probe never fired at cap expiry.
+    // With the local cooldown over, rate restored, and a small clean
+    // streak shown, open the single probe. Near-line/conc3 429s clear
+    // the noise flag and keep the full clean-window requirement.
+    // Roll back with AI_TPM_RELEARN_ANY_429_ENABLED=false.
+    const noiseProbeExempt =
+      this.lastRateLimitLowTpmNoise &&
+      this.localCooldownUntilMs <= nowMs &&
+      this.rateMultiplier >= 1 &&
+      this.backgroundSlotPenalty === 0 &&
+      this.post429CleanSuccessStreak >= this.idleSlotBorrow429ProbeCleanStreak;
     let learnedCapProbeState: LearnedConcurrencyCapProbeState =
       !this.concurrencyCapLearningEnabled
         ? "disabled"
@@ -3084,13 +3104,15 @@ export class GlobalAiAdmissionController {
             ? "probing"
             : capRemainingMs > 0
               ? "capped"
-              : cleanRemainingMs > 0 ||
-                  this.localCooldownUntilMs > nowMs ||
-                  this.rateMultiplier < 1 ||
-                  this.backgroundSlotPenalty > 0 ||
-                  borrowBlockedBy429
-                ? "waiting_clean_window"
-                : "probe_ready";
+              : noiseProbeExempt
+                ? "probe_ready"
+                : cleanRemainingMs > 0 ||
+                    this.localCooldownUntilMs > nowMs ||
+                    this.rateMultiplier < 1 ||
+                    this.backgroundSlotPenalty > 0 ||
+                    borrowBlockedBy429
+                  ? "waiting_clean_window"
+                  : "probe_ready";
     // While capped, waiting_clean_window, or already probing (1 probe in flight),
     // block additional slot-3 borrowing so effBg stays steady at learnedConcurrencyCap (2).
     // Only `probe_ready` opens a single slot-3 probe attempt!
@@ -3145,7 +3167,7 @@ export class GlobalAiAdmissionController {
       borrowBlockedReason = "rate_backoff_active";
     } else if (borrowBlockedByLearnedCap) {
       borrowBlockedReason = "learned_concurrency_cap";
-    } else if (borrowBlockedBy429) {
+    } else if (borrowBlockedBy429 && !noiseProbeExempt) {
       borrowBlockedReason = "recent_rate_limit_429";
     } else if (backgroundMaxConcurrency < 2) {
       borrowBlockedReason = "base_concurrency_below_2";
