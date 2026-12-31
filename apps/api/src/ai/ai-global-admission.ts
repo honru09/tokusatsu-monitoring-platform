@@ -146,6 +146,9 @@ export type TpmPacingSnapshot = {
   learnedTpmTriggeredAtRestored: boolean;
   // R23 estimate safety factor applied to dispatch reservations
   tpmEstimateSafetyFactor: number;
+  // R28 clean-window decay of the safety factor (base -> floor 1.15)
+  tpmEstimateSafetyFactorEffective: number;
+  tpmEstimateSafetyCleanMs: number | null;
   // R24 429-cycle observability
   tpmConc3BudgetFactor: number;
   tpmConc3GateCount: number;
@@ -1627,6 +1630,25 @@ export class GlobalAiAdmissionController {
     this.tpmLastRelearnSource = legacyHit ? "conc3_cap" : "near_line_any_concurrency";
   }
 
+  /**
+   * R28: the R23 safety factor (1.3) caps settled throughput at
+   * budget*conc3Factor/1.3 (~55.6k TPM = 80M/day at budget 85k) even after
+   * long clean windows, and pacing waits were the top admission delay in the
+   * R28 long window (avg ~10s/denial, util ~77%, rate ~65M/day). Decay the
+   * factor by 0.05 per 30 clean minutes since the last 429, floor 1.15;
+   * any new 429 resets clean time so the factor snaps back to base.
+   * Env rollback: AI_TPM_ESTIMATE_SAFETY_FACTOR=1.15 pins at/below floor
+   * (no decay), =1 disables reservation inflation entirely.
+   */
+  effectiveTpmEstimateSafetyFactor(nowMs = this.now()): number {
+    const base = this.tpmEstimateSafetyFactor;
+    const floor = Math.min(base, 1.15);
+    if (base <= floor || this.lastRateLimitAtMs <= 0) return base;
+    const cleanMs = Math.max(0, nowMs - this.lastRateLimitAtMs);
+    const steps = Math.floor(cleanMs / (30 * 60_000));
+    return Math.max(floor, Math.round((base - 0.05 * steps) * 100) / 100);
+  }
+
   tpmPacingSnapshot(nowMs = this.now()): TpmPacingSnapshot {
     this.maybeProbeUpLearnedTpmBudget(nowMs);
     if (!this.capRestoreAttempted) void this.restoreLearnedCapOnce();
@@ -1669,6 +1691,12 @@ export class GlobalAiAdmissionController {
       })(),
       learnedTpmTriggeredAtRestored: this.learnedTpmTriggeredAtRestored,
       tpmEstimateSafetyFactor: this.tpmEstimateSafetyFactor,
+      tpmEstimateSafetyFactorEffective:
+        this.effectiveTpmEstimateSafetyFactor(nowMs),
+      tpmEstimateSafetyCleanMs:
+        this.lastRateLimitAtMs > 0
+          ? Math.max(0, nowMs - this.lastRateLimitAtMs)
+          : null,
       tpmConc3BudgetFactor: this.tpmConc3BudgetFactor,
       tpmConc3GateCount: this.tpmConc3GateCount,
       tpmRelearnAny429Enabled: this.tpmRelearnAny429Enabled,
@@ -3104,13 +3132,16 @@ export class GlobalAiAdmissionController {
     const leaseId = `${params.priority}:${randomUUID()}`;
     const leaseMs = Math.max(5_000, Math.floor(params.leaseMs ?? this.leaseMs));
     const minSpacingMs = Math.max(0, Math.floor(params.minSpacingMs ?? 0));
+    const callNowMs = this.now();
     const estimatedTokens =
       typeof params.estimatedTokens === "number" &&
       Number.isFinite(params.estimatedTokens) &&
       params.estimatedTokens > 0
-        ? Math.ceil(params.estimatedTokens * this.tpmEstimateSafetyFactor)
+        ? Math.ceil(
+            params.estimatedTokens *
+              this.effectiveTpmEstimateSafetyFactor(callNowMs),
+          )
         : undefined;
-    const callNowMs = this.now();
 
     // R12: Self-heal any prior 429 backoff on clean windows directly on acquire
     // so rateMultiplier / backgroundSlotPenalty can never lock if background timers pause.
