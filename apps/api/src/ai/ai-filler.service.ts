@@ -529,6 +529,9 @@ export type FillerConfig = {
   concCapBoostTier2Enabled: boolean;
   // R26 conc3 clean boost (effBg=3, no cap, strong safety evidence)
   conc3BoostEnabled: boolean;
+  // R32 boost success-rate gate uses a rolling 15m window instead of the
+  // UTC-day cumulative rate (early-day failures blocked tier2 all day)
+  boostSrWindowEnabled: boolean;
   // Runtime flag stamped on effectiveCfg when batch compensation is active
   batchBoostActive?: boolean;
 };
@@ -565,9 +568,49 @@ export type ConcurrencyCapBatchBoostDecision = {
     splitRate15m: number | null;
     requests15m: number;
     successRate: number | null;
+    successRateSource: "window15m" | "today" | null;
     upstreamP95Ms: number | null;
   };
 };
+
+export type BoostSrSnapshot = {
+  atMs: number;
+  processed: number;
+  failed: number;
+};
+
+/**
+ * R32: rolling-window success rate from cumulative counter snapshots.
+ * Returns null until the window spans >=10m with >=100 item attempts,
+ * so callers fall back to the UTC-day cumulative rate after deploys.
+ */
+export function computeWindowSuccessRate(
+  snapshots: BoostSrSnapshot[],
+  nowMs: number,
+  windowMs = 15 * 60_000,
+): { successRate: number; attempts: number; spanMs: number } | null {
+  if (snapshots.length < 2) return null;
+  const latest = snapshots[snapshots.length - 1]!;
+  const cutoff = nowMs - windowMs;
+  let base: BoostSrSnapshot | null = null;
+  for (const s of snapshots) {
+    if (s.atMs <= cutoff) base = s;
+    else break;
+  }
+  base ??= snapshots[0]!;
+  const spanMs = latest.atMs - base.atMs;
+  if (spanMs < 10 * 60_000) return null;
+  const processed = latest.processed - base.processed;
+  const failed = latest.failed - base.failed;
+  if (processed < 0 || failed < 0) return null;
+  const attempts = processed + failed;
+  if (attempts < 100) return null;
+  return {
+    successRate: Number((processed / attempts).toFixed(4)),
+    attempts,
+    spanMs,
+  };
+}
 
 /**
  * R16b: Pure evaluator for effBg=2 batch compensation.
@@ -586,6 +629,7 @@ export function evaluateConcurrencyCapBatchBoost(params: {
   splitRate15m: number | null;
   requests15m: number;
   successRate: number | null;
+  successRateSource?: "window15m" | "today" | null;
   attemptsToday: number;
   upstreamP95Ms: number | null;
   latencySamples15m: number;
@@ -597,6 +641,9 @@ export function evaluateConcurrencyCapBatchBoost(params: {
     splitRate15m: params.splitRate15m,
     requests15m: params.requests15m,
     successRate: params.successRate,
+    successRateSource:
+      params.successRateSource ??
+      (typeof params.successRate === "number" ? "today" : null),
     upstreamP95Ms: params.upstreamP95Ms,
   };
   const zeroBoosts = {
@@ -2326,6 +2373,11 @@ export function fillerConfigFromEnv(
       true,
     ),
     conc3BoostEnabled: envFlag(env, "AI_FILLER_CONC3_BOOST_ENABLED", true),
+    boostSrWindowEnabled: envFlag(
+      env,
+      "AI_FILLER_BOOST_SR_WINDOW_ENABLED",
+      true,
+    ),
   };
 }
 
@@ -3653,6 +3705,8 @@ export class AiFillerService implements OnModuleInit {
     waitMs: number;
   }> = [];
   private sustainedBelowSinceMs: number | null = null;
+  // R32: cumulative processed/failed snapshots for rolling 15m success rate
+  private readonly boostSrSnapshots: BoostSrSnapshot[] = [];
   private lastDbSustained60m: {
     updatedAtMs: number;
     windowActualSeconds: number;
@@ -5456,6 +5510,25 @@ export class AiFillerService implements OnModuleInit {
     const attemptsToday =
       runStats.todayRunStatsSummary.processed +
       runStats.todayRunStatsSummary.failed;
+    // R32: snapshot cumulative counters (throttled) and prefer the rolling
+    // 15m success rate; UTC-day cumulative kept as fallback/rollback.
+    const lastSnap = this.boostSrSnapshots[this.boostSrSnapshots.length - 1];
+    if (!lastSnap || params.nowMs - lastSnap.atMs >= 20_000) {
+      this.boostSrSnapshots.push({
+        atMs: params.nowMs,
+        processed: runStats.todayRunStatsSummary.processed,
+        failed: runStats.todayRunStatsSummary.failed,
+      });
+      while (
+        this.boostSrSnapshots.length > 0 &&
+        this.boostSrSnapshots[0]!.atMs < params.nowMs - 20 * 60_000
+      ) {
+        this.boostSrSnapshots.shift();
+      }
+    }
+    const windowSr = params.cfg.boostSrWindowEnabled
+      ? computeWindowSuccessRate(this.boostSrSnapshots, params.nowMs)
+      : null;
     return evaluateConcurrencyCapBatchBoost({
       cfg: params.cfg,
       effectiveBgConcurrency: params.effectiveBgConcurrency,
@@ -5464,7 +5537,13 @@ export class AiFillerService implements OnModuleInit {
       cooldownActive: params.cooldownActive,
       splitRate15m: cycleTiming.splitRate15m,
       requests15m: cycleTiming.requests15m,
-      successRate: runStats.todayRunStatsSummary.successRate,
+      successRate:
+        windowSr?.successRate ?? runStats.todayRunStatsSummary.successRate,
+      successRateSource: windowSr
+        ? "window15m"
+        : runStats.todayRunStatsSummary.successRate === null
+          ? null
+          : "today",
       attemptsToday,
       upstreamP95Ms: cycleTiming.longTailLatency15m.upstreamLlmMs.p95,
       latencySamples15m: cycleTiming.longTailLatency15m.upstreamLlmMs.count,
