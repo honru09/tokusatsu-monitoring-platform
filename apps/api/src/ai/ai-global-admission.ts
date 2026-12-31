@@ -159,6 +159,8 @@ export type TpmPacingSnapshot = {
   // R30: conc3/probe 429s far from the TPM budget line that were NOT learned
   // from (concurrency signal, not a TPM signal).
   tpmRelearnFarFromLineSkippedCount: number;
+  // R31: persisted pre-R30 far-from-line budget/line state repaired on restore
+  tpmLegacyLineRepairCount: number;
   tpmLastRelearnSource: "conc3_cap" | "near_line_any_concurrency" | null;
   tpmLine429Tpm: number | null;
   tpmLine429At: string | null;
@@ -734,6 +736,7 @@ export class GlobalAiAdmissionController {
   private restoredCapValue: number | null = null;
   private learnedTpmTriggeredAtMs = 0;
   private capRestoreAttempted = false;
+  private capRestoreInFlight: Promise<void> | null = null;
   private learnedTpmBudgetPerMin: number | null = null;
   private tpmBudgetProbeUpEnabled = true;
   private tpmEstimateSafetyFactor = 1.3;
@@ -748,6 +751,7 @@ export class GlobalAiAdmissionController {
   private tpmRelearnAny429Enabled = true;
   private tpmRelearnAny429Count = 0;
   private tpmRelearnFarFromLineSkippedCount = 0;
+  private tpmLegacyLineRepairCount = 0;
   private tpmLastRelearnSource: "conc3_cap" | "near_line_any_concurrency" | null = null;
   private tpmLine429Tpm: number | null = null;
   private tpmLine429AtMs = 0;
@@ -1002,9 +1006,9 @@ export class GlobalAiAdmissionController {
   }
 
   // R19: learned cap survives api/worker restarts via Redis (TTL = cap hold).
-  private async persistLearnedCap(): Promise<void> {
+  private async persistLearnedCap(force = false): Promise<void> {
     if (!this.redis) return;
-    if (this.learnedConcurrencyCap === null && this.learnedTpmBudgetPerMin === null) return;
+    if (!force && this.learnedConcurrencyCap === null && this.learnedTpmBudgetPerMin === null) return;
     // R22: TPM learning state must outlive the concurrency cap so a deploy
     // after cap expiry does not reset the probe-up clean-window anchor.
     const ttlMs = Math.max(
@@ -1036,6 +1040,17 @@ export class GlobalAiAdmissionController {
   }
 
   async restoreLearnedCapOnce(): Promise<void> {
+    if (!this.redis || this.capRestoreAttempted) return;
+    // R31: setRedisClient + snapshot can race two restores; both would apply
+    // the same payload (double repair/persist). Share one in-flight read.
+    if (this.capRestoreInFlight) return this.capRestoreInFlight;
+    this.capRestoreInFlight = this.restoreLearnedCapInner().finally(() => {
+      this.capRestoreInFlight = null;
+    });
+    return this.capRestoreInFlight;
+  }
+
+  private async restoreLearnedCapInner(): Promise<void> {
     if (!this.redis || this.capRestoreAttempted) return;
     try {
       const raw = await this.redis.eval(
@@ -1113,6 +1128,8 @@ export class GlobalAiAdmissionController {
           this.lastRateLimitAtMs = last429At;
         }
         if (capValid) this.capPersisted = true;
+        // R31: repair pre-R30 persisted far-from-line state (see helper).
+        this.repairLegacyFarFromLineTpmState();
       }
     } catch { /* corrupted/unavailable: memory state stands */ }
   }
@@ -1582,6 +1599,41 @@ export class GlobalAiAdmissionController {
    * at least 30m since the last adjustment) probe up +5% toward the env
    * ceiling; the next 429 near the line re-learns downward immediately.
    */
+  /**
+   * R31: R30 stopped NEW far-from-line conc3 429s from cutting the TPM
+   * budget, but the pre-R30 persisted state still throttles production:
+   * 2026-12-31 18:34 JST probe 429 at rolling 58,205 vs ceiling 85,000
+   * (68%) left learned budget 57,040 pinned at the 0.98x line cap, so
+   * probe-up stays locked for the 180m line hold and conc2 steady state
+   * eats pacing denials. Detect that exact legacy shape (line far below
+   * the env ceiling AND budget sitting at the line cap, i.e. derived from
+   * that observation) and drop both, returning pacing to the env ceiling.
+   * Near-line learned budgets (line >= 85% of ceiling) are untouched.
+   * Rollback: AI_TPM_RELEARN_ANY_429_ENABLED=false disables the repair.
+   */
+  private repairLegacyFarFromLineTpmState(): boolean {
+    if (!this.tpmRelearnAny429Enabled) return false;
+    const line = this.tpmLine429Tpm;
+    const budget = this.learnedTpmBudgetPerMin;
+    if (line === null || budget === null) return false;
+    if (line >= this.tpmPacingBudgetPerMin * 0.85) return false;
+    if (budget > Math.floor(line * 0.98) + 1_000) return false;
+    // A fresh near-line learn (budget was ~63k, line 58k) has the same shape
+    // until probe-up pins it at the line cap. Only repair once an adjustment
+    // after the trigger proves the budget is pinned there (production:
+    // triggered 18:34 JST, probe-up adjust 19:04 JST to exactly 57,040).
+    if (this.learnedTpmLastAdjustAtMs <= this.learnedTpmTriggeredAtMs) return false;
+    this.tpmLine429Tpm = null;
+    this.tpmLine429AtMs = 0;
+    this.learnedTpmBudgetPerMin = null;
+    this.learnedTpmTriggeredAtMs = 0;
+    this.tpmLegacyLineRepairCount += 1;
+    // Force: budget just became null, the cleared state must overwrite Redis
+    // even when no concurrency cap remains to persist.
+    void this.persistLearnedCap(true);
+    return true;
+  }
+
   private maybeProbeUpLearnedTpmBudget(nowMs: number): void {
     if (!this.tpmBudgetProbeUpEnabled) return;
     if (this.learnedTpmBudgetPerMin === null) return;
@@ -1738,6 +1790,7 @@ export class GlobalAiAdmissionController {
       tpmRelearnAny429Enabled: this.tpmRelearnAny429Enabled,
       tpmRelearnAny429Count: this.tpmRelearnAny429Count,
       tpmRelearnFarFromLineSkippedCount: this.tpmRelearnFarFromLineSkippedCount,
+      tpmLegacyLineRepairCount: this.tpmLegacyLineRepairCount,
       tpmLastRelearnSource: this.tpmLastRelearnSource,
       tpmLine429Tpm: this.tpmLine429Tpm,
       tpmLine429At:
