@@ -35,7 +35,7 @@ async function capped(ref: { now: number }, relearn = true) {
 }
 
 describe("R36 low-TPM noise 429 does not drop a background slot", () => {
-  it("noise 429 while capped: no slot penalty, no ramp reset, throttle kept", async () => {
+  it("noise 429 while capped: no slot penalty, no ramp reset, no throttle (R39)", async () => {
     const ref = { now: Date.now() };
     const c = await capped(ref);
     await c.recordRateLimitBackoff({
@@ -46,7 +46,7 @@ describe("R36 low-TPM noise 429 does not drop a background slot", () => {
     expect(priv(c).backgroundSlotPenalty).toBe(0);
     expect(priv(c).rampCurrentSlots).toBe(2);
     expect(priv(c).rampReason).toBe("none");
-    expect(priv(c).rateMultiplier).toBe(0.8);
+    expect(priv(c).rateMultiplier).toBe(1);
     const limits = c.effectiveLimits("normal", ref.now);
     expect(limits.concurrencyCap.lastRateLimitLowTpmNoise).toBe(true);
     expect(limits.concurrencyCap.noiseSlotPenaltySkippedCount).toBe(1);

@@ -130,6 +130,8 @@ export type LearnedConcurrencyCapSnapshot = {
   lastRateLimitLowTpmNoise?: boolean;
   // R36 observability: noise 429s that did not drop a background slot
   noiseSlotPenaltySkippedCount?: number;
+  // R39 observability: noise 429s that did not throttle rateMultiplier
+  noiseRateThrottleSkippedCount?: number;
 };
 
 export type TpmPacingSnapshot = {
@@ -691,6 +693,7 @@ export class GlobalAiAdmissionController {
   // reset the slot-3 probe clean window nor block the probe borrow stage.
   private lastRateLimitLowTpmNoise = false;
   private noiseSlotPenaltySkippedCount = 0;
+  private noiseRateThrottleSkippedCount = 0;
   private lastRecoveryStepAtMs = 0;
   private readonly recentRateLimit429Timestamps: number[] = [];
 
@@ -2737,8 +2740,12 @@ export class GlobalAiAdmissionController {
     // is upstream noise, not evidence conc2 is unsafe. Dropping a slot and
     // resetting the ramp for it kept effBg=1 for ~32% of samples on
     // 2027-01-01 (R35 long window) and dragged the conc2 steady rate.
-    // Keep the cooldown and rate throttle; only skip the slot penalty and
-    // ramp reset. Near-line/conc3/probe 429s clear the noise flag above
+    // Keep the cooldown; skip slot penalty and ramp reset. R39 also skips
+    // the rateMultiplier throttle: production 2027-01-01 noise 429s every
+    // few minutes pinned rateMultiplier at 0.512-0.8 in 29/55 samples,
+    // scaling bgRpm 8->4-6 and holding recovery in rate_rebound, although
+    // a below-near-line 429 is not RPM evidence either (effRpm ~1.8).
+    // Near-line/conc3/probe 429s clear the noise flag above
     // and keep the full penalty. Roll back with
     // AI_TPM_RELEARN_ANY_429_ENABLED=false (flag never set then).
     const noise429 =
@@ -2754,7 +2761,9 @@ export class GlobalAiAdmissionController {
       this.rampReason = "post_429_recovery";
     }
     const mult = params.throttleMultiplier ?? 0.8;
-    if (mult > 0 && mult < 1) {
+    if (noise429) {
+      this.noiseRateThrottleSkippedCount += 1;
+    } else if (mult > 0 && mult < 1) {
       this.rateMultiplier = Math.max(0.25, Number((this.rateMultiplier * mult).toFixed(3)));
     }
     if (params.dropBackgroundSlot && !noise429) {
@@ -3195,6 +3204,7 @@ export class GlobalAiAdmissionController {
       lastProbeOutcome: this.learnedCapLastProbeOutcome,
       lastRateLimitLowTpmNoise: this.lastRateLimitLowTpmNoise,
       noiseSlotPenaltySkippedCount: this.noiseSlotPenaltySkippedCount,
+      noiseRateThrottleSkippedCount: this.noiseRateThrottleSkippedCount,
     };
 
     let borrowBlockedReason: IdleSlotBorrowBlockedReason | null = null;
