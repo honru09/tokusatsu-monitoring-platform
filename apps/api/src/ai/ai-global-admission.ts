@@ -156,6 +156,9 @@ export type TpmPacingSnapshot = {
   tpmConc3GateCount: number;
   tpmRelearnAny429Enabled: boolean;
   tpmRelearnAny429Count: number;
+  // R30: conc3/probe 429s far from the TPM budget line that were NOT learned
+  // from (concurrency signal, not a TPM signal).
+  tpmRelearnFarFromLineSkippedCount: number;
   tpmLastRelearnSource: "conc3_cap" | "near_line_any_concurrency" | null;
   tpmLine429Tpm: number | null;
   tpmLine429At: string | null;
@@ -744,6 +747,7 @@ export class GlobalAiAdmissionController {
   // and remember the observed 429 line so probe-up stops short of it.
   private tpmRelearnAny429Enabled = true;
   private tpmRelearnAny429Count = 0;
+  private tpmRelearnFarFromLineSkippedCount = 0;
   private tpmLastRelearnSource: "conc3_cap" | "near_line_any_concurrency" | null = null;
   private tpmLine429Tpm: number | null = null;
   private tpmLine429AtMs = 0;
@@ -1619,16 +1623,27 @@ export class GlobalAiAdmissionController {
    * learned budget (>=85%, >=40k) counts: production 2026-12-31 saw repeat
    * 429s at effBg=2 that never lowered the budget because only conc-3 429s
    * were learned from.
+   *
+   * R30: the legacy path must ALSO be near the line. Production 2026-12-31
+   * 18:34 JST: a slot-3 probe 429'd within a minute at rolling 58,205 vs
+   * budget 85,000 (68%) — a concurrency limit, not a TPM limit — yet the
+   * absolute 55k legacy rule cut the learned budget to 55,294 and locked
+   * probe-up behind a 57,040 line cap, throttling the conc2 steady state
+   * (pacing denials 23/15m) on top of the cap hold. Far-from-line conc3
+   * 429s now only learn the concurrency cap, not the TPM budget.
    */
   private learnTpmFrom429(nowMs: number, legacy: boolean): void {
     const tpmAt429 = this.rollingTokensIn60s(nowMs);
     const budget = this.learnedTpmBudgetPerMin ?? this.tpmPacingBudgetPerMin;
-    const legacyHit = legacy && tpmAt429 >= 55_000;
-    const nearLine =
-      this.tpmRelearnAny429Enabled &&
-      tpmAt429 >= 40_000 &&
-      tpmAt429 >= budget * 0.85;
-    if (!legacyHit && !nearLine) return;
+    const nearLineTpm = tpmAt429 >= 40_000 && tpmAt429 >= budget * 0.85;
+    const legacyHit = legacy && tpmAt429 >= 55_000 && nearLineTpm;
+    const nearLine = this.tpmRelearnAny429Enabled && nearLineTpm;
+    if (!legacyHit && !nearLine) {
+      if (legacy && tpmAt429 >= 40_000) {
+        this.tpmRelearnFarFromLineSkippedCount += 1;
+      }
+      return;
+    }
     if (this.tpmRelearnAny429Enabled) {
       this.tpmLine429Tpm =
         this.tpmLine429Tpm !== null && nowMs - this.tpmLine429AtMs <= this.tpmLineHoldMs
@@ -1722,6 +1737,7 @@ export class GlobalAiAdmissionController {
       tpmConc3GateCount: this.tpmConc3GateCount,
       tpmRelearnAny429Enabled: this.tpmRelearnAny429Enabled,
       tpmRelearnAny429Count: this.tpmRelearnAny429Count,
+      tpmRelearnFarFromLineSkippedCount: this.tpmRelearnFarFromLineSkippedCount,
       tpmLastRelearnSource: this.tpmLastRelearnSource,
       tpmLine429Tpm: this.tpmLine429Tpm,
       tpmLine429At:
@@ -2604,10 +2620,22 @@ export class GlobalAiAdmissionController {
       } else if (this.learnedConcurrencyCap !== null) {
         // A 429 at concurrency<=2 while cap is active resets the clean-window clock
         // so we never probe slot 3 until a full cleanProbeMs passes without 429s.
-        this.learnedCapCleanWindowAnchorMs = Math.max(
-          nowMs,
-          params.cooldownUntilMs,
-        );
+        // R30: a low-TPM 429 (tokensIn60s < 50% of budget; production saw 963
+        // and 35.8k vs 85k budget) is upstream noise, not evidence slot 3 is
+        // unsafe — resetting the full 30m clean window for it indefinitely
+        // postpones the probe. Near-line 429s still reset. Roll back with
+        // AI_TPM_RELEARN_ANY_429_ENABLED=false.
+        const budget =
+          this.learnedTpmBudgetPerMin ?? this.tpmPacingBudgetPerMin;
+        const lowTpmNoise =
+          this.tpmRelearnAny429Enabled &&
+          snapshot.tokensIn60s < budget * 0.5;
+        if (!lowTpmNoise) {
+          this.learnedCapCleanWindowAnchorMs = Math.max(
+            nowMs,
+            params.cooldownUntilMs,
+          );
+        }
       }
     }
     // Reset concurrency ramp so post-429 recovery climbs slot-by-slot (+staggerMs)

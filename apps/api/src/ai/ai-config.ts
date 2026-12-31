@@ -148,7 +148,11 @@ export const MEGASEEK_IDLE_SLOT_BORROW_429_PROBE_MIN_SPACING_MS = 8_000;
 export const MEGASEEK_DISPATCH_MIN_SPACING_MS = 4_500;
 export const MEGASEEK_CONCURRENCY_RAMP_STAGGER_MS = 10_000;
 export const MEGASEEK_CONCURRENCY_CAP_HOLD_MS = 90 * 60_000;
-export const MEGASEEK_CONCURRENCY_CAP_MAX_HOLD_MS = 240 * 60_000;
+// R30: cap escalated hold at 135m (1.5x base). Provider state changes fast;
+// a 240m lock at conc2 after one probe 429 costs far more than the probe
+// risk, and re-probing is already gated by the 30m clean window.
+// Roll back via AI_CONCURRENCY_CAP_MAX_HOLD_MS=14400000.
+export const MEGASEEK_CONCURRENCY_CAP_MAX_HOLD_MS = 135 * 60_000;
 export const MEGASEEK_CONCURRENCY_CAP_CLEAN_PROBE_MS = 30 * 60_000;
 export const MEGASEEK_TPM_PACING_BUDGET_PER_MIN = 85_000;
 export const MEGASEEK_ADMISSION_CLEAN_WINDOW_MS = 30_000;
