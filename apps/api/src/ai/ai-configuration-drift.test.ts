@@ -196,7 +196,7 @@ describe("AI configuration drift", () => {
     expect(envExample.get("AI_FILLER_BATCH_STAGGER_TARGET_JITTER_MS")).toBe("6000");
     expect(envExample.get("AI_CONCURRENCY_CAP_LEARNING_ENABLED")).toBe("true");
     expect(envExample.get("AI_CONCURRENCY_CAP_HOLD_MS")).toBe("5400000");
-    expect(envExample.get("AI_CONCURRENCY_CAP_MAX_HOLD_MS")).toBe("14400000");
+    expect(envExample.get("AI_CONCURRENCY_CAP_MAX_HOLD_MS")).toBe("8100000");
     expect(envExample.get("AI_CONCURRENCY_CAP_CLEAN_PROBE_MS")).toBe("1800000");
     expect(envExample.get("AI_TPM_PACING_ENABLED")).toBe("false");
     expect(envExample.get("AI_TPM_PACING_BUDGET_PER_MIN")).toBe("50000");
@@ -313,7 +313,7 @@ describe("AI configuration drift", () => {
     expect(compose).toContain("AI_FILLER_BATCH_STAGGER_TARGET_JITTER_MS: ${AI_FILLER_BATCH_STAGGER_TARGET_JITTER_MS:-6000}");
     expect(compose).toContain("AI_CONCURRENCY_CAP_LEARNING_ENABLED: ${AI_CONCURRENCY_CAP_LEARNING_ENABLED:-true}");
     expect(compose).toContain("AI_CONCURRENCY_CAP_HOLD_MS: ${AI_CONCURRENCY_CAP_HOLD_MS:-5400000}");
-    expect(compose).toContain("AI_CONCURRENCY_CAP_MAX_HOLD_MS: ${AI_CONCURRENCY_CAP_MAX_HOLD_MS:-14400000}");
+    expect(compose).toContain("AI_CONCURRENCY_CAP_MAX_HOLD_MS: ${AI_CONCURRENCY_CAP_MAX_HOLD_MS:-8100000}");
     expect(compose).toContain("AI_CONCURRENCY_CAP_CLEAN_PROBE_MS: ${AI_CONCURRENCY_CAP_CLEAN_PROBE_MS:-1800000}");
     expect(compose).toContain("AI_TPM_PACING_ENABLED: ${AI_TPM_PACING_ENABLED:-false}");
     expect(compose).toContain("AI_TPM_PACING_BUDGET_PER_MIN: ${AI_TPM_PACING_BUDGET_PER_MIN:-50000}");
