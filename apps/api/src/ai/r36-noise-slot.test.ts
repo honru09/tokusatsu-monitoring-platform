@@ -52,6 +52,26 @@ describe("R36 low-TPM noise 429 does not drop a background slot", () => {
     expect(limits.concurrencyCap.noiseSlotPenaltySkippedCount).toBe(1);
   });
 
+  it("R37 noise 429 while uncapped: no slot penalty, no ramp reset", async () => {
+    const ref = { now: Date.now() };
+    const c = make(ref);
+    const r = await c.tryAcquire({ priority: "background", estimatedTokens: 5_000 });
+    expect(r.granted).toBe(true);
+    ref.now += 28_000;
+    priv(c).rampCurrentSlots = 3;
+    priv(c).rampReason = "none";
+    await c.recordRateLimitBackoff({
+      cooldownUntilMs: ref.now + 30_000,
+      throttleMultiplier: 0.8,
+      dropBackgroundSlot: true,
+    });
+    expect(priv(c).backgroundSlotPenalty).toBe(0);
+    expect(priv(c).rampCurrentSlots).toBe(3);
+    const limits = c.effectiveLimits("normal", ref.now);
+    expect(limits.concurrencyCap.lastRateLimitLowTpmNoise).toBe(true);
+    expect(limits.concurrencyCap.noiseSlotPenaltySkippedCount).toBe(1);
+  });
+
   it("rollback flag off: noise classification disabled, slot penalty applies", async () => {
     const ref = { now: Date.now() };
     const c = await capped(ref, false);

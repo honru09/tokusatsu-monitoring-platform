@@ -2704,7 +2704,18 @@ export class GlobalAiAdmissionController {
           );
         }
       } else {
-        this.lastRateLimitLowTpmNoise = false;
+        // R37: cap already cleared (probe succeeded / hold expired) but a
+        // low-TPM 429 at conc<=2 is still upstream noise. R36 only
+        // classified noise while capped, so uncapped noise 429s kept
+        // dropping a slot + resetting ramp (2027-01-01 06:13 JST:
+        // cap=null yet effBg=1, tier0 concurrency_below_2). Classify the
+        // same way; near-line 429s stay full penalty.
+        const budget =
+          this.learnedTpmBudgetPerMin ?? this.tpmPacingBudgetPerMin;
+        this.lastRateLimitLowTpmNoise =
+          this.tpmRelearnAny429Enabled &&
+          (this.tpmPacingEnabled || this.learnedTpmBudgetPerMin !== null) &&
+          snapshot.tokensIn60s < budget * 0.5;
       }
     } else {
       this.lastRateLimitLowTpmNoise = false;
