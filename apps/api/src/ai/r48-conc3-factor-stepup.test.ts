@@ -33,7 +33,7 @@ describe("R48 conc3 budget factor clean-window step-up", () => {
     );
   });
 
-  it("steps +0.025 per 60 clean minutes to cap 0.92, snaps back on 429", async () => {
+  it("steps +0.025 per 60 clean minutes to R49 cap 0.90, snaps back on 429", async () => {
     const ref = { now: Date.now() };
     const c = make(ref);
     await c.recordRateLimitBackoff({ cooldownUntilMs: ref.now + 120_000 });
@@ -45,13 +45,13 @@ describe("R48 conc3 budget factor clean-window step-up", () => {
     ref.now += 60 * 60_000;
     expect(c.effectiveTpmConc3BudgetFactor(ref.now)).toBe(0.9);
     ref.now += 60 * 60_000;
-    // 0.925 would exceed the base+0.07 cap.
-    expect(c.effectiveTpmConc3BudgetFactor(ref.now)).toBe(0.92);
+    // R49: 0.925 would exceed the base+0.05 cap (0.92 429'd in production).
+    expect(c.effectiveTpmConc3BudgetFactor(ref.now)).toBe(0.9);
     ref.now += 6 * 60 * 60_000;
-    expect(c.effectiveTpmConc3BudgetFactor(ref.now)).toBe(0.92);
+    expect(c.effectiveTpmConc3BudgetFactor(ref.now)).toBe(0.9);
     const snap = c.tpmPacingSnapshot(ref.now);
     expect(snap.tpmConc3BudgetFactor).toBe(0.85);
-    expect(snap.tpmConc3BudgetFactorEffective).toBe(0.92);
+    expect(snap.tpmConc3BudgetFactorEffective).toBe(0.9);
     await c.recordRateLimitBackoff({ cooldownUntilMs: ref.now + 120_000 });
     // >=2h clean earns the R29 60m credit: one step survives the snapback.
     expect(c.effectiveTpmConc3BudgetFactor(ref.now)).toBe(0.875);

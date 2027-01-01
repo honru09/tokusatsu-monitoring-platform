@@ -80,6 +80,8 @@ export type AiOpsSwitches = {
   tpmConc3BudgetFactor: number;
   // R48 clean-window step-up of the conc3 factor (rollback =false)
   tpmConc3FactorStepUpEnabled: boolean;
+  // R49 step-up cap delta over base (default 0.05 -> 0.90)
+  tpmConc3FactorStepUpCapDelta: number;
   tpmRelearnAny429Enabled: boolean;
   tpmLineHoldMs: number;
   // R40 learned-budget floor (rollback AI_TPM_LEARNED_BUDGET_FLOOR_PER_MIN=45000)
@@ -375,6 +377,14 @@ export function readAiOpsSwitches(
     "AI_TPM_CONC3_FACTOR_STEP_UP_ENABLED",
     true,
   );
+  // R49: conc3@0.92 tolerated ~69m then 429 (peakTPM 86,175 > 85k budget)
+  // and the cap-2 hold cost more than the +0.02 gate bought. Cap the
+  // step-up at base+0.05 (0.90) by default; restore 0.92 via
+  // AI_TPM_CONC3_FACTOR_STEP_UP_CAP_DELTA=0.07.
+  const tpmConc3FactorStepUpCapDelta = (() => {
+    const raw = Number(env["AI_TPM_CONC3_FACTOR_STEP_UP_CAP_DELTA"]);
+    return Number.isFinite(raw) && raw >= 0 && raw <= 0.15 ? raw : 0.05;
+  })();
   const tpmRelearnAny429Enabled = parseBoolEnv(
     env,
     "AI_TPM_RELEARN_ANY_429_ENABLED",
@@ -437,6 +447,7 @@ export function readAiOpsSwitches(
     tpmSafetySnapbackCreditMs,
     tpmConc3BudgetFactor,
     tpmConc3FactorStepUpEnabled,
+    tpmConc3FactorStepUpCapDelta,
     tpmRelearnAny429Enabled,
     tpmLineHoldMs,
     tpmLearnedBudgetFloorPerMin,
