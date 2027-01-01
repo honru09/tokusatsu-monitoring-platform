@@ -65,7 +65,7 @@ describe("R44 tier2 req gate pacing-aware", () => {
       }).blockedReason,
     ).toBe("conc3_insufficient_requests");
   });
-  it("queue budget 180s clears pacing queue under 330s ceiling", () => {
-    expect(MEGASEEK_GATEWAY_QUEUE_BUDGET_MS).toBe(180_000);
+  it("queue budget 210s clears pacing queue under 330s ceiling (R45)", () => {
+    expect(MEGASEEK_GATEWAY_QUEUE_BUDGET_MS).toBe(210_000);
   });
 });

@@ -319,7 +319,7 @@ export function resolveGatewayDeadlineBudget(params: {
           env.AI_GATEWAY_QUEUE_BUDGET_MS,
           MEGASEEK_GATEWAY_QUEUE_BUDGET_MS,
           5_000,
-          180_000,
+          210_000,
         )
       : parseBoundedMs(
           env.AI_GATEWAY_REALTIME_QUEUE_BUDGET_MS,
@@ -330,7 +330,7 @@ export function resolveGatewayDeadlineBudget(params: {
   const requestedQueueMs =
     typeof params.queueBudgetMs === "number" &&
     Number.isFinite(params.queueBudgetMs)
-      ? Math.max(2_000, Math.min(180_000, Math.floor(params.queueBudgetMs)))
+      ? Math.max(2_000, Math.min(210_000, Math.floor(params.queueBudgetMs)))
       : defaultQueueBudgetMs;
   const executionHeadroomMs = parseBoundedMs(
     env.AI_GATEWAY_EXECUTION_HEADROOM_MS,
@@ -3541,7 +3541,7 @@ export class AiGatewayService implements OnApplicationBootstrap, OnApplicationSh
       env.AI_GATEWAY_QUEUE_BUDGET_MS,
       MEGASEEK_GATEWAY_QUEUE_BUDGET_MS,
       5_000,
-      180_000,
+      210_000,
     );
     const realtimeQueueWaitBudgetMs = parseBoundedMs(
       env.AI_GATEWAY_REALTIME_QUEUE_BUDGET_MS,
