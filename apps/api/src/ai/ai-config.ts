@@ -167,7 +167,12 @@ export const MEGASEEK_MAX_CONTEXT_CHARS = 180_000;
 // (split15m 0.26, queueDeadlineTimeouts 6/28). 150s lets the pacing queue
 // drain without split waste; total ceiling 330s still bounds queue+exec.
 // Roll back via AI_GATEWAY_QUEUE_BUDGET_MS=90000.
-export const MEGASEEK_GATEWAY_QUEUE_BUDGET_MS = 150_000;
+// R44: budget recovering (36.4k) but pacing interval still ~26s; deep
+// queue wait p95 145s sat on the 150s cap with queueDeadlineTimeouts
+// 4/15m splitting batches pre-dispatch. 180s clears the pacing queue;
+// 180s queue + ~119s avg execution budget stays under the 330s ceiling.
+// Roll back via AI_GATEWAY_QUEUE_BUDGET_MS=150000.
+export const MEGASEEK_GATEWAY_QUEUE_BUDGET_MS = 180_000;
 export const MEGASEEK_GATEWAY_REALTIME_QUEUE_BUDGET_MS = 15_000;
 export const MEGASEEK_GATEWAY_EXECUTION_HEADROOM_MS = 15_000;
 export const MEGASEEK_GATEWAY_TOTAL_DEADLINE_CEILING_MS = 330_000;

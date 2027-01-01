@@ -1844,7 +1844,7 @@ describe("AI task timeout budgets", () => {
     }
   });
 
-  it("R41: default background queue budget is 150s so pacing-queue waits drain instead of splitting before dispatch", () => {
+  it("R44: default background queue budget is 180s so pacing-queue waits drain instead of splitting before dispatch", () => {
     const budget = resolveGatewayDeadlineBudget({
       task: "classification",
       priority: "background",
@@ -1852,7 +1852,7 @@ describe("AI task timeout budgets", () => {
       timeoutMs: 150_000,
       env: { AI_DEADLINE_BUDGET_SPLIT_ENABLED: "true" },
     });
-    expect(budget.queueWaitBudgetMs).toBe(150_000);
+    expect(budget.queueWaitBudgetMs).toBe(180_000);
     expect(budget.totalBudgetMs).toBeLessThanOrEqual(330_000);
     const rolledBack = resolveGatewayDeadlineBudget({
       task: "classification",
