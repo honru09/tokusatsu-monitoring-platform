@@ -538,6 +538,12 @@ export type FillerConfig = {
   // long windows (batch p95 naturally 65-88s at tier1 sizes; severe line
   // stays 125s). Env AI_FILLER_BOOST_TIER2_P95_GATE_MS=75000 rolls back.
   boostTier2P95GateMs: number;
+  // R46 conc3 tier2 sr gate (permille): 997 kept tier2 at 11/63 samples in
+  // the 2027-01-01 long window (window sr naturally 0.992-0.997 at tier1
+  // sizes, split<=0.05, p95<=57s, zero 429, rate 65.5M/day). 990 aligns
+  // with the severe sr line; split/p95/req gates unchanged. Env
+  // AI_FILLER_CONC3_TIER2_SR_GATE_PERMILLE=997 rolls back.
+  conc3Tier2SrGatePermille: number;
   // Runtime flag stamped on effectiveCfg when batch compensation is active
   batchBoostActive?: boolean;
 };
@@ -737,7 +743,7 @@ export function evaluateConcurrencyCapBatchBoost(params: {
       conc3DegradedReason ??= "conc3_split_rate";
     if (typeof params.successRate !== "number")
       return inactive("conc3_success_rate");
-    if (params.successRate < 0.997)
+    if (params.successRate * 1000 < cfg.conc3Tier2SrGatePermille)
       conc3DegradedReason ??= "conc3_success_rate";
     if (typeof params.upstreamP95Ms !== "number")
       return inactive("conc3_p95");
@@ -2468,6 +2474,13 @@ export function fillerConfigFromEnv(
       90_000,
       60_000,
       110_000,
+    ),
+    conc3Tier2SrGatePermille: envPositiveInt(
+      env,
+      "AI_FILLER_CONC3_TIER2_SR_GATE_PERMILLE",
+      990,
+      900,
+      999,
     ),
   };
 }

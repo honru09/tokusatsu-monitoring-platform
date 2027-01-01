@@ -33,7 +33,7 @@ describe("R26 conc3 clean boost", () => {
     for (const patch of [
       { requests15m: 20 },
       { splitRate15m: 0.07 },
-      { successRate: 0.99 },
+      // R46: sr gate 997->990 permille; sr 0.99 now reaches tier2
       { upstreamP95Ms: 95_000 }, // R33 gate 90s
     ]) {
       const d = evaluateConcurrencyCapBatchBoost({ ...base, ...patch });
