@@ -78,6 +78,8 @@ export type AiOpsSwitches = {
   // R29 partial snapback credit after a long-clean 429
   tpmSafetySnapbackCreditMs: number;
   tpmConc3BudgetFactor: number;
+  // R48 clean-window step-up of the conc3 factor (rollback =false)
+  tpmConc3FactorStepUpEnabled: boolean;
   tpmRelearnAny429Enabled: boolean;
   tpmLineHoldMs: number;
   // R40 learned-budget floor (rollback AI_TPM_LEARNED_BUDGET_FLOOR_PER_MIN=45000)
@@ -363,6 +365,16 @@ export function readAiOpsSwitches(
     const raw = Number(env["AI_TPM_CONC3_BUDGET_FACTOR"]);
     return Number.isFinite(raw) && raw >= 0.5 && raw <= 1 ? raw : 0.85;
   })();
+  // R48: conc3 steady state at budget ceiling 85k still eats pacing denials
+  // (76/15m, avg wait ~8s, util 0.76) because the 0.85 factor caps the gate
+  // at 72.25k reserved TPM while settled peak TPM 82k ran 429-free for 6h+.
+  // Step the factor up with clean time (see admission); roll back via
+  // AI_TPM_CONC3_FACTOR_STEP_UP_ENABLED=false.
+  const tpmConc3FactorStepUpEnabled = parseBoolEnv(
+    env,
+    "AI_TPM_CONC3_FACTOR_STEP_UP_ENABLED",
+    true,
+  );
   const tpmRelearnAny429Enabled = parseBoolEnv(
     env,
     "AI_TPM_RELEARN_ANY_429_ENABLED",
@@ -424,6 +436,7 @@ export function readAiOpsSwitches(
     tpmEstimateSafetyFactor,
     tpmSafetySnapbackCreditMs,
     tpmConc3BudgetFactor,
+    tpmConc3FactorStepUpEnabled,
     tpmRelearnAny429Enabled,
     tpmLineHoldMs,
     tpmLearnedBudgetFloorPerMin,

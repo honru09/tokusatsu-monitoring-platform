@@ -159,6 +159,8 @@ export type TpmPacingSnapshot = {
   tpmSafetySnapbackCreditMs: number;
   // R24 429-cycle observability
   tpmConc3BudgetFactor: number;
+  // R48 clean-window step-up of the conc3 factor (base -> base+0.07 cap)
+  tpmConc3BudgetFactorEffective: number;
   tpmConc3GateCount: number;
   tpmRelearnAny429Enabled: boolean;
   tpmRelearnAny429Count: number;
@@ -420,6 +422,7 @@ export type GlobalAdmissionConfig = {
   tpmEstimateSafetyFactor?: number;
   tpmSafetySnapbackCreditMs?: number;
   tpmConc3BudgetFactor?: number;
+  tpmConc3FactorStepUpEnabled?: boolean;
   tpmRelearnAny429Enabled?: boolean;
   tpmLineHoldMs?: number;
   tpmLearnedBudgetFloorPerMin?: number;
@@ -764,6 +767,8 @@ export class GlobalAiAdmissionController {
   private tpmSafetySnapbackEarnedMs = 0;
   // R24: budget multiplier while a 3rd concurrent upstream lease would open.
   private tpmConc3BudgetFactor = 0.85;
+  // R48: step the conc3 factor up with clean time toward base+0.07.
+  private tpmConc3FactorStepUpEnabled = true;
   private tpmConc3GateCount = 0;
   // R24: re-learn TPM budget on ANY near-line 429 (not only concurrency-3 ones)
   // and remember the observed 429 line so probe-up stops short of it.
@@ -973,6 +978,7 @@ export class GlobalAiAdmissionController {
     this.tpmEstimateSafetyFactor = Math.max(1, Math.min(2, config.tpmEstimateSafetyFactor ?? 1.3));
     this.tpmSafetySnapbackCreditMs = Math.max(0, Math.min(240 * 60_000, Math.floor(config.tpmSafetySnapbackCreditMs ?? 60 * 60_000)));
     this.tpmConc3BudgetFactor = Math.max(0.5, Math.min(1, config.tpmConc3BudgetFactor ?? 0.85));
+    this.tpmConc3FactorStepUpEnabled = config.tpmConc3FactorStepUpEnabled ?? true;
     this.tpmRelearnAny429Enabled = config.tpmRelearnAny429Enabled ?? true;
     this.tpmLineHoldMs = Math.max(0, Math.min(24 * 60, (config.tpmLineHoldMs ?? 180 * 60_000) / 60_000)) * 60_000;
     this.tpmLearnedBudgetFloorPerMin = Math.max(10_000, Math.min(85_000, Math.floor(config.tpmLearnedBudgetFloorPerMin ?? 30_000)));
@@ -1405,6 +1411,7 @@ export class GlobalAiAdmissionController {
     estimateSafetyFactor?: number;
     safetySnapbackCreditMs?: number;
     conc3BudgetFactor?: number;
+    conc3FactorStepUpEnabled?: boolean;
     relearnAny429Enabled?: boolean;
     lineHoldMs?: number;
     learnedBudgetFloorPerMin?: number;
@@ -1414,6 +1421,9 @@ export class GlobalAiAdmissionController {
       Number.isFinite(policy.conc3BudgetFactor)
     ) {
       this.tpmConc3BudgetFactor = Math.max(0.5, Math.min(1, policy.conc3BudgetFactor));
+    }
+    if (typeof policy.conc3FactorStepUpEnabled === "boolean") {
+      this.tpmConc3FactorStepUpEnabled = policy.conc3FactorStepUpEnabled;
     }
     if (typeof policy.relearnAny429Enabled === "boolean") {
       this.tpmRelearnAny429Enabled = policy.relearnAny429Enabled;
@@ -1503,6 +1513,7 @@ export class GlobalAiAdmissionController {
       estimateSafetyFactor: switches.tpmEstimateSafetyFactor,
       safetySnapbackCreditMs: switches.tpmSafetySnapbackCreditMs,
       conc3BudgetFactor: switches.tpmConc3BudgetFactor,
+      conc3FactorStepUpEnabled: switches.tpmConc3FactorStepUpEnabled,
       relearnAny429Enabled: switches.tpmRelearnAny429Enabled,
       lineHoldMs: switches.tpmLineHoldMs,
       learnedBudgetFloorPerMin: switches.tpmLearnedBudgetFloorPerMin,
@@ -1588,9 +1599,37 @@ export class GlobalAiAdmissionController {
     return n;
   }
 
+  /**
+   * R48: the R24 conc3 factor (0.85) was borrow-slot protection from the
+   * 429-cycle era. In conc3 steady state at the 85k budget ceiling it caps
+   * the pacing gate at 72.25k reserved TPM: R47/R48 production ran 6h+
+   * 429-free at settled peak TPM 82k, tier2 93%, yet pacing denials stayed
+   * 76/15m (avg wait ~8s) and util ~0.76, holding rate just under 80M/day.
+   * Step the factor up +0.025 per 60 clean minutes since the last 429
+   * (same clean anchor + R29 credit as the safety-factor decay), capped at
+   * base+0.07 (0.92 default); any new 429 resets clean time and the factor
+   * snaps back to base. Rollback: AI_TPM_CONC3_FACTOR_STEP_UP_ENABLED=false
+   * or AI_TPM_CONC3_BUDGET_FACTOR=0.85 with step-up disabled.
+   */
+  effectiveTpmConc3BudgetFactor(nowMs = this.now()): number {
+    const base = this.tpmConc3BudgetFactor;
+    if (!this.tpmConc3FactorStepUpEnabled || this.lastRateLimitAtMs <= 0) {
+      return base;
+    }
+    const cap = Math.min(1, Math.round((base + 0.07) * 1000) / 1000);
+    if (base >= cap) return base;
+    const cleanMs =
+      Math.max(0, nowMs - this.lastRateLimitAtMs) +
+      this.tpmSafetySnapbackEarnedMs;
+    const steps = Math.floor(cleanMs / (60 * 60_000));
+    return Math.min(cap, Math.round((base + 0.025 * steps) * 1000) / 1000);
+  }
+
   /** R24: budget multiplier; <1 only while a 3rd concurrent lease would open. */
   private tpmBudgetFactorFor(nowMs: number): number {
-    return this.activeLeaseCount(nowMs) >= 2 ? this.tpmConc3BudgetFactor : 1;
+    return this.activeLeaseCount(nowMs) >= 2
+      ? this.effectiveTpmConc3BudgetFactor(nowMs)
+      : 1;
   }
 
   private tpmPacingWaitMs(
@@ -1877,6 +1916,7 @@ export class GlobalAiAdmissionController {
           : null,
       tpmSafetySnapbackCreditMs: this.tpmSafetySnapbackEarnedMs,
       tpmConc3BudgetFactor: this.tpmConc3BudgetFactor,
+      tpmConc3BudgetFactorEffective: this.effectiveTpmConc3BudgetFactor(nowMs),
       tpmConc3GateCount: this.tpmConc3GateCount,
       tpmRelearnAny429Enabled: this.tpmRelearnAny429Enabled,
       tpmRelearnAny429Count: this.tpmRelearnAny429Count,
