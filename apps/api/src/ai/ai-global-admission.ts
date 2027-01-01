@@ -175,6 +175,8 @@ export type TpmPacingSnapshot = {
   tpmLearnedBudgetFloorPerMin: number;
   // R42: floor-regime probe-up steps that bypassed a line cap below budget
   tpmProbeUpFloorBypassCount: number;
+  // R43: accelerated probe-up steps (clean >= 60m)
+  tpmProbeUpAccelCount: number;
 };
 
 export type RateLimit429BurstSnapshot = {
@@ -775,6 +777,7 @@ export class GlobalAiAdmissionController {
   private tpmLineHoldMs = 180 * 60_000;
   private tpmLearnedBudgetFloorPerMin = 30_000;
   private tpmProbeUpFloorBypassCount = 0;
+  private tpmProbeUpAccelCount = 0;
   private learnedTpmAdjustCount = 0;
   private learnedTpmLastAdjustAtMs = 0;
   private learnedTpmTriggeredAtRestored = false;
@@ -1674,9 +1677,32 @@ export class GlobalAiAdmissionController {
     if (this.lastRateLimitAtMs > 0 && nowMs - this.lastRateLimitAtMs < cleanMs) return;
     const anchor = Math.max(this.learnedTpmTriggeredAtMs, this.learnedTpmLastAdjustAtMs);
     if (anchor > 0 && nowMs - anchor < cleanMs) return;
+    // R43: recovery was step-bound. Production 2027-01-01: budget 31,500,
+    // peak rolling TPM 38,786 with zero 429 and ~70m clean, yet probe-up
+    // only +5%/30m (31,500 -> 33,075 at 01:24 UTC) — reaching even 45k
+    // takes ~8 steps / 4h of clean running, pinning rate ~24M/day while
+    // the provider had already healed past the budget. Longer clean
+    // evidence earns a bigger bounded step (60m: +10%, 120m: +15%); the
+    // line cap below still binds, and a fresh near-line 429 re-learns
+    // straight back down. Rollback: AI_TPM_RELEARN_ANY_429_ENABLED=false
+    // keeps the plain +5% step (and drops the line cap).
+    const cleanSince429Ms =
+      this.lastRateLimitAtMs > 0
+        ? nowMs - this.lastRateLimitAtMs
+        : this.learnedTpmTriggeredAtMs > 0
+          ? nowMs - this.learnedTpmTriggeredAtMs
+          : 0;
+    const stepRate = !this.tpmRelearnAny429Enabled
+      ? 0.05
+      : cleanSince429Ms >= 120 * 60_000
+        ? 0.15
+        : cleanSince429Ms >= 60 * 60_000
+          ? 0.1
+          : 0.05;
     let next = Math.min(
       ceiling,
-      this.learnedTpmBudgetPerMin + Math.max(1_000, Math.floor(this.learnedTpmBudgetPerMin * 0.05)),
+      this.learnedTpmBudgetPerMin +
+        Math.max(1_000, Math.floor(this.learnedTpmBudgetPerMin * stepRate)),
     );
     // R24: never probe past the TPM level at which upstream last 429'd (98%)
     // while that observation is fresh; stops the probe-up -> 429 sawtooth.
@@ -1700,6 +1726,7 @@ export class GlobalAiAdmissionController {
     if (lineCap !== null && !floorBypass) next = Math.min(next, lineCap);
     if (next <= this.learnedTpmBudgetPerMin) return;
     if (floorBypass) this.tpmProbeUpFloorBypassCount += 1;
+    if (stepRate > 0.05) this.tpmProbeUpAccelCount += 1;
     this.learnedTpmBudgetPerMin = next;
     this.learnedTpmAdjustCount += 1;
     this.learnedTpmLastAdjustAtMs = nowMs;
@@ -1862,6 +1889,7 @@ export class GlobalAiAdmissionController {
       tpmProbeUpLineCapPerMin: this.probeUpLineCap(nowMs),
       tpmLearnedBudgetFloorPerMin: this.tpmLearnedBudgetFloorPerMin,
       tpmProbeUpFloorBypassCount: this.tpmProbeUpFloorBypassCount,
+      tpmProbeUpAccelCount: this.tpmProbeUpAccelCount,
       tpmBudgetProbeState:
         this.learnedTpmBudgetPerMin === null
           ? "inactive"

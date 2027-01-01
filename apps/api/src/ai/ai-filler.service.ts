@@ -1191,7 +1191,24 @@ export function evaluateFillerDispatchGate(params: {
   const externalActive = Math.max(0, Math.floor(params.externalActive));
   const currentInFlight = activeDispatchCount + externalActive;
   const currentQueued = Math.max(0, Math.floor(params.queuedWaiters));
-  const maxInFlightAndQueued = liveEffectiveBg + queueBuffer;
+  // R43: buffer=0 was not enough. Production 2027-01-01: pacing interval
+  // 30s, avg service ~35s, gate still dispatched effBg=3 batches into the
+  // gateway; the 3rd waits ~2 spacings + rolling-TPM denials, p95 queue
+  // wait 142s against the 150s budget, queue timeouts 5/15m, split15
+  // peaked 0.107 and knocked boost to tier0 — while avg concurrency was
+  // only 0.85 and throughput was spacing-bound, so the extra in-flight
+  // batch bought nothing. When pacing-bound, cap in-flight+queued at
+  // what the spacing can feed (ceil(service/interval), min 2): defer at
+  // filler level instead of burning queue deadline in the gateway.
+  // Rollback: AI_FILLER_DISPATCH_PACING_AWARE_GATE_ENABLED=false (the
+  // caller then passes pacingIntervalMs=0, pacingBound=false).
+  const pacingInFlightCap = pacingBound
+    ? Math.max(2, Math.ceil(avgServiceForPacing / pacingIntervalMs))
+    : liveEffectiveBg + queueBuffer;
+  const maxInFlightAndQueued = Math.min(
+    liveEffectiveBg + queueBuffer,
+    pacingInFlightCap,
+  );
   const maxEstQueueWaitMs = Math.max(5_000, Math.floor(params.maxEstQueueWaitMs));
   const avgServiceMs =
     Number.isFinite(params.avgServiceMs) && params.avgServiceMs > 0
