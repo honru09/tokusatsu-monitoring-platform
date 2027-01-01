@@ -1870,16 +1870,21 @@ export class GlobalAiAdmissionController {
    * R28 long window (avg ~10s/denial, util ~77%, rate ~65M/day). Decay the
    * factor by 0.05 per 30 clean minutes since the last 429, floor 1.15;
    * any new 429 resets clean time so the factor snaps back to base.
+   * R53: conc3@0.875 held 3h+ with zero 429 at util ~0.81 / rate ~76M/day,
+   * pacing denials ~61/15m still binding; after >=180 clean minutes the
+   * floor steps to 1.10 (+~4.5% reservation headroom toward 80M/day).
    * Env rollback: AI_TPM_ESTIMATE_SAFETY_FACTOR=1.15 pins at/below floor
    * (no decay), =1 disables reservation inflation entirely.
    */
   effectiveTpmEstimateSafetyFactor(nowMs = this.now()): number {
     const base = this.tpmEstimateSafetyFactor;
-    const floor = Math.min(base, 1.15);
-    if (base <= floor || this.lastRateLimitAtMs <= 0) return base;
+    if (this.lastRateLimitAtMs <= 0) return base;
     const cleanMs =
       Math.max(0, nowMs - this.lastRateLimitAtMs) +
       this.tpmSafetySnapbackEarnedMs;
+    const floor =
+      base <= 1.15 ? base : cleanMs >= 180 * 60_000 ? 1.1 : 1.15;
+    if (base <= floor) return base;
     const steps = Math.floor(cleanMs / (30 * 60_000));
     return Math.max(floor, Math.round((base - 0.05 * steps) * 100) / 100);
   }
