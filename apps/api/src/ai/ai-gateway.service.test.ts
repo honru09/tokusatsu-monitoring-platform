@@ -1844,6 +1844,29 @@ describe("AI task timeout budgets", () => {
     }
   });
 
+  it("R41: default background queue budget is 150s so pacing-queue waits drain instead of splitting before dispatch", () => {
+    const budget = resolveGatewayDeadlineBudget({
+      task: "classification",
+      priority: "background",
+      gatewayDeadlineMs: 240_000,
+      timeoutMs: 150_000,
+      env: { AI_DEADLINE_BUDGET_SPLIT_ENABLED: "true" },
+    });
+    expect(budget.queueWaitBudgetMs).toBe(150_000);
+    expect(budget.totalBudgetMs).toBeLessThanOrEqual(330_000);
+    const rolledBack = resolveGatewayDeadlineBudget({
+      task: "classification",
+      priority: "background",
+      gatewayDeadlineMs: 240_000,
+      timeoutMs: 150_000,
+      env: {
+        AI_DEADLINE_BUDGET_SPLIT_ENABLED: "true",
+        AI_GATEWAY_QUEUE_BUDGET_MS: "90000",
+      },
+    });
+    expect(rolledBack.queueWaitBudgetMs).toBe(90_000);
+  });
+
   it("R13: fails fast with [QUEUE_WAIT_DEADLINE] before upstream dispatch when queue wait exceeds queueBudgetMs (zero billed fetch)", async () => {
     vi.useFakeTimers();
     const startMs = Date.UTC(2026, 11, 31, 4, 0, 0);
