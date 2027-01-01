@@ -177,7 +177,7 @@ describe("AI configuration drift", () => {
     expect(envExample.get("AI_FILLER_SUSTAINED_DEGRADE_DURATION_MS")).toBe("1800000");
     expect(envExample.get("AI_IDLE_SLOT_BORROW_STARTUP_WARMUP_MS")).toBe("10000");
     expect(envExample.get("AI_DEADLINE_BUDGET_SPLIT_ENABLED")).toBe("true");
-    expect(envExample.get("AI_GATEWAY_QUEUE_BUDGET_MS")).toBe("90000");
+    expect(envExample.get("AI_GATEWAY_QUEUE_BUDGET_MS")).toBe("150000");
     expect(envExample.get("AI_GATEWAY_REALTIME_QUEUE_BUDGET_MS")).toBe("15000");
     expect(envExample.get("AI_GATEWAY_EXECUTION_HEADROOM_MS")).toBe("15000");
     expect(envExample.get("AI_GATEWAY_TOTAL_DEADLINE_CEILING_MS")).toBe("330000");
@@ -294,7 +294,7 @@ describe("AI configuration drift", () => {
     expect(compose).toContain("AI_FILLER_SUSTAINED_MIN_TOK_PER_REQ: ${AI_FILLER_SUSTAINED_MIN_TOK_PER_REQ:-13000}");
     expect(compose).toContain("AI_FILLER_SUSTAINED_DEGRADE_DURATION_MS: ${AI_FILLER_SUSTAINED_DEGRADE_DURATION_MS:-1800000}");
     expect(compose).toContain("AI_DEADLINE_BUDGET_SPLIT_ENABLED: ${AI_DEADLINE_BUDGET_SPLIT_ENABLED:-true}");
-    expect(compose).toContain("AI_GATEWAY_QUEUE_BUDGET_MS: ${AI_GATEWAY_QUEUE_BUDGET_MS:-90000}");
+    expect(compose).toContain("AI_GATEWAY_QUEUE_BUDGET_MS: ${AI_GATEWAY_QUEUE_BUDGET_MS:-150000}");
     expect(compose).toContain("AI_GATEWAY_REALTIME_QUEUE_BUDGET_MS: ${AI_GATEWAY_REALTIME_QUEUE_BUDGET_MS:-15000}");
     expect(compose).toContain("AI_GATEWAY_EXECUTION_HEADROOM_MS: ${AI_GATEWAY_EXECUTION_HEADROOM_MS:-15000}");
     expect(compose).toContain("AI_GATEWAY_TOTAL_DEADLINE_CEILING_MS: ${AI_GATEWAY_TOTAL_DEADLINE_CEILING_MS:-330000}");

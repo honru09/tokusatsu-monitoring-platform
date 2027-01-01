@@ -162,7 +162,12 @@ export const MEGASEEK_BACKGROUND_DEGRADE_RATIO = 0.8;
 export const MEGASEEK_BACKGROUND_STOP_RATIO = 0.95;
 export const MEGASEEK_MAX_OUTPUT_TOKENS = 16_384;
 export const MEGASEEK_MAX_CONTEXT_CHARS = 180_000;
-export const MEGASEEK_GATEWAY_QUEUE_BUDGET_MS = 90_000;
+// R41: provider TPM line fell to ~31k, pacing admits ~1.6 req/min, queue
+// wait p95 hit the old 90s budget cap and batches split before dispatch
+// (split15m 0.26, queueDeadlineTimeouts 6/28). 150s lets the pacing queue
+// drain without split waste; total ceiling 330s still bounds queue+exec.
+// Roll back via AI_GATEWAY_QUEUE_BUDGET_MS=90000.
+export const MEGASEEK_GATEWAY_QUEUE_BUDGET_MS = 150_000;
 export const MEGASEEK_GATEWAY_REALTIME_QUEUE_BUDGET_MS = 15_000;
 export const MEGASEEK_GATEWAY_EXECUTION_HEADROOM_MS = 15_000;
 export const MEGASEEK_GATEWAY_TOTAL_DEADLINE_CEILING_MS = 330_000;
