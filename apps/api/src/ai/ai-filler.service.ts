@@ -576,6 +576,8 @@ export type ConcurrencyCapBatchBoostDecision = {
     successRate: number | null;
     successRateSource: "window15m" | "today" | null;
     upstreamP95Ms: number | null;
+    pacingIntervalMs: number;
+    tier2RequestsGate: number;
   };
 };
 
@@ -639,8 +641,27 @@ export function evaluateConcurrencyCapBatchBoost(params: {
   attemptsToday: number;
   upstreamP95Ms: number | null;
   latencySamples15m: number;
+  pacingIntervalMs?: number;
 }): ConcurrencyCapBatchBoostDecision {
   const { cfg } = params;
+  // R44: tier2 conc3 req gate (40/15m) is structurally unreachable when
+  // TPM pacing binds (production 2027-01-01: interval ~26s caps dispatch
+  // at ~34/15m, req15 stuck 22-34, tier2 never fired despite sr=1,
+  // split 0.045, zero 429). Scale the gate to 65% of the pacing-admissible
+  // request count, floored at the cap2 tier2 gate (20), capped at 40.
+  // Roll back via AI_FILLER_DISPATCH_PACING_AWARE_GATE_ENABLED=false
+  // (caller then passes pacingIntervalMs=0, gate stays 40).
+  const pacingIntervalMs =
+    Number.isFinite(params.pacingIntervalMs) && (params.pacingIntervalMs ?? 0) > 0
+      ? Math.round(params.pacingIntervalMs!)
+      : 0;
+  const tier2RequestsGate =
+    pacingIntervalMs > 0
+      ? Math.min(
+          40,
+          Math.max(20, Math.floor(((15 * 60_000) / pacingIntervalMs) * 0.65)),
+        )
+      : 40;
   const safetyObserved = {
     quotaState: params.quotaState,
     cooldownActive: params.cooldownActive,
@@ -651,6 +672,8 @@ export function evaluateConcurrencyCapBatchBoost(params: {
       params.successRateSource ??
       (typeof params.successRate === "number" ? "today" : null),
     upstreamP95Ms: params.upstreamP95Ms,
+    pacingIntervalMs,
+    tier2RequestsGate,
   };
   const zeroBoosts = {
     backfillItemsDelta: 0,
@@ -703,7 +726,7 @@ export function evaluateConcurrencyCapBatchBoost(params: {
       return inactive("conc3_cap_present");
     if (params.requests15m < 20)
       return inactive("conc3_insufficient_requests");
-    if (params.requests15m < 40)
+    if (params.requests15m < tier2RequestsGate)
       conc3DegradedReason = "conc3_insufficient_requests";
     if (typeof params.splitRate15m !== "number")
       return inactive("conc3_split_rate");
@@ -5635,6 +5658,13 @@ export class AiFillerService implements OnModuleInit {
       attemptsToday,
       upstreamP95Ms: cycleTiming.longTailLatency15m.upstreamLlmMs.p95,
       latencySamples15m: cycleTiming.longTailLatency15m.upstreamLlmMs.count,
+      pacingIntervalMs: params.cfg.dispatchPacingAwareGateEnabled
+        ? this.liveAdmissionState(
+            params.quotaState,
+            params.nowMs,
+            params.effectiveBgConcurrency,
+          ).pacingIntervalMs
+        : 0,
     });
   }
 
