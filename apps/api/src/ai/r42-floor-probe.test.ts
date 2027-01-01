@@ -82,11 +82,12 @@ describe("R42 floor probe-up bypass", () => {
     // immediate re-snapshot: anchor refreshed, no second step
     expect(c.tpmPacingSnapshot(ref.now).budgetPerMin).toBe(31_500);
     // 31,500 = floor*1.05 boundary: one more step after another window,
-    // then budget 33,075 leaves the floor regime and line cap binds again
+    // then budget leaves the floor regime and line cap binds again.
+    // R43: clean is now 62m, so the step accelerates to +10% (34,650).
     ref.now += 31 * 60_000;
-    expect(c.tpmPacingSnapshot(ref.now).budgetPerMin).toBe(33_075);
+    expect(c.tpmPacingSnapshot(ref.now).budgetPerMin).toBe(34_650);
     ref.now += 31 * 60_000;
-    expect(c.tpmPacingSnapshot(ref.now).budgetPerMin).toBe(33_075);
+    expect(c.tpmPacingSnapshot(ref.now).budgetPerMin).toBe(34_650);
   });
 });
 
@@ -109,7 +110,8 @@ describe("R42 pacing-aware dispatch gate", () => {
     expect(d).toMatchObject({
       allowed: false,
       reason: "slot_queue_full",
-      maxInFlightAndQueued: 3,
+      // R43: pacing-bound in-flight cap ceil(45s/30s)=2
+      maxInFlightAndQueued: 2,
       pacingBound: true,
       pacingIntervalMs: 30_000,
       estimatedQueueWaitMs: 30_000,
