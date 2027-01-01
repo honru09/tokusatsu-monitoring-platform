@@ -172,7 +172,13 @@ export const MEGASEEK_MAX_CONTEXT_CHARS = 180_000;
 // 4/15m splitting batches pre-dispatch. 180s clears the pacing queue;
 // 180s queue + ~119s avg execution budget stays under the 330s ceiling.
 // Roll back via AI_GATEWAY_QUEUE_BUDGET_MS=150000.
-export const MEGASEEK_GATEWAY_QUEUE_BUDGET_MS = 180_000;
+// R45: budget recovering (41.8k->55.3k probe steps) but queue wait p95
+// 174s still sat on the 180s cap; queue-deadline splits (3/15m) counted
+// their items as failed, pinning window sr ~0.993 under the tier2 0.997
+// gate. 210s queue + ~116s avg execution budget fits the 330s ceiling
+// (queue is still clamped to ceiling-execution per batch).
+// Roll back via AI_GATEWAY_QUEUE_BUDGET_MS=180000.
+export const MEGASEEK_GATEWAY_QUEUE_BUDGET_MS = 210_000;
 export const MEGASEEK_GATEWAY_REALTIME_QUEUE_BUDGET_MS = 15_000;
 export const MEGASEEK_GATEWAY_EXECUTION_HEADROOM_MS = 15_000;
 export const MEGASEEK_GATEWAY_TOTAL_DEADLINE_CEILING_MS = 330_000;
