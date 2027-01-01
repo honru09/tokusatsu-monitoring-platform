@@ -378,12 +378,15 @@ export function readAiOpsSwitches(
     true,
   );
   // R49: conc3@0.92 tolerated ~69m then 429 (peakTPM 86,175 > 85k budget)
-  // and the cap-2 hold cost more than the +0.02 gate bought. Cap the
-  // step-up at base+0.05 (0.90) by default; restore 0.92 via
-  // AI_TPM_CONC3_FACTOR_STEP_UP_CAP_DELTA=0.07.
+  // and the cap-2 hold cost more than the +0.02 gate bought. R51:
+  // conc3@0.90 tolerated ~102m then 429 (peakTPM 83,156); the full
+  // 0.90 segment averaged ~78.1M/day plus a cap-2 hold at ~60.5M/day,
+  // worse than 0.85's 429-free 79.91M/day long window (R47). Cap the
+  // step-up at base+0.025 (0.875) by default; restore 0.90 via
+  // AI_TPM_CONC3_FACTOR_STEP_UP_CAP_DELTA=0.05.
   const tpmConc3FactorStepUpCapDelta = (() => {
     const raw = Number(env["AI_TPM_CONC3_FACTOR_STEP_UP_CAP_DELTA"]);
-    return Number.isFinite(raw) && raw >= 0 && raw <= 0.15 ? raw : 0.05;
+    return Number.isFinite(raw) && raw >= 0 && raw <= 0.15 ? raw : 0.025;
   })();
   const tpmRelearnAny429Enabled = parseBoolEnv(
     env,
