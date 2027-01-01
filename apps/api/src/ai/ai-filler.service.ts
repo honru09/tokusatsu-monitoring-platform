@@ -544,6 +544,13 @@ export type FillerConfig = {
   // with the severe sr line; split/p95/req gates unchanged. Env
   // AI_FILLER_CONC3_TIER2_SR_GATE_PERMILLE=997 rolls back.
   conc3Tier2SrGatePermille: number;
+  // R56 long-term first batch: once the deep backlog is cleared, idle quota
+  // rechecks items whose latest deep analysis is older than minAge. Default
+  // OFF; enable via AI_FILLER_DEEP_RECHECK_ENABLED=true after idle-quota
+  // measurement. Primary (never-analyzed) items always win: the fallback
+  // only runs when the primary query returns zero rows.
+  deepRecheckEnabled: boolean;
+  deepRecheckMinAgeMs: number;
   // Runtime flag stamped on effectiveCfg when batch compensation is active
   batchBoostActive?: boolean;
 };
@@ -2482,6 +2489,59 @@ export function fillerConfigFromEnv(
       900,
       999,
     ),
+    deepRecheckEnabled: envFlag(
+      env,
+      "AI_FILLER_DEEP_RECHECK_ENABLED",
+      false,
+    ),
+    deepRecheckMinAgeMs: envPositiveInt(
+      env,
+      "AI_FILLER_DEEP_RECHECK_MIN_AGE_MS",
+      7 * 24 * 60 * 60 * 1000,
+      24 * 60 * 60 * 1000,
+      90 * 24 * 60 * 60 * 1000,
+    ),
+  };
+}
+
+/**
+ * R56: stale deep-analysis recheck candidates. An item qualifies only when
+ * it has at least one deep classification older than the cutoff and none
+ * newer than it (latest analysis is stale), and no recent failure row.
+ * Public-items-only where is merged by the caller.
+ */
+export function deepRecheckClassificationWhere(
+  cutoff: Date,
+  failureClassifierType: string,
+  failureCooldownCutoff: Date,
+): Prisma.ItemWhereInput {
+  return {
+    AND: [
+      {
+        classifications: {
+          some: {
+            classifierType: FILLER_CLASSIFIER_TYPES.deep_analysis,
+            createdAt: { lt: cutoff },
+          },
+        },
+      },
+      {
+        classifications: {
+          none: {
+            classifierType: FILLER_CLASSIFIER_TYPES.deep_analysis,
+            createdAt: { gte: cutoff },
+          },
+        },
+      },
+    ],
+    NOT: {
+      classifications: {
+        some: {
+          classifierType: failureClassifierType,
+          createdAt: { gte: failureCooldownCutoff },
+        },
+      },
+    },
   };
 }
 
@@ -6508,6 +6568,10 @@ export class AiFillerService implements OnModuleInit {
         preSplitTargetMs: cfg.backfillPreSplitTargetMs,
         predictedOutputTokenTarget: cfg.backfillPredictedOutputTokenTarget,
       },
+      deepRecheck: {
+        enabled: cfg.deepRecheckEnabled,
+        minAgeMs: cfg.deepRecheckMinAgeMs,
+      },
       warmup,
       sustainedGuard,
       dispatchGate,
@@ -7814,6 +7878,35 @@ export class AiFillerService implements OnModuleInit {
       );
       if (extra.length > 0) {
         items = extra;
+      }
+    }
+
+    // R56: deep backlog cleared -> idle quota rechecks stale analyses.
+    // Only when no never-analyzed item exists and the env switch is on;
+    // oldest listings first. New classification rows append, so the
+    // done/remaining accounting (some) is unchanged.
+    if (
+      mode === "deep_analysis" &&
+      primaryItems.length === 0 &&
+      cfg.deepRecheckEnabled
+    ) {
+      const recheckCutoff = new Date(now.getTime() - cfg.deepRecheckMinAgeMs);
+      const recheckItems = (await this.prisma.item.findMany({
+        where: {
+          ...publicFillerItemWhere(),
+          ...excludeInFlight,
+          ...deepRecheckClassificationWhere(
+            recheckCutoff,
+            failureClassifierType,
+            cooldownCutoff,
+          ),
+        },
+        select: itemSelect,
+        orderBy: [{ detectedAt: "asc" }, { id: "asc" }],
+        take: takeLimit,
+      })) as PublicFillerItemRow[];
+      if (recheckItems.length > 0) {
+        items = recheckItems;
       }
     }
 

@@ -206,6 +206,8 @@ describe("AI configuration drift", () => {
     expect(envExample.get("AI_FILLER_CONC_CAP_DEEP_BOOST_ITEMS")).toBe("3");
     expect(envExample.get("AI_FILLER_CONC_CAP_DUP_BOOST_GROUPS")).toBe("4");
     expect(envExample.get("AI_FILLER_CONC_CAP_DESC_MAX_CHARS")).toBe("1350");
+    expect(envExample.get("AI_FILLER_DEEP_RECHECK_ENABLED")).toBe("false");
+    expect(envExample.get("AI_FILLER_DEEP_RECHECK_MIN_AGE_MS")).toBe("604800000");
     expect(envExample.get("AI_ADMISSION_CLEAN_WINDOW_MS")).toBe("30000");
     expect(envExample.get("AI_ADMISSION_CLEAN_SUCCESSES_PER_STEP")).toBe("2");
     expect(envExample.get("AI_GATEWAY_CLIENT_TIMEOUT_MS")).toBe("360000");
@@ -324,6 +326,8 @@ describe("AI configuration drift", () => {
     expect(compose).toContain("AI_FILLER_CONC_CAP_DEEP_BOOST_ITEMS: ${AI_FILLER_CONC_CAP_DEEP_BOOST_ITEMS:-3}");
     expect(compose).toContain("AI_FILLER_CONC_CAP_DUP_BOOST_GROUPS: ${AI_FILLER_CONC_CAP_DUP_BOOST_GROUPS:-4}");
     expect(compose).toContain("AI_FILLER_CONC_CAP_DESC_MAX_CHARS: ${AI_FILLER_CONC_CAP_DESC_MAX_CHARS:-1350}");
+    expect(compose).toContain("AI_FILLER_DEEP_RECHECK_ENABLED: ${AI_FILLER_DEEP_RECHECK_ENABLED:-false}");
+    expect(compose).toContain("AI_FILLER_DEEP_RECHECK_MIN_AGE_MS: ${AI_FILLER_DEEP_RECHECK_MIN_AGE_MS:-604800000}");
     expect(compose).toContain("AI_ADMISSION_CLEAN_WINDOW_MS: ${AI_ADMISSION_CLEAN_WINDOW_MS:-30000}");
     expect(compose).toContain("AI_ADMISSION_CLEAN_SUCCESSES_PER_STEP: ${AI_ADMISSION_CLEAN_SUCCESSES_PER_STEP:-2}");
     expect(compose).toContain("AI_GATEWAY_CLIENT_TIMEOUT_MS: ${AI_GATEWAY_CLIENT_TIMEOUT_MS:-360000}");
