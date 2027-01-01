@@ -31,7 +31,7 @@ describe("R49 burst-429 credit preservation + conc3 cap 0.90", () => {
     const c = make(ref);
     await c.recordRateLimitBackoff({ cooldownUntilMs: ref.now + 120_000 });
     ref.now += 8 * 60 * 60_000;
-    expect(c.effectiveTpmEstimateSafetyFactor(ref.now)).toBe(1.15);
+    expect(c.effectiveTpmEstimateSafetyFactor(ref.now)).toBe(1.1); // R53 floor step
     expect(c.effectiveTpmConc3BudgetFactor(ref.now)).toBe(0.875);
     // Production 2027-01-01 07:38 UTC: two conc3 429s 3.7s apart.
     await c.recordRateLimitBackoff({ cooldownUntilMs: ref.now + 300_000 });

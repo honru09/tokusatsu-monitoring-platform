@@ -23,7 +23,7 @@ describe("R29 partial snapback + conc3 tier2 split gate", () => {
     const c = make(ref);
     await c.recordRateLimitBackoff({ cooldownUntilMs: ref.now + 120_000 });
     ref.now += 8 * 60 * 60_000;
-    expect(c.effectiveTpmEstimateSafetyFactor(ref.now)).toBe(1.15);
+    expect(c.effectiveTpmEstimateSafetyFactor(ref.now)).toBe(1.1); // R53 floor step
     await c.recordRateLimitBackoff({ cooldownUntilMs: ref.now + 120_000 });
     expect(c.effectiveTpmEstimateSafetyFactor(ref.now)).toBe(1.2);
     expect(c.tpmPacingSnapshot(ref.now).tpmSafetySnapbackCreditMs).toBe(3_600_000);

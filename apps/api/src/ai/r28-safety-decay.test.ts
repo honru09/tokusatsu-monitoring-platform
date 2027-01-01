@@ -31,10 +31,11 @@ describe("R28 TPM estimate safety factor clean-window decay", () => {
     ref.now += 60 * 60_000;
     expect(c.effectiveTpmEstimateSafetyFactor(ref.now)).toBe(1.15);
     ref.now += 6 * 60 * 60_000;
-    expect(c.effectiveTpmEstimateSafetyFactor(ref.now)).toBe(1.15);
+    // R53: >=180 clean minutes steps the floor to 1.10.
+    expect(c.effectiveTpmEstimateSafetyFactor(ref.now)).toBe(1.1);
     const snap = c.tpmPacingSnapshot(ref.now);
     expect(snap.tpmEstimateSafetyFactor).toBe(1.3);
-    expect(snap.tpmEstimateSafetyFactorEffective).toBe(1.15);
+    expect(snap.tpmEstimateSafetyFactorEffective).toBe(1.1);
     expect(snap.tpmEstimateSafetyCleanMs).toBeGreaterThan(0);
     await c.recordRateLimitBackoff({ cooldownUntilMs: ref.now + 120_000 });
     // R29: >=2h clean before this 429 earns 60m credit -> partial snapback.
@@ -59,6 +60,6 @@ describe("R28 TPM estimate safety factor clean-window decay", () => {
       estimatedTokens: 20_000,
     });
     expect(r.granted).toBe(true);
-    expect(c.tpmPacingSnapshot(ref.now).rollingTpm60s).toBe(23_000);
+    expect(c.tpmPacingSnapshot(ref.now).rollingTpm60s).toBe(22_000); // R53 floor 1.10 at 3h clean
   });
 });
