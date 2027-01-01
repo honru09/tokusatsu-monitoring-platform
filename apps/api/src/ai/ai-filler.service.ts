@@ -502,6 +502,8 @@ export type FillerConfig = {
   dispatchGateEnabled: boolean;
   dispatchQueueBuffer: number;
   dispatchMaxEstQueueWaitMs: number;
+  // R42 pacing-aware dispatch gate
+  dispatchPacingAwareGateEnabled: boolean;
   backfillTailGovernorEnabled: boolean;
   backfillPreSplitTargetMs: number;
   backfillPredictedOutputTokenTarget: number;
@@ -1141,6 +1143,9 @@ export type FillerDispatchGateDecision = {
   externalActive: number;
   estimatedQueueWaitMs: number;
   maxEstQueueWaitMs: number;
+  // R42 pacing-aware gate observability
+  pacingIntervalMs: number;
+  pacingBound: boolean;
 };
 
 /**
@@ -1159,9 +1164,29 @@ export function evaluateFillerDispatchGate(params: {
   queueBuffer: number;
   avgServiceMs: number;
   maxEstQueueWaitMs: number;
+  // R42: TPM pacing smooth-spacing interval; when it exceeds the
+  // per-slot service interval, pacing — not concurrency — is the binding
+  // constraint and queued batches wait spacing x position in the gateway.
+  pacingIntervalMs?: number;
 }): FillerDispatchGateDecision {
   const liveEffectiveBg = Math.max(1, Math.floor(params.liveEffectiveBg));
-  const queueBuffer = Math.max(0, Math.min(4, Math.floor(params.queueBuffer)));
+  const pacingIntervalMs =
+    Number.isFinite(params.pacingIntervalMs) && (params.pacingIntervalMs ?? 0) > 0
+      ? Math.round(params.pacingIntervalMs!)
+      : 0;
+  const avgServiceForPacing =
+    Number.isFinite(params.avgServiceMs) && params.avgServiceMs > 0
+      ? params.avgServiceMs
+      : 50_000;
+  const pacingBound = pacingIntervalMs > avgServiceForPacing / liveEffectiveBg;
+  // R42: production 2027-01-01 budget floor 30k -> spacing ~30s vs
+  // service/effBg ~15-19s; gate kept effBg+1 batches queued in the
+  // gateway, p95 queue wait 149s, queue timeouts 9/33, split15 0.19.
+  // When pacing-bound the ready-batch buffer only burns queue deadline:
+  // drop it to 0 (defer at filler level instead of splitting in gateway).
+  const queueBuffer = pacingBound
+    ? 0
+    : Math.max(0, Math.min(4, Math.floor(params.queueBuffer)));
   const activeDispatchCount = Math.max(0, Math.floor(params.activeDispatchCount));
   const externalActive = Math.max(0, Math.floor(params.externalActive));
   const currentInFlight = activeDispatchCount + externalActive;
@@ -1177,9 +1202,8 @@ export function evaluateFillerDispatchGate(params: {
     currentInFlight < liveEffectiveBg && currentQueued === 0
       ? 0
       : Math.round(
-          (Math.max(1, currentInFlight - liveEffectiveBg + currentQueued + 1) *
-            avgServiceMs) /
-            liveEffectiveBg,
+          Math.max(1, currentInFlight - liveEffectiveBg + currentQueued + 1) *
+            Math.max(avgServiceMs / liveEffectiveBg, pacingIntervalMs),
         );
 
   if (!params.enabled) {
@@ -1193,6 +1217,8 @@ export function evaluateFillerDispatchGate(params: {
       externalActive,
       estimatedQueueWaitMs,
       maxEstQueueWaitMs,
+      pacingIntervalMs,
+      pacingBound,
     };
   }
   if (params.cooldownActive) {
@@ -1206,6 +1232,8 @@ export function evaluateFillerDispatchGate(params: {
       externalActive,
       estimatedQueueWaitMs,
       maxEstQueueWaitMs,
+      pacingIntervalMs,
+      pacingBound,
     };
   }
   if (currentInFlight + currentQueued >= maxInFlightAndQueued) {
@@ -1219,6 +1247,8 @@ export function evaluateFillerDispatchGate(params: {
       externalActive,
       estimatedQueueWaitMs,
       maxEstQueueWaitMs,
+      pacingIntervalMs,
+      pacingBound,
     };
   }
   if (estimatedQueueWaitMs > maxEstQueueWaitMs) {
@@ -1232,6 +1262,8 @@ export function evaluateFillerDispatchGate(params: {
       externalActive,
       estimatedQueueWaitMs,
       maxEstQueueWaitMs,
+      pacingIntervalMs,
+      pacingBound,
     };
   }
   return {
@@ -1244,6 +1276,8 @@ export function evaluateFillerDispatchGate(params: {
     externalActive,
     estimatedQueueWaitMs,
     maxEstQueueWaitMs,
+    pacingIntervalMs,
+    pacingBound,
   };
 }
 
@@ -2244,6 +2278,11 @@ export function fillerConfigFromEnv(
       DEFAULT_FILLER_DISPATCH_MAX_EST_QUEUE_WAIT_MS,
       10_000,
       150_000,
+    ),
+    dispatchPacingAwareGateEnabled: envFlag(
+      env,
+      "AI_FILLER_DISPATCH_PACING_AWARE_GATE_ENABLED",
+      true,
     ),
     backfillTailGovernorEnabled: envFlag(
       env,
@@ -3849,11 +3888,13 @@ export class AiFillerService implements OnModuleInit {
     externalActive: number;
     cooldownActive: boolean;
     avgServiceMs: number;
+    pacingIntervalMs: number;
   } {
     let liveEffectiveBg = Math.max(1, Math.floor(fallbackBgConcurrency));
     let gatewayActive = this.activeDispatchCount;
     let cooldownActive = false;
     let avgServiceMs = 0;
+    let pacingIntervalMs = 0;
 
     const admission = this.gateway.globalAdmission;
     if (admission && typeof admission.effectiveLimits === "function") {
@@ -3875,6 +3916,20 @@ export class AiFillerService implements OnModuleInit {
         const svcSec = diag?.slotUtilization15m?.avgServiceSeconds;
         if (typeof svcSec === "number" && Number.isFinite(svcSec) && svcSec > 0) {
           avgServiceMs = Math.round(svcSec * 1_000);
+        }
+        // R42: mirror admission smooth spacing for a typical batch
+        // (13,500 inflated-estimate tokens, conc3 budget factor) so the
+        // dispatch gate can tell pacing-bound from concurrency-bound.
+        const tp = diag?.tpmPacing;
+        if (tp?.enabled && tp.budgetPerMin > 0) {
+          const factor =
+            liveEffectiveBg >= 3 && tp.tpmConc3BudgetFactor > 0
+              ? tp.tpmConc3BudgetFactor
+              : 1;
+          pacingIntervalMs = Math.min(
+            30_000,
+            Math.round((13_500 / (tp.budgetPerMin * factor)) * 60_000),
+          );
         }
       }
     }
@@ -3901,6 +3956,7 @@ export class AiFillerService implements OnModuleInit {
       externalActive,
       cooldownActive,
       avgServiceMs,
+      pacingIntervalMs,
     };
   }
 
@@ -3921,6 +3977,9 @@ export class AiFillerService implements OnModuleInit {
       queueBuffer: cfg.dispatchQueueBuffer,
       avgServiceMs: live.avgServiceMs,
       maxEstQueueWaitMs: cfg.dispatchMaxEstQueueWaitMs,
+      pacingIntervalMs: cfg.dispatchPacingAwareGateEnabled
+        ? live.pacingIntervalMs
+        : 0,
     });
   }
 
