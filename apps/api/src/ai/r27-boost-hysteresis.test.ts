@@ -33,7 +33,7 @@ describe("R27 conc3 boost hysteresis", () => {
   });
   it("degrades on mild sr/p95/requests breaches", () => {
     for (const patch of [
-      { successRate: 0.995 },
+      // R46: sr gate 997->990 permille, sr 0.995 now reaches tier2
       { upstreamP95Ms: 95_000 }, // R33 gate 90s
       { requests15m: 30 },
     ]) {
