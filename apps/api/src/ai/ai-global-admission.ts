@@ -173,6 +173,8 @@ export type TpmPacingSnapshot = {
   tpmProbeUpLineCapPerMin: number | null;
   // R40 learned-budget floor observability
   tpmLearnedBudgetFloorPerMin: number;
+  // R42: floor-regime probe-up steps that bypassed a line cap below budget
+  tpmProbeUpFloorBypassCount: number;
 };
 
 export type RateLimit429BurstSnapshot = {
@@ -772,6 +774,7 @@ export class GlobalAiAdmissionController {
   private tpmLine429AtMs = 0;
   private tpmLineHoldMs = 180 * 60_000;
   private tpmLearnedBudgetFloorPerMin = 30_000;
+  private tpmProbeUpFloorBypassCount = 0;
   private learnedTpmAdjustCount = 0;
   private learnedTpmLastAdjustAtMs = 0;
   private learnedTpmTriggeredAtRestored = false;
@@ -1678,8 +1681,25 @@ export class GlobalAiAdmissionController {
     // R24: never probe past the TPM level at which upstream last 429'd (98%)
     // while that observation is fresh; stops the probe-up -> 429 sawtooth.
     const lineCap = this.probeUpLineCap(nowMs);
-    if (lineCap !== null) next = Math.min(next, lineCap);
+    // R42: floor-regime deadlock. Production 2027-01-01: budget pinned at
+    // the 30k floor, observed line 29,158, lineCap 28,574 < budget, so
+    // probe-up was a permanent no-op for the whole 180m line hold even
+    // after clean windows — no recovery path if the provider healed. The
+    // gate's effective settled cap at the floor (budget x conc3 0.85 /
+    // safety 1.3 ≈ 19.6k) sits far below the observed line, so a single
+    // +5% step after a full clean window is a bounded recovery test; a
+    // fresh near-line 429 re-learns straight back to the floor. Only in
+    // the floor regime (budget within one step of the floor) and only
+    // when the line cap is already below budget. Rollback:
+    // AI_TPM_RELEARN_ANY_429_ENABLED=false (also drops the line cap).
+    const floorBypass =
+      lineCap !== null &&
+      lineCap < this.learnedTpmBudgetPerMin &&
+      this.learnedTpmBudgetPerMin <=
+        this.tpmLearnedBudgetFloorPerMin * 1.05;
+    if (lineCap !== null && !floorBypass) next = Math.min(next, lineCap);
     if (next <= this.learnedTpmBudgetPerMin) return;
+    if (floorBypass) this.tpmProbeUpFloorBypassCount += 1;
     this.learnedTpmBudgetPerMin = next;
     this.learnedTpmAdjustCount += 1;
     this.learnedTpmLastAdjustAtMs = nowMs;
@@ -1841,6 +1861,7 @@ export class GlobalAiAdmissionController {
         this.tpmLine429AtMs > 0 ? new Date(this.tpmLine429AtMs).toISOString() : null,
       tpmProbeUpLineCapPerMin: this.probeUpLineCap(nowMs),
       tpmLearnedBudgetFloorPerMin: this.tpmLearnedBudgetFloorPerMin,
+      tpmProbeUpFloorBypassCount: this.tpmProbeUpFloorBypassCount,
       tpmBudgetProbeState:
         this.learnedTpmBudgetPerMin === null
           ? "inactive"

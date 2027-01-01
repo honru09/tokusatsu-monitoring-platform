@@ -166,6 +166,7 @@ describe("AI configuration drift", () => {
     expect(envExample.get("AI_FILLER_DISPATCH_GATE_ENABLED")).toBe("true");
     expect(envExample.get("AI_FILLER_DISPATCH_QUEUE_BUFFER")).toBe("1");
     expect(envExample.get("AI_FILLER_DISPATCH_MAX_EST_QUEUE_WAIT_MS")).toBe("60000");
+    expect(envExample.get("AI_FILLER_DISPATCH_PACING_AWARE_GATE_ENABLED")).toBe("true");
     expect(envExample.get("AI_FILLER_STARTUP_WARMUP_PREFETCH_ENABLED")).toBe("true");
     expect(envExample.get("AI_FILLER_DEFER_ALIGN_ENABLED")).toBe("true");
     expect(envExample.get("AI_FILLER_DEFER_ALIGN_WAIT_MS")).toBe("5000");
@@ -284,6 +285,7 @@ describe("AI configuration drift", () => {
     expect(compose).toContain("AI_FILLER_DISPATCH_GATE_ENABLED: ${AI_FILLER_DISPATCH_GATE_ENABLED:-true}");
     expect(compose).toContain("AI_FILLER_DISPATCH_QUEUE_BUFFER: ${AI_FILLER_DISPATCH_QUEUE_BUFFER:-1}");
     expect(compose).toContain("AI_FILLER_DISPATCH_MAX_EST_QUEUE_WAIT_MS: ${AI_FILLER_DISPATCH_MAX_EST_QUEUE_WAIT_MS:-60000}");
+    expect(compose).toContain("AI_FILLER_DISPATCH_PACING_AWARE_GATE_ENABLED: ${AI_FILLER_DISPATCH_PACING_AWARE_GATE_ENABLED:-true}");
     expect(compose).toContain("AI_FILLER_STARTUP_WARMUP_PREFETCH_ENABLED: ${AI_FILLER_STARTUP_WARMUP_PREFETCH_ENABLED:-true}");
     expect(compose).toContain("AI_FILLER_DEFER_ALIGN_ENABLED: ${AI_FILLER_DEFER_ALIGN_ENABLED:-true}");
     expect(compose).toContain("AI_FILLER_DEFER_ALIGN_WAIT_MS: ${AI_FILLER_DEFER_ALIGN_WAIT_MS:-5000}");
