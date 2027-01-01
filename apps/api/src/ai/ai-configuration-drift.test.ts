@@ -208,6 +208,12 @@ describe("AI configuration drift", () => {
     expect(envExample.get("AI_FILLER_CONC_CAP_DESC_MAX_CHARS")).toBe("1350");
     expect(envExample.get("AI_FILLER_DEEP_RECHECK_ENABLED")).toBe("false");
     expect(envExample.get("AI_FILLER_DEEP_RECHECK_MIN_AGE_MS")).toBe("604800000");
+    expect(envExample.get("AI_FILLER_POISON_TAIL_ENABLED")).toBe("true");
+    expect(envExample.get("AI_FILLER_POISON_TAIL_TIER1_COOLDOWN_MS")).toBe("86400000");
+    expect(envExample.get("AI_FILLER_POISON_TAIL_TIER2_COOLDOWN_MS")).toBe("604800000");
+    expect(envExample.get("AI_FILLER_POISON_RETRY_LOAD_SHED_ENABLED")).toBe("true");
+    expect(envExample.get("AI_FILLER_POISON_RETRY_BATCH_MAX")).toBe("1");
+    expect(envExample.get("AI_FILLER_POISON_RETRY_DESC_MAX_CHARS")).toBe("400");
     expect(envExample.get("AI_ADMISSION_CLEAN_WINDOW_MS")).toBe("30000");
     expect(envExample.get("AI_ADMISSION_CLEAN_SUCCESSES_PER_STEP")).toBe("2");
     expect(envExample.get("AI_GATEWAY_CLIENT_TIMEOUT_MS")).toBe("360000");
@@ -328,6 +334,12 @@ describe("AI configuration drift", () => {
     expect(compose).toContain("AI_FILLER_CONC_CAP_DESC_MAX_CHARS: ${AI_FILLER_CONC_CAP_DESC_MAX_CHARS:-1350}");
     expect(compose).toContain("AI_FILLER_DEEP_RECHECK_ENABLED: ${AI_FILLER_DEEP_RECHECK_ENABLED:-false}");
     expect(compose).toContain("AI_FILLER_DEEP_RECHECK_MIN_AGE_MS: ${AI_FILLER_DEEP_RECHECK_MIN_AGE_MS:-604800000}");
+    expect(compose).toContain("AI_FILLER_POISON_TAIL_ENABLED: ${AI_FILLER_POISON_TAIL_ENABLED:-true}");
+    expect(compose).toContain("AI_FILLER_POISON_TAIL_TIER1_COOLDOWN_MS: ${AI_FILLER_POISON_TAIL_TIER1_COOLDOWN_MS:-86400000}");
+    expect(compose).toContain("AI_FILLER_POISON_TAIL_TIER2_COOLDOWN_MS: ${AI_FILLER_POISON_TAIL_TIER2_COOLDOWN_MS:-604800000}");
+    expect(compose).toContain("AI_FILLER_POISON_RETRY_LOAD_SHED_ENABLED: ${AI_FILLER_POISON_RETRY_LOAD_SHED_ENABLED:-true}");
+    expect(compose).toContain("AI_FILLER_POISON_RETRY_BATCH_MAX: ${AI_FILLER_POISON_RETRY_BATCH_MAX:-1}");
+    expect(compose).toContain("AI_FILLER_POISON_RETRY_DESC_MAX_CHARS: ${AI_FILLER_POISON_RETRY_DESC_MAX_CHARS:-400}");
     expect(compose).toContain("AI_ADMISSION_CLEAN_WINDOW_MS: ${AI_ADMISSION_CLEAN_WINDOW_MS:-30000}");
     expect(compose).toContain("AI_ADMISSION_CLEAN_SUCCESSES_PER_STEP: ${AI_ADMISSION_CLEAN_SUCCESSES_PER_STEP:-2}");
     expect(compose).toContain("AI_GATEWAY_CLIENT_TIMEOUT_MS: ${AI_GATEWAY_CLIENT_TIMEOUT_MS:-360000}");
