@@ -151,6 +151,14 @@ export const FILLER_FAILURE_CLASSIFIER_TYPES = {
 } as const;
 
 export const DEFAULT_FILLER_FAILURE_COOLDOWN_MS = 6 * 60 * 60_000;
+export const DEFAULT_FILLER_POISON_TAIL_ESCALATE_THRESHOLD = 3;
+export const DEFAULT_FILLER_POISON_TAIL_PARK_THRESHOLD = 4;
+export const DEFAULT_FILLER_POISON_TAIL_TIER1_COOLDOWN_MS = 24 * 60 * 60_000;
+export const DEFAULT_FILLER_POISON_TAIL_TIER2_COOLDOWN_MS =
+  7 * 24 * 60 * 60_000;
+export const DEFAULT_FILLER_POISON_RETRY_BATCH_MAX = 1;
+export const DEFAULT_FILLER_POISON_RETRY_DESC_MAX_CHARS = 400;
+export const POISON_TAIL_STATUS_SAMPLE_LIMIT = 200;
 export const DEFAULT_FILLER_CYCLE_TIME_BUDGET_MS = 180_000;
 export const DEFAULT_FILLER_MARKET_RETRY_COOLDOWN_MS = 15 * 60_000;
 export const DEFAULT_FILLER_PREFETCH_TTL_MS = 180_000;
@@ -551,6 +559,16 @@ export type FillerConfig = {
   // only runs when the primary query returns zero rows.
   deepRecheckEnabled: boolean;
   deepRecheckMinAgeMs: number;
+  // R57 poison-tail governance: escalate failure cooldown on repeated
+  // ItemClassification failure rows (>=3 -> 24h tier1, >=4 -> 7d tier2 park)
+  // and shed retry load (leaf-first small batch + shorter description cap) for
+  // items with prior failures. Both are independently env-rollbackable.
+  poisonTailEnabled: boolean;
+  poisonTailTier1CooldownMs: number;
+  poisonTailTier2CooldownMs: number;
+  poisonRetryLoadShedEnabled: boolean;
+  poisonRetryBatchMax: number;
+  poisonRetryDescMaxChars: number;
   // Runtime flag stamped on effectiveCfg when batch compensation is active
   batchBoostActive?: boolean;
 };
@@ -2501,7 +2519,221 @@ export function fillerConfigFromEnv(
       24 * 60 * 60 * 1000,
       90 * 24 * 60 * 60 * 1000,
     ),
+    ...(() => {
+      const baseFailureCooldownMs = envPositiveInt(
+        env,
+        "AI_FILLER_FAILURE_COOLDOWN_MS",
+        DEFAULT_FILLER_FAILURE_COOLDOWN_MS,
+        60_000,
+        48 * 60 * 60_000,
+      );
+      const tier1Ms = envPositiveInt(
+        env,
+        "AI_FILLER_POISON_TAIL_TIER1_COOLDOWN_MS",
+        DEFAULT_FILLER_POISON_TAIL_TIER1_COOLDOWN_MS,
+        baseFailureCooldownMs,
+        30 * 24 * 60 * 60_000,
+      );
+      const tier2Ms = envPositiveInt(
+        env,
+        "AI_FILLER_POISON_TAIL_TIER2_COOLDOWN_MS",
+        DEFAULT_FILLER_POISON_TAIL_TIER2_COOLDOWN_MS,
+        tier1Ms,
+        30 * 24 * 60 * 60_000,
+      );
+      return {
+        poisonTailEnabled: envFlag(env, "AI_FILLER_POISON_TAIL_ENABLED", true),
+        poisonTailTier1CooldownMs: tier1Ms,
+        poisonTailTier2CooldownMs: tier2Ms,
+        poisonRetryLoadShedEnabled: envFlag(
+          env,
+          "AI_FILLER_POISON_RETRY_LOAD_SHED_ENABLED",
+          true,
+        ),
+        poisonRetryBatchMax: envPositiveInt(
+          env,
+          "AI_FILLER_POISON_RETRY_BATCH_MAX",
+          DEFAULT_FILLER_POISON_RETRY_BATCH_MAX,
+          1,
+          4,
+        ),
+        poisonRetryDescMaxChars: envPositiveInt(
+          env,
+          "AI_FILLER_POISON_RETRY_DESC_MAX_CHARS",
+          DEFAULT_FILLER_POISON_RETRY_DESC_MAX_CHARS,
+          150,
+          900,
+        ),
+      };
+    })(),
   };
+}
+
+export type PoisonTailCooldownConfig = Pick<
+  FillerConfig,
+  | "failureCooldownMs"
+  | "poisonTailEnabled"
+  | "poisonTailTier1CooldownMs"
+  | "poisonTailTier2CooldownMs"
+>;
+
+export type PoisonTailCooldownPlan = {
+  failureCount: number;
+  cooldownTier: 0 | 1 | 2;
+  cooldownMs: number;
+  nextRetryAt: string;
+};
+
+/**
+ * Reads the persisted cooldownTier (0 | 1 | 2) from an ItemClassification
+ * failure marker's JSON `result`. Legacy markers without metadata default to 0.
+ */
+export function readMarkerCooldownTier(result: unknown): 0 | 1 | 2 {
+  if (!result || typeof result !== "object" || Array.isArray(result)) return 0;
+  const raw = (result as { cooldownTier?: unknown }).cooldownTier;
+  if (raw === 2) return 2;
+  if (raw === 1) return 1;
+  return 0;
+}
+
+/**
+ * R57: stepped cooldown ladder keyed off cumulative ItemClassification failure
+ * rows for (itemId, failureClassifierType):
+ * - 1..2 failures (or poisonTailEnabled=false): base cooldown (6h, tier 0)
+ * - 3 failures: tier1 cooldown (24h, tier 1)
+ * - >=4 failures: tier2 cooldown (7d, tier 2 / parked)
+ */
+export function computePoisonTailCooldown(
+  failureCount: number,
+  now: Date,
+  cfg: PoisonTailCooldownConfig,
+): PoisonTailCooldownPlan {
+  const safeCount = Math.max(1, Math.floor(failureCount));
+  let cooldownTier: 0 | 1 | 2 = 0;
+  let cooldownMs = cfg.failureCooldownMs;
+  if (cfg.poisonTailEnabled) {
+    const tier1Ms = Math.max(
+      cfg.failureCooldownMs,
+      cfg.poisonTailTier1CooldownMs,
+    );
+    const tier2Ms = Math.max(tier1Ms, cfg.poisonTailTier2CooldownMs);
+    if (safeCount >= DEFAULT_FILLER_POISON_TAIL_PARK_THRESHOLD) {
+      cooldownTier = 2;
+      cooldownMs = tier2Ms;
+    } else if (safeCount >= DEFAULT_FILLER_POISON_TAIL_ESCALATE_THRESHOLD) {
+      cooldownTier = 1;
+      cooldownMs = tier1Ms;
+    }
+  }
+  return {
+    failureCount: safeCount,
+    cooldownTier,
+    cooldownMs,
+    nextRetryAt: new Date(now.getTime() + cooldownMs).toISOString(),
+  };
+}
+
+/**
+ * R57: candidate-query cooldown exclusion filter. Keeps the legacy base-window
+ * `NOT.classifications.some` clause intact (covering legacy markers without
+ * metadata and instant env rollback when poisonTailEnabled=false), and appends
+ * indexed tiered cutoffs on `(itemId, createdAt)` + exact JSONB `cooldownTier`
+ * equality (`1` -> 24h, `2` -> 7d) when poisonTailEnabled=true.
+ */
+export function fillerFailureCooldownExclusionWhere(
+  failureClassifierType: string,
+  now: Date,
+  cfg: PoisonTailCooldownConfig,
+): {
+  NOT: Prisma.ItemWhereInput;
+  AND?: Prisma.ItemWhereInput[];
+} {
+  const baseCutoff = new Date(now.getTime() - cfg.failureCooldownMs);
+  const baseNot: Prisma.ItemWhereInput = {
+    classifications: {
+      some: {
+        classifierType: failureClassifierType,
+        createdAt: { gte: baseCutoff },
+      },
+    },
+  };
+  if (!cfg.poisonTailEnabled) {
+    return { NOT: baseNot };
+  }
+  const tier1Ms = Math.max(
+    cfg.failureCooldownMs,
+    cfg.poisonTailTier1CooldownMs,
+  );
+  const tier2Ms = Math.max(tier1Ms, cfg.poisonTailTier2CooldownMs);
+  const tier1Cutoff = new Date(now.getTime() - tier1Ms);
+  const tier2Cutoff = new Date(now.getTime() - tier2Ms);
+  return {
+    NOT: baseNot,
+    AND: [
+      {
+        NOT: {
+          classifications: {
+            some: {
+              classifierType: failureClassifierType,
+              createdAt: { gte: tier1Cutoff },
+              result: { path: ["cooldownTier"], equals: 1 },
+            },
+          },
+        },
+      },
+      {
+        NOT: {
+          classifications: {
+            some: {
+              classifierType: failureClassifierType,
+              createdAt: { gte: tier2Cutoff },
+              result: { path: ["cooldownTier"], equals: 2 },
+            },
+          },
+        },
+      },
+    ],
+  };
+}
+
+/**
+ * Classifies a single uncompleted item's current cooldown state against the
+ * exact same predicates used by `fillerFailureCooldownExclusionWhere`:
+ * - "parked": suppressed by an active tier-2 (7d) marker (subset of cooling)
+ * - "cooling": suppressed by an active tier-0 (6h) or tier-1 (24h) marker
+ * - "actionable": eligible for candidate selection now
+ */
+export function classifyPoisonTailItemState(
+  markers: ReadonlyArray<{ createdAt: Date; result?: unknown }>,
+  now: Date,
+  cfg: PoisonTailCooldownConfig,
+): "actionable" | "cooling" | "parked" {
+  const nowMs = now.getTime();
+  const baseCutoffMs = nowMs - cfg.failureCooldownMs;
+  const tier1Ms = Math.max(
+    cfg.failureCooldownMs,
+    cfg.poisonTailTier1CooldownMs,
+  );
+  const tier2Ms = Math.max(tier1Ms, cfg.poisonTailTier2CooldownMs);
+  const tier1CutoffMs = nowMs - tier1Ms;
+  const tier2CutoffMs = nowMs - tier2Ms;
+
+  let isCooling = false;
+  for (const marker of markers) {
+    const createdMs = marker.createdAt.getTime();
+    const tier = readMarkerCooldownTier(marker.result);
+    if (cfg.poisonTailEnabled && tier === 2 && createdMs >= tier2CutoffMs) {
+      return "parked";
+    }
+    if (cfg.poisonTailEnabled && tier === 1 && createdMs >= tier1CutoffMs) {
+      isCooling = true;
+      continue;
+    }
+    if (createdMs >= baseCutoffMs) {
+      isCooling = true;
+    }
+  }
+  return isCooling ? "cooling" : "actionable";
 }
 
 /**
@@ -2514,7 +2746,24 @@ export function deepRecheckClassificationWhere(
   cutoff: Date,
   failureClassifierType: string,
   failureCooldownCutoff: Date,
+  poisonTail?: { now: Date; cfg: PoisonTailCooldownConfig },
 ): Prisma.ItemWhereInput {
+  const cooldownExclusion = poisonTail
+    ? fillerFailureCooldownExclusionWhere(
+        failureClassifierType,
+        poisonTail.now,
+        poisonTail.cfg,
+      )
+    : {
+        NOT: {
+          classifications: {
+            some: {
+              classifierType: failureClassifierType,
+              createdAt: { gte: failureCooldownCutoff },
+            },
+          },
+        },
+      };
   return {
     AND: [
       {
@@ -2533,15 +2782,9 @@ export function deepRecheckClassificationWhere(
           },
         },
       },
+      ...(cooldownExclusion.AND ?? []),
     ],
-    NOT: {
-      classifications: {
-        some: {
-          classifierType: failureClassifierType,
-          createdAt: { gte: failureCooldownCutoff },
-        },
-      },
-    },
+    NOT: cooldownExclusion.NOT,
   };
 }
 
@@ -3701,6 +3944,8 @@ type EnrichmentPromptPayloadEntry = {
   structured: ReturnType<typeof extractStructuredProductFacts> | null;
   payload: Record<string, unknown>;
   serializedChars: number;
+  priorFailureCount: number;
+  poisonRetry: boolean;
 };
 
 type PrefetchedEnrichmentSnapshot = {
@@ -3708,10 +3953,13 @@ type PrefetchedEnrichmentSnapshot = {
   rows: PublicFillerItemRow[];
   peerContexts: Map<string, PeerMarketContext | null>;
   priceHistories: Map<string, ItemPriceHistorySummary | null>;
+  priorFailureCounts: Map<string, number>;
   promptPayloads: EnrichmentPromptPayloadEntry[];
   reservedIds: string[];
   descMaxChars: number;
   batchBoostActive: boolean;
+  poisonRetryLoadShedEnabled: boolean;
+  poisonRetryDescMaxChars: number;
 };
 
 type PrefetchedDuplicateSnapshot = {
@@ -6333,6 +6581,14 @@ export class AiFillerService implements OnModuleInit {
     const deepAnalysisRemaining = Math.max(0, publicTotal - deepAnalysisDone);
     const duplicateRemaining = Math.max(0, publicTotal - duplicateDone);
 
+    const poisonTail = await this.buildPoisonTailStatus({
+      now,
+      cfg,
+      backfillRemaining,
+      deepRemaining: deepAnalysisRemaining,
+      publicWhere,
+    });
+
     const todayTokensByCategory = {
       backfill:
         (taskTokenMap.get("translation") ?? 0) +
@@ -6572,6 +6828,7 @@ export class AiFillerService implements OnModuleInit {
         enabled: cfg.deepRecheckEnabled,
         minAgeMs: cfg.deepRecheckMinAgeMs,
       },
+      poisonTail,
       warmup,
       sustainedGuard,
       dispatchGate,
@@ -7245,13 +7502,294 @@ export class AiFillerService implements OnModuleInit {
     );
   }
 
+  private async buildPoisonTailStatus(input: {
+    now: Date;
+    cfg: FillerConfig;
+    backfillRemaining: number;
+    deepRemaining: number;
+    publicWhere: Prisma.ItemWhereInput;
+  }) {
+    const { now, cfg, backfillRemaining, deepRemaining, publicWhere } = input;
+    const tier1Ms = Math.max(
+      cfg.failureCooldownMs,
+      cfg.poisonTailTier1CooldownMs,
+    );
+    const tier2Ms = Math.max(tier1Ms, cfg.poisonTailTier2CooldownMs);
+
+    const canFindItems = typeof this.prisma.item?.findMany === "function";
+    const canFindCls =
+      typeof this.prisma.itemClassification?.findMany === "function";
+
+    const shouldSampleBackfill =
+      backfillRemaining > 0 &&
+      backfillRemaining <= POISON_TAIL_STATUS_SAMPLE_LIMIT &&
+      canFindItems &&
+      canFindCls;
+    const shouldSampleDeep =
+      deepRemaining > 0 &&
+      deepRemaining <= POISON_TAIL_STATUS_SAMPLE_LIMIT &&
+      canFindItems &&
+      canFindCls;
+
+    let backfillCoolingCount: number | null =
+      backfillRemaining === 0 ? 0 : null;
+    let backfillParkedCount: number | null =
+      backfillRemaining === 0 ? 0 : null;
+    let deepCoolingCount: number | null = deepRemaining === 0 ? 0 : null;
+    let deepParkedCount: number | null = deepRemaining === 0 ? 0 : null;
+
+    if (shouldSampleBackfill || shouldSampleDeep) {
+      const [bfRows, deepRows] = await Promise.all([
+        shouldSampleBackfill
+          ? (this.prisma.item
+              .findMany({
+                where: {
+                  ...backfillNeedsWorkWhere(),
+                  classifications: {
+                    none: { classifierType: FILLER_CLASSIFIER_TYPES.backfill },
+                  },
+                },
+                select: { id: true },
+                take: POISON_TAIL_STATUS_SAMPLE_LIMIT,
+              })
+              .catch(() => null) as Promise<Array<{ id: string }> | null>)
+          : Promise.resolve(null),
+        shouldSampleDeep
+          ? (this.prisma.item
+              .findMany({
+                where: {
+                  ...publicWhere,
+                  classifications: {
+                    none: {
+                      classifierType: FILLER_CLASSIFIER_TYPES.deep_analysis,
+                    },
+                  },
+                },
+                select: { id: true },
+                take: POISON_TAIL_STATUS_SAMPLE_LIMIT,
+              })
+              .catch(() => null) as Promise<Array<{ id: string }> | null>)
+          : Promise.resolve(null),
+      ]);
+
+      const bfIds = Array.isArray(bfRows) ? bfRows.map((r) => r.id) : [];
+      const deepIds = Array.isArray(deepRows) ? deepRows.map((r) => r.id) : [];
+      const unionIds = [...new Set([...bfIds, ...deepIds])];
+
+      if (unionIds.length > 0) {
+        const maxWindowMs = cfg.poisonTailEnabled
+          ? tier2Ms
+          : cfg.failureCooldownMs;
+        const maxWindowCutoff = new Date(now.getTime() - maxWindowMs);
+        const markers = (await this.prisma.itemClassification
+          .findMany({
+            where: {
+              itemId: { in: unionIds },
+              classifierType: {
+                in: [
+                  FILLER_FAILURE_CLASSIFIER_TYPES.backfill,
+                  FILLER_FAILURE_CLASSIFIER_TYPES.deep_analysis,
+                ],
+              },
+              createdAt: { gte: maxWindowCutoff },
+            },
+            select: {
+              itemId: true,
+              classifierType: true,
+              createdAt: true,
+              result: true,
+            },
+          })
+          .catch(() => null)) as Array<{
+          itemId: string;
+          classifierType: string;
+          createdAt: Date;
+          result?: unknown;
+        }> | null;
+
+        if (Array.isArray(markers)) {
+          const byKey = new Map<
+            string,
+            Array<{ createdAt: Date; result?: unknown }>
+          >();
+          for (const row of markers) {
+            const key = `${row.classifierType}:${row.itemId}`;
+            const list = byKey.get(key) ?? [];
+            list.push({ createdAt: row.createdAt, result: row.result });
+            byKey.set(key, list);
+          }
+
+          if (shouldSampleBackfill && Array.isArray(bfRows)) {
+            let cooling = 0;
+            let parked = 0;
+            for (const id of bfIds) {
+              const state = classifyPoisonTailItemState(
+                byKey.get(`${FILLER_FAILURE_CLASSIFIER_TYPES.backfill}:${id}`) ??
+                  [],
+                now,
+                cfg,
+              );
+              if (state === "parked") {
+                cooling += 1;
+                parked += 1;
+              } else if (state === "cooling") {
+                cooling += 1;
+              }
+            }
+            backfillCoolingCount = cooling;
+            backfillParkedCount = parked;
+          }
+
+          if (shouldSampleDeep && Array.isArray(deepRows)) {
+            let cooling = 0;
+            let parked = 0;
+            for (const id of deepIds) {
+              const state = classifyPoisonTailItemState(
+                byKey.get(
+                  `${FILLER_FAILURE_CLASSIFIER_TYPES.deep_analysis}:${id}`,
+                ) ?? [],
+                now,
+                cfg,
+              );
+              if (state === "parked") {
+                cooling += 1;
+                parked += 1;
+              } else if (state === "cooling") {
+                cooling += 1;
+              }
+            }
+            deepCoolingCount = cooling;
+            deepParkedCount = parked;
+          }
+        }
+      } else {
+        if (shouldSampleBackfill && Array.isArray(bfRows)) {
+          backfillCoolingCount = 0;
+          backfillParkedCount = 0;
+        }
+        if (shouldSampleDeep && Array.isArray(deepRows)) {
+          deepCoolingCount = 0;
+          deepParkedCount = 0;
+        }
+      }
+    }
+
+    const coolingCount =
+      backfillCoolingCount !== null && deepCoolingCount !== null
+        ? backfillCoolingCount + deepCoolingCount
+        : null;
+    const sampled = coolingCount !== null;
+    const parkedCount =
+      backfillParkedCount !== null && deepParkedCount !== null
+        ? backfillParkedCount + deepParkedCount
+        : null;
+
+    return {
+      enabled: cfg.poisonTailEnabled,
+      retryLoadShedEnabled: cfg.poisonRetryLoadShedEnabled,
+      escalateThreshold: DEFAULT_FILLER_POISON_TAIL_ESCALATE_THRESHOLD,
+      parkThreshold: DEFAULT_FILLER_POISON_TAIL_PARK_THRESHOLD,
+      cooldownLadderMs: {
+        base: cfg.failureCooldownMs,
+        tier1: tier1Ms,
+        tier2: tier2Ms,
+      },
+      retryLoadShed: {
+        batchMax: cfg.poisonRetryBatchMax,
+        descMaxChars: cfg.poisonRetryDescMaxChars,
+      },
+      backfillRemaining,
+      deepRemaining,
+      coolingCount,
+      parkedCount,
+      backfillCoolingCount,
+      backfillParkedCount,
+      backfillActionableCount:
+        backfillCoolingCount !== null
+          ? Math.max(0, backfillRemaining - backfillCoolingCount)
+          : null,
+      deepCoolingCount,
+      deepParkedCount,
+      deepActionableCount:
+        deepCoolingCount !== null
+          ? Math.max(0, deepRemaining - deepCoolingCount)
+          : null,
+      sampleCap: POISON_TAIL_STATUS_SAMPLE_LIMIT,
+      sampled,
+    };
+  }
+
+  private async priorFailureCountsByItemId(
+    itemIds: readonly string[],
+    classifierType: string,
+  ): Promise<Map<string, number>> {
+    const counts = new Map<string, number>();
+    if (itemIds.length === 0) return counts;
+    if (typeof this.prisma.itemClassification?.groupBy === "function") {
+      const rows = (await this.prisma.itemClassification
+        .groupBy({
+          by: ["itemId"],
+          where: {
+            itemId: { in: [...itemIds] },
+            classifierType,
+          },
+          _count: { _all: true },
+        })
+        .catch(() => [])) as Array<{
+        itemId: string;
+        _count?: { _all?: number };
+      }>;
+      for (const row of rows) {
+        const n = Number(row._count?._all ?? 0);
+        if (n > 0) counts.set(row.itemId, n);
+      }
+      return counts;
+    }
+    if (typeof this.prisma.itemClassification?.findMany === "function") {
+      const rows = (await this.prisma.itemClassification
+        .findMany({
+          where: {
+            itemId: { in: [...itemIds] },
+            classifierType,
+          },
+          select: { itemId: true },
+        })
+        .catch(() => [])) as Array<{ itemId: string }>;
+      for (const row of rows) {
+        counts.set(row.itemId, (counts.get(row.itemId) ?? 0) + 1);
+      }
+    }
+    return counts;
+  }
+
   private async recordFailedAttemptMarker(
     itemId: string,
     classifierType: string,
     reason: string,
     now: Date,
+    cfg?: FillerConfig,
   ) {
     try {
+      const effectiveCfg = cfg ?? this.config();
+      let priorFailures = 0;
+      if (
+        effectiveCfg.poisonTailEnabled &&
+        typeof this.prisma.itemClassification?.count === "function"
+      ) {
+        priorFailures = await this.prisma.itemClassification
+          .count({
+            where: {
+              itemId,
+              classifierType,
+            },
+          })
+          .catch(() => 0);
+      }
+      const plan = computePoisonTailCooldown(
+        priorFailures + 1,
+        now,
+        effectiveCfg,
+      );
       await this.prisma.itemClassification.create({
         data: {
           itemId,
@@ -7260,6 +7798,10 @@ export class AiFillerService implements OnModuleInit {
           result: {
             failedAt: now.toISOString(),
             reason: reason.slice(0, 300),
+            failureCount: plan.failureCount,
+            cooldownTier: plan.cooldownTier,
+            cooldownMs: plan.cooldownMs,
+            nextRetryAt: plan.nextRetryAt,
           } as Prisma.InputJsonValue,
           confidence: 0,
           conflict: false,
@@ -7463,13 +8005,21 @@ export class AiFillerService implements OnModuleInit {
     priceHistories: ReadonlyMap<string, ItemPriceHistorySummary | null>,
     cfg: FillerConfig,
     now: Date,
+    priorFailureCounts?: ReadonlyMap<string, number>,
   ): EnrichmentPromptPayloadEntry[] {
     const extractionCfg = productExtractionConfigFromEnv();
     const nowMs = now.getTime();
     return items.map((item) => {
+      const priorFailureCount = priorFailureCounts?.get(item.id) ?? 0;
+      const poisonRetry =
+        cfg.poisonRetryLoadShedEnabled && priorFailureCount > 0;
+      const effectiveDescMaxChars = poisonRetry
+        ? Math.min(cfg.descMaxChars, cfg.poisonRetryDescMaxChars)
+        : cfg.descMaxChars;
+      const useRichContext = cfg.richInputContextEnabled && !poisonRetry;
       const rawDescLen = item.descriptionRaw?.length ?? 0;
       const prunedDescription = item.descriptionRaw
-        ? pruneDetailTextForBatch(item.descriptionRaw, cfg.descMaxChars)
+        ? pruneDetailTextForBatch(item.descriptionRaw, effectiveDescMaxChars)
         : null;
       const structured = extractionCfg.enabled
         ? extractStructuredProductFacts({
@@ -7484,7 +8034,10 @@ export class AiFillerService implements OnModuleInit {
         : null;
       const redactedDesc = redactPublicListingText(prunedDescription?.text);
       const redactedCondition = redactPublicListingText(
-        item.conditionRaw?.slice(0, cfg.batchBoostActive ? 220 : 180),
+        item.conditionRaw?.slice(
+          0,
+          poisonRetry ? 120 : cfg.batchBoostActive ? 220 : 180,
+        ),
       );
       const knownCls: Record<string, unknown> = {};
       if (item.categoryIp !== CategoryIp.unknown)
@@ -7506,13 +8059,13 @@ export class AiFillerService implements OnModuleInit {
             medianJpy: peer.medianJpy,
             p75Jpy: peer.p75Jpy,
             maxJpy: peer.maxJpy,
-            ...(cfg.richInputContextEnabled ? { avgJpy: peer.avgJpy } : {}),
+            ...(useRichContext ? { avgJpy: peer.avgJpy } : {}),
             ...(peer.bucketScope ? { bucketScope: peer.bucketScope } : {}),
           }
         : null;
 
       const evidenceSnippets =
-        cfg.richInputContextEnabled && structured
+        useRichContext && structured
           ? [
               ...structured.version.evidence,
               ...structured.lot.evidence,
@@ -7540,29 +8093,29 @@ export class AiFillerService implements OnModuleInit {
             ...(structured.version.releaseEdition !== "unknown"
               ? { releaseEdition: structured.version.releaseEdition }
               : {}),
-            ...(cfg.richInputContextEnabled &&
+            ...(useRichContext &&
             structured.version.releaseChannel !== "unknown"
               ? { releaseChannel: structured.version.releaseChannel }
               : {}),
             ...(structured.lot.saleStructure !== "unknown"
               ? { saleStructure: structured.lot.saleStructure }
               : {}),
-            ...(cfg.richInputContextEnabled &&
+            ...(useRichContext &&
             structured.lot.quantityExact != null
               ? { quantityExact: structured.lot.quantityExact }
               : {}),
-            ...(cfg.richInputContextEnabled &&
+            ...(useRichContext &&
             structured.lot.noSplitSale === true
               ? { noSplitSale: true }
               : {}),
             ...(structured.mainBody.status !== "unknown"
               ? { mainBodyStatus: structured.mainBody.status }
               : {}),
-            ...(cfg.richInputContextEnabled &&
+            ...(useRichContext &&
             structured.accessories.status !== "unknown"
               ? { accessoriesStatus: structured.accessories.status }
               : {}),
-            ...(cfg.richInputContextEnabled &&
+            ...(useRichContext &&
             structured.accessories.missingItems.length > 0
               ? {
                   missingAccessories: structured.accessories.missingItems.slice(
@@ -7571,32 +8124,32 @@ export class AiFillerService implements OnModuleInit {
                   ),
                 }
               : {}),
-            ...(cfg.richInputContextEnabled &&
+            ...(useRichContext &&
             structured.accessories.includedNotes.length > 0
               ? {
                   includedAccessories:
                     structured.accessories.includedNotes.slice(0, 5),
                 }
               : {}),
-            ...(cfg.richInputContextEnabled && structured.condition.boxDamageOnly
+            ...(useRichContext && structured.condition.boxDamageOnly
               ? { boxDamageOnly: true }
               : {}),
-            ...(cfg.richInputContextEnabled &&
+            ...(useRichContext &&
             structured.condition.defects.length > 0
               ? { defects: structured.condition.defects.slice(0, 5) }
               : {}),
             ...(structured.functionality.status !== "unknown"
               ? { functionalityStatus: structured.functionality.status }
               : {}),
-            ...(cfg.richInputContextEnabled &&
+            ...(useRichContext &&
             structured.shipping.payer !== "unknown"
               ? { shippingPayer: structured.shipping.payer }
               : {}),
-            ...(cfg.richInputContextEnabled &&
+            ...(useRichContext &&
             structured.pickup.constraint !== "unknown"
               ? { pickupConstraint: structured.pickup.constraint }
               : {}),
-            ...(cfg.richInputContextEnabled &&
+            ...(useRichContext &&
             structured.excludeFromCompletePriceComps
               ? { excludeFromCompletePriceComps: true }
               : {}),
@@ -7607,7 +8160,7 @@ export class AiFillerService implements OnModuleInit {
 
       // R12: Strictly public attribute + catalog context (zero private/user/ledger data)
       let attributeContext: Record<string, unknown> | null = null;
-      if (cfg.richInputContextEnabled) {
+      if (useRichContext) {
         const attrs: Record<string, unknown> = {};
         if (item.shfLine) attrs.shfLine = item.shfLine;
         if (item.shfReleaseChannel && item.shfReleaseChannel !== "unknown") {
@@ -7679,7 +8232,7 @@ export class AiFillerService implements OnModuleInit {
       }
 
       const peerMarketContext =
-        cfg.richInputContextEnabled && peerCtx
+        useRichContext && peerCtx
           ? {
               activePeerCount: peerCtx.activePeerCount,
               soldPeerCount: peerCtx.soldPeerCount,
@@ -7693,7 +8246,7 @@ export class AiFillerService implements OnModuleInit {
             }
           : null;
 
-      const priceHistoryContext = cfg.richInputContextEnabled
+      const priceHistoryContext = useRichContext
         ? (priceHistories.get(item.id) ?? null)
         : null;
 
@@ -7732,6 +8285,8 @@ export class AiFillerService implements OnModuleInit {
         structured,
         payload: sanitizedPayload,
         serializedChars,
+        priorFailureCount,
+        poisonRetry,
       };
     });
   }
@@ -7746,9 +8301,15 @@ export class AiFillerService implements OnModuleInit {
     rows: PublicFillerItemRow[];
     peerContexts: Map<string, PeerMarketContext | null>;
     priceHistories: Map<string, ItemPriceHistorySummary | null>;
+    priorFailureCounts: Map<string, number>;
   }> {
     const failureClassifierType = FILLER_FAILURE_CLASSIFIER_TYPES[mode];
     const cooldownCutoff = new Date(now.getTime() - cfg.failureCooldownMs);
+    const cooldownExclusion = fillerFailureCooldownExclusionWhere(
+      failureClassifierType,
+      now,
+      cfg,
+    );
     const activeIds = [
       ...new Set([...this.inFlightItemIdsByKind[mode], ...extraExcludeIds]),
     ];
@@ -7762,14 +8323,7 @@ export class AiFillerService implements OnModuleInit {
             classifications: {
               none: { classifierType: FILLER_CLASSIFIER_TYPES.backfill },
             },
-            NOT: {
-              classifications: {
-                some: {
-                  classifierType: failureClassifierType,
-                  createdAt: { gte: cooldownCutoff },
-                },
-              },
-            },
+            ...cooldownExclusion,
           }
         : {
             ...publicFillerItemWhere(),
@@ -7777,14 +8331,7 @@ export class AiFillerService implements OnModuleInit {
             classifications: {
               none: { classifierType: FILLER_CLASSIFIER_TYPES.deep_analysis },
             },
-            NOT: {
-              classifications: {
-                some: {
-                  classifierType: failureClassifierType,
-                  createdAt: { gte: cooldownCutoff },
-                },
-              },
-            },
+            ...cooldownExclusion,
           };
 
     const itemSelect = {
@@ -7856,14 +8403,7 @@ export class AiFillerService implements OnModuleInit {
           classifications: {
             some: { classifierType: FILLER_CLASSIFIER_TYPES.backfill },
           },
-          NOT: {
-            classifications: {
-              some: {
-                classifierType: failureClassifierType,
-                createdAt: { gte: cooldownCutoff },
-              },
-            },
-          },
+          ...cooldownExclusion,
         },
         select: itemSelect,
         orderBy: [{ detectedAt: "desc" }, { id: "asc" }],
@@ -7899,6 +8439,7 @@ export class AiFillerService implements OnModuleInit {
             recheckCutoff,
             failureClassifierType,
             cooldownCutoff,
+            { now, cfg },
           ),
         },
         select: itemSelect,
@@ -7915,19 +8456,27 @@ export class AiFillerService implements OnModuleInit {
         rows: [],
         peerContexts: new Map(),
         priceHistories: new Map(),
+        priorFailureCounts: new Map(),
       };
     }
-    const [peerContexts, priceHistories] = await Promise.all([
-      this.peerMarketContextsByItemId(
-        items,
-        cfg.peerStatsCacheTtlMs,
-        now.getTime(),
-      ),
-      cfg.richInputContextEnabled
-        ? this.priceHistoryByItemId(items)
-        : Promise.resolve(new Map<string, ItemPriceHistorySummary | null>()),
-    ]);
-    return { rows: items, peerContexts, priceHistories };
+    const [peerContexts, priceHistories, priorFailureCounts] =
+      await Promise.all([
+        this.peerMarketContextsByItemId(
+          items,
+          cfg.peerStatsCacheTtlMs,
+          now.getTime(),
+        ),
+        cfg.richInputContextEnabled
+          ? this.priceHistoryByItemId(items)
+          : Promise.resolve(new Map<string, ItemPriceHistorySummary | null>()),
+        cfg.poisonRetryLoadShedEnabled
+          ? this.priorFailureCountsByItemId(
+              items.map((row) => row.id),
+              failureClassifierType,
+            )
+          : Promise.resolve(new Map<string, number>()),
+      ]);
+    return { rows: items, peerContexts, priceHistories, priorFailureCounts };
   }
 
   private enrichmentFetchLimit(
@@ -8037,6 +8586,7 @@ export class AiFillerService implements OnModuleInit {
             fetched.priceHistories,
             cfg,
             completedAt,
+            fetched.priorFailureCounts,
           );
           const reservedIds = fetched.rows.map((row) => row.id);
           for (const id of reservedIds) {
@@ -8047,10 +8597,13 @@ export class AiFillerService implements OnModuleInit {
             rows: fetched.rows,
             peerContexts: fetched.peerContexts,
             priceHistories: fetched.priceHistories,
+            priorFailureCounts: fetched.priorFailureCounts,
             promptPayloads,
             reservedIds,
             descMaxChars: cfg.descMaxChars,
             batchBoostActive: Boolean(cfg.batchBoostActive),
+            poisonRetryLoadShedEnabled: cfg.poisonRetryLoadShedEnabled,
+            poisonRetryDescMaxChars: cfg.poisonRetryDescMaxChars,
           });
           if (this.startupPrefetchTriggered && this.startupPrefetchReadyAtMs === 0) {
             this.startupPrefetchReadyAtMs = completedAt.getTime();
@@ -8089,7 +8642,11 @@ export class AiFillerService implements OnModuleInit {
     now: Date,
     extraExcludeIds: readonly string[] = [],
   ): Promise<DuplicateCandidateItem[]> {
-    const cooldownCutoff = new Date(now.getTime() - cfg.failureCooldownMs);
+    const cooldownExclusion = fillerFailureCooldownExclusionWhere(
+      FILLER_FAILURE_CLASSIFIER_TYPES.duplicate_detection,
+      now,
+      cfg,
+    );
     const activeIds = [
       ...new Set([
         ...this.inFlightItemIdsByKind.duplicate_detection,
@@ -8103,15 +8660,7 @@ export class AiFillerService implements OnModuleInit {
         classifications: {
           none: { classifierType: FILLER_CLASSIFIER_TYPES.duplicate_detection },
         },
-        NOT: {
-          classifications: {
-            some: {
-              classifierType:
-                FILLER_FAILURE_CLASSIFIER_TYPES.duplicate_detection,
-              createdAt: { gte: cooldownCutoff },
-            },
-          },
-        },
+        ...cooldownExclusion,
       },
       select: {
         id: true,
@@ -8304,14 +8853,19 @@ export class AiFillerService implements OnModuleInit {
     let preassembledPayloads: EnrichmentPromptPayloadEntry[] | null = null;
     let peerContexts: Map<string, PeerMarketContext | null>;
     let priceHistories: Map<string, ItemPriceHistorySummary | null>;
+    let priorFailureCounts: Map<string, number>;
     if (prefetched) {
       prefetchHit = true;
       peerContexts = prefetched.peerContexts;
       priceHistories = prefetched.priceHistories;
+      priorFailureCounts = prefetched.priorFailureCounts;
       const slicedRows = prefetched.rows.slice(0, fetchLimit);
       if (
         prefetched.descMaxChars !== cfg.descMaxChars ||
-        prefetched.batchBoostActive !== Boolean(cfg.batchBoostActive)
+        prefetched.batchBoostActive !== Boolean(cfg.batchBoostActive) ||
+        prefetched.poisonRetryLoadShedEnabled !==
+          cfg.poisonRetryLoadShedEnabled ||
+        prefetched.poisonRetryDescMaxChars !== cfg.poisonRetryDescMaxChars
       ) {
         items = slicedRows;
         preassembledPayloads = this.buildEnrichmentPromptPayloads(
@@ -8320,6 +8874,7 @@ export class AiFillerService implements OnModuleInit {
           priceHistories,
           cfg,
           now,
+          priorFailureCounts,
         );
       } else {
         preassembledPayloads = prefetched.promptPayloads.slice(0, fetchLimit);
@@ -8335,6 +8890,7 @@ export class AiFillerService implements OnModuleInit {
       items = fetched.rows;
       peerContexts = fetched.peerContexts;
       priceHistories = fetched.priceHistories;
+      priorFailureCounts = fetched.priorFailureCounts;
     }
     const candidateFetchMs = Date.now() - fetchStartedAt;
     if (!prefetchHit && candidateFetchMs > 0) {
@@ -8401,25 +8957,39 @@ export class AiFillerService implements OnModuleInit {
           priceHistories,
           cfg,
           now,
+          priorFailureCounts,
         );
 
-      const unifiedPlan = planUnifiedBatches(
-        promptPayloads.map((entry) => ({
-          id: entry.item.id,
-          text: `${entry.item.titleRaw}\n${entry.prunedDescription?.text ?? ""}`,
-          payload: entry,
-          priorityHint: "background",
-          // Keep stock filler packed across marketplaces (each item payload still
-          // carries platform) instead of fragmenting into 20+ tiny per-source batches.
-          sourceKey: "stock",
-        })),
-        {
-          task: "enrichment",
-          backlogBatchSizeOverride: batchSize,
-          maxBatchChars: cfg.batchCharBudget,
-          config: batcherCfg,
-        },
-      );
+      // R57: Isolate previously-failed items into dedicated leaf-first small
+      // batches (default maxItems=1) with shorter descriptions so poison items
+      // never contaminate healthy batches or burn tokens through split trees.
+      const cleanPayloads = cfg.poisonRetryLoadShedEnabled
+        ? promptPayloads.filter((entry) => !entry.poisonRetry)
+        : promptPayloads;
+      const retryPayloads = cfg.poisonRetryLoadShedEnabled
+        ? promptPayloads.filter((entry) => entry.poisonRetry)
+        : [];
+
+      const unifiedPlan =
+        cleanPayloads.length > 0
+          ? planUnifiedBatches(
+              cleanPayloads.map((entry) => ({
+                id: entry.item.id,
+                text: `${entry.item.titleRaw}\n${entry.prunedDescription?.text ?? ""}`,
+                payload: entry,
+                priorityHint: "background",
+                // Keep stock filler packed across marketplaces (each item payload still
+                // carries platform) instead of fragmenting into 20+ tiny per-source batches.
+                sourceKey: "stock",
+              })),
+              {
+                task: "enrichment",
+                backlogBatchSizeOverride: batchSize,
+                maxBatchChars: cfg.batchCharBudget,
+                config: batcherCfg,
+              },
+            )
+          : { batches: [] };
 
       type PlannedFillerBatch = {
         groupKey: string;
@@ -8430,9 +9000,11 @@ export class AiFillerService implements OnModuleInit {
         targetCap: number;
         baseCap: number;
         entries: EnrichmentPromptPayloadEntry[];
+        isPoisonRetry?: boolean;
       };
 
       const rawBatches: PlannedFillerBatch[] = [];
+      if (cleanPayloads.length > 0) {
       if (batcherCfg.enabled && !batcherCfg.shadowMode) {
         if (cfg.sizeBucketingEnabled) {
           // R10/R11/R12: Bucket items by true raw/pruned size x riskTier with
@@ -8654,7 +9226,7 @@ export class AiFillerService implements OnModuleInit {
         }
       } else {
         for (const entries of packBatchesByBudget(
-          promptPayloads,
+          cleanPayloads,
           (entry) => entry.serializedChars,
           { maxItems: batchSize, maxChars: cfg.batchCharBudget },
         )) {
@@ -8670,10 +9242,35 @@ export class AiFillerService implements OnModuleInit {
           });
         }
       }
+      }
+
+      if (retryPayloads.length > 0) {
+        const retryBatchMax = Math.max(1, cfg.poisonRetryBatchMax);
+        const packedRetries = packBatchesByBudget(
+          retryPayloads,
+          (entry) => entry.serializedChars,
+          { maxItems: retryBatchMax, maxChars: cfg.batchCharBudget },
+        );
+        for (const entries of packedRetries) {
+          rawBatches.push({
+            groupKey: "enrichment:poison_retry:mixed:short:high:stock",
+            deadlineBucket: "backlog",
+            language: "mixed",
+            lengthTier: "short",
+            riskTier: "high",
+            targetCap: retryBatchMax,
+            baseCap: retryBatchMax,
+            entries,
+            isPoisonRetry: true,
+          });
+        }
+      }
 
       // R11: When bucketing produces more than maxBatches, pick the fullest
       // batches (avoiding 1-4 item tail scraps that depress avgTokReq) and
       // immediately release unpicked items so concurrent cycles claim them.
+      // R57: Clean batches always sort ahead of poison-retry batches so fresh
+      // items are never starved behind retrying poison items.
       const tierPriority: Record<EnrichmentSizeBucket, number> = {
         short: 0,
         medium: 1,
@@ -8685,6 +9282,9 @@ export class AiFillerService implements OnModuleInit {
           ? rawBatches
           : [...rawBatches]
               .sort((left, right) => {
+                const leftRetry = left.isPoisonRetry ? 1 : 0;
+                const rightRetry = right.isPoisonRetry ? 1 : 0;
+                if (leftRetry !== rightRetry) return leftRetry - rightRetry;
                 const leftRatio =
                   left.entries.length / Math.max(1, left.targetCap);
                 const rightRatio =
@@ -8766,14 +9366,15 @@ export class AiFillerService implements OnModuleInit {
           // R12: If an earlier concurrent batch in this cycle already truncated
           // and halved this bucket's cap below batch.entries.length, regroup
           // pre-dispatch into <= currentCap chunks so we avoid repeating the split.
-          const liveBucketCap = cfg.sizeBucketingEnabled
-            ? this.effectiveBucketCapFor(
-                mode,
-                batch.lengthTier,
-                batch.riskTier,
-                currentNow().getTime(),
-              )
-            : undefined;
+          const liveBucketCap =
+            !batch.isPoisonRetry && cfg.sizeBucketingEnabled
+              ? this.effectiveBucketCapFor(
+                  mode,
+                  batch.lengthTier,
+                  batch.riskTier,
+                  currentNow().getTime(),
+                )
+              : undefined;
           let subBatches: EnrichmentPromptPayloadEntry[][] =
             cfg.truncationHalfBatchDirect &&
             typeof liveBucketCap === "number" &&
@@ -8798,11 +9399,14 @@ export class AiFillerService implements OnModuleInit {
           // duration target AND (for backfill) predicted output-token target
           // so 12-14 item backfill batches (~10k output tokens, 100-150s)
           // split cleanly to ~6-7 items (~45-60s, higher tok/s/slot) before dispatch.
+          // R57: Poison-retry batches are already leaf-first (<= poisonRetryBatchMax),
+          // so skip long-tail pre-splitting on them.
           let batchPreSplits = 0;
           const useBackfillTailGov =
             mode === "backfill" && cfg.backfillTailGovernorEnabled;
           const effectivePreSplitEnabled =
-            cfg.longTailGovernorEnabled || useBackfillTailGov;
+            !batch.isPoisonRetry &&
+            (cfg.longTailGovernorEnabled || useBackfillTailGov);
           if (effectivePreSplitEnabled) {
             const govNowMs = currentNow().getTime();
             const observedMsPerItem = this.observedUpstreamMsPerItemFor(
@@ -9259,8 +9863,13 @@ export class AiFillerService implements OnModuleInit {
                       // adaptive batch size (never queue-wait GATEWAY_DEADLINE or
                       // pure transient empty false positives), and at most once per
                       // batch so recursive splits never cascade-collapse batch size.
+                      // R57: Poison-retry batches never shrink healthy adaptive caps.
                       const shrinkCause = classifyAdaptiveShrinkCause(detail);
-                      if (!batchRecordedAdaptiveTimeout && shrinkCause) {
+                      if (
+                        !batch.isPoisonRetry &&
+                        !batchRecordedAdaptiveTimeout &&
+                        shrinkCause
+                      ) {
                         batchRecordedAdaptiveTimeout = true;
                         if (cfg.sizeBucketingEnabled) {
                           this.recordBucketTimeoutShrink(
@@ -9365,6 +9974,7 @@ export class AiFillerService implements OnModuleInit {
                   failureClassifierType,
                   reason,
                   now,
+                  cfg,
                 );
               }
             }
@@ -9388,6 +9998,7 @@ export class AiFillerService implements OnModuleInit {
               upstreamMsSum > 0 ? upstreamMsSum : llmMsSum || Date.now() - startedAt;
             let slowBatchTrims = 0;
             if (
+              !batch.isPoisonRetry &&
               cfg.sizeBucketingEnabled &&
               batchSplits === 0 &&
               batchFailedCount === 0 &&
@@ -9474,7 +10085,11 @@ export class AiFillerService implements OnModuleInit {
             }
           }
 
-          if (topLevelBatchClean && topLevelBatchProcessed > 0) {
+          if (
+            !batch.isPoisonRetry &&
+            topLevelBatchClean &&
+            topLevelBatchProcessed > 0
+          ) {
             if (cfg.sizeBucketingEnabled) {
               this.recordCleanBucketSuccess(
                 mode,
@@ -9946,6 +10561,26 @@ export class AiFillerService implements OnModuleInit {
       const extractionCfgForDup = cfg.richInputContextEnabled
         ? productExtractionConfigFromEnv()
         : null;
+      const dupPriorFailureCounts = cfg.poisonRetryLoadShedEnabled
+        ? await this.priorFailureCountsByItemId(
+            selectedGroups.flatMap((g) => g.items.map((item) => item.id)),
+            FILLER_FAILURE_CLASSIFIER_TYPES.duplicate_detection,
+          )
+        : new Map<string, number>();
+      const poisonRetryGroupIds = new Set<string>();
+      const cleanSelectedGroups: DuplicateCandidateGroup[] = [];
+      const retrySelectedGroups: DuplicateCandidateGroup[] = [];
+      for (const group of selectedGroups) {
+        const hasPriorFailure =
+          cfg.poisonRetryLoadShedEnabled &&
+          group.items.some((item) => (dupPriorFailureCounts.get(item.id) ?? 0) > 0);
+        if (hasPriorFailure) {
+          poisonRetryGroupIds.add(group.groupId);
+          retrySelectedGroups.push(group);
+        } else {
+          cleanSelectedGroups.push(group);
+        }
+      }
       // R10/R11/R12: Bound duplicate batches by BOTH group count AND total member items
       // (default 64 items/batch, rollbackable to 48) so 16 small groups or 8-10 large
       // clusters pack efficiently without exploding into 120-item mega-requests.
@@ -9955,25 +10590,54 @@ export class AiFillerService implements OnModuleInit {
             effectiveDupBatchSize,
           )
         : [];
-      const packedGroupBatches = packEntriesByDualBudget(
-        selectedGroups,
-        (group) => ({
-          chars: group.items.reduce(
-            (sum, item) =>
-              sum +
-              item.titleRaw.length +
-              Math.min(dupSnippetCap, item.descriptionRaw?.length ?? 0),
-            160,
-          ),
-          weight: group.items.length,
-        }),
-        {
-          maxItems: effectiveDupBatchSize,
-          maxChars: cfg.batchCharBudget,
-          maxWeight: cfg.dupMaxItemsPerBatch,
-          sizeStaggerOffsets: dupStaggerOffsets,
-        },
-      );
+      const packedCleanGroupBatches =
+        cleanSelectedGroups.length > 0
+          ? packEntriesByDualBudget(
+              cleanSelectedGroups,
+              (group) => ({
+                chars: group.items.reduce(
+                  (sum, item) =>
+                    sum +
+                    item.titleRaw.length +
+                    Math.min(dupSnippetCap, item.descriptionRaw?.length ?? 0),
+                  160,
+                ),
+                weight: group.items.length,
+              }),
+              {
+                maxItems: effectiveDupBatchSize,
+                maxChars: cfg.batchCharBudget,
+                maxWeight: cfg.dupMaxItemsPerBatch,
+                sizeStaggerOffsets: dupStaggerOffsets,
+              },
+            )
+          : [];
+      // R57: Isolate previously-failed duplicate groups into leaf-first batches
+      const packedRetryGroupBatches =
+        retrySelectedGroups.length > 0
+          ? packBatchesByBudget(
+              retrySelectedGroups,
+              (group) =>
+                group.items.reduce(
+                  (sum, item) =>
+                    sum +
+                    item.titleRaw.length +
+                    Math.min(
+                      Math.min(dupSnippetCap, cfg.poisonRetryDescMaxChars),
+                      item.descriptionRaw?.length ?? 0,
+                    ),
+                  160,
+                ),
+              {
+                maxItems: Math.max(1, cfg.poisonRetryBatchMax),
+                maxChars: cfg.batchCharBudget,
+              },
+            )
+          : [];
+      const packedGroupBatches = [
+        ...packedCleanGroupBatches,
+        ...packedRetryGroupBatches,
+      ];
       const selectedGroupBatches =
         packedGroupBatches.length <= maxBatches
           ? packedGroupBatches
@@ -10275,8 +10939,13 @@ export class AiFillerService implements OnModuleInit {
                       groupId: group.groupId,
                       titleSimilarity: group.maxSimilarity,
                       items: group.items.map((item) => {
+                        const effectiveDupSnippetCap = poisonRetryGroupIds.has(
+                          group.groupId,
+                        )
+                          ? Math.min(dupSnippetCap, cfg.poisonRetryDescMaxChars)
+                          : dupSnippetCap;
                         const snippet = redactPublicListingText(
-                          item.descriptionRaw?.slice(0, dupSnippetCap),
+                          item.descriptionRaw?.slice(0, effectiveDupSnippetCap),
                         );
                         const condSnippet = cfg.richInputContextEnabled
                           ? redactPublicListingText(
@@ -10495,6 +11164,7 @@ export class AiFillerService implements OnModuleInit {
                           FILLER_FAILURE_CLASSIFIER_TYPES.duplicate_detection,
                           "missing_or_dropped_by_salvage",
                           now,
+                          cfg,
                         );
                       }
                       continue;
@@ -10606,6 +11276,7 @@ export class AiFillerService implements OnModuleInit {
                           FILLER_FAILURE_CLASSIFIER_TYPES.duplicate_detection,
                           `${persistCode}: ${detail.reason}`,
                           now,
+                          cfg,
                         );
                       }
                     }
@@ -10701,6 +11372,7 @@ export class AiFillerService implements OnModuleInit {
                     FILLER_FAILURE_CLASSIFIER_TYPES.duplicate_detection,
                     `${detail.code}: ${detail.reason}`,
                     now,
+                    cfg,
                   );
                 }
               }
